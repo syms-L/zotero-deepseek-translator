@@ -1,0 +1,418 @@
+/*
+ * Styles for DeepSeek Academic Translator UI that lives inside the Zotero
+ * main window (item pane section for now; the dual-pane workspace in stage 2).
+ *
+ * Rules are namespaced with the `dsat-` prefix so they cannot leak into
+ * Zotero's own UI. Colors are taken from Zotero's own CSS variables where
+ * available so light and dark themes both work.
+ */
+
+.dsat-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.95em;
+  line-height: 1.45;
+  /*
+   * Zotero's item pane collapses its side navigation (the vertical toolbar of
+   * section icons) into a floating strip that overlays the right edge of the
+   * pane's content when the pane is narrow. Without this padding our text runs
+   * underneath it and its right end becomes unreadable - which is exactly what
+   * was reported: long source names and the test results lost their endings.
+   */
+  padding-right: 30px;
+}
+
+.dsat-section .dsat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dsat-section .dsat-label {
+  font-weight: 600;
+}
+
+.dsat-section .dsat-muted {
+  color: var(--fill-secondary, #6b6b6b);
+}
+
+.dsat-section .dsat-status {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--fill-quinary, #d7d7d7);
+  width: max-content;
+}
+
+.dsat-section .dsat-truncate {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsat-section .dsat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/*
+ * Common actions row (stage 4): source choice, source test, usage and cache.
+ * The rows are laid out horizontally and wrap, because the item pane's width is
+ * whatever the reader dragged it to.
+ */
+.dsat-section .dsat-row:has(> button),
+.dsat-section .dsat-row:has(> select),
+.dsat-section .dsat-check {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dsat-section .dsat-select,
+.dsat-section .dsat-number {
+  max-width: 12em;
+}
+
+.dsat-section .dsat-number {
+  width: 4em;
+}
+
+.dsat-section .dsat-row .dsat-truncate {
+  /* The summary can be long; let it wrap instead of clipping the sources. */
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Source probe results: one line per source, name | status (two columns). */
+.dsat-section .dsat-test-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  row-gap: 1px;
+  column-gap: 10px;
+  font-size: 0.92em;
+}
+
+.dsat-section .dsat-test-row {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+  align-items: baseline;
+}
+
+.dsat-section .dsat-test-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsat-section .dsat-test-ok {
+  color: var(--accent-green, #2e7d32);
+}
+
+.dsat-section .dsat-test-fail {
+  color: var(--tag-red, #c0392b);
+}
+
+/* Statistics: the settings button and the live summary line next to it. */
+.dsat-section .dsat-stats-line {
+  white-space: normal;
+  word-break: break-word;
+}
+
+/*
+ * Compact activity log at the bottom of the section: header with the "details"
+ * button, the newest event (one line, truncated), per-type counts. The full
+ * list lives in the log dialog instead - a sidebar has no room for it.
+ */
+.dsat-log-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--fill-quinary, #d7d7d7);
+}
+
+.dsat-log-strip-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dsat-log-strip-title {
+  font-weight: 600;
+}
+
+.dsat-log-strip-detail {
+  margin-left: auto;
+  font-size: 0.85em;
+}
+
+.dsat-log-strip-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dsat-log-strip-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.85em;
+}
+
+.dsat-log-strip-empty {
+  color: var(--fill-secondary, #6b6b6b);
+  font-style: italic;
+}
+
+.dsat-log-strip-error {
+  color: var(--tag-red, #c0392b);
+}
+
+.dsat-log-strip-counts {
+  color: var(--fill-secondary, #6b6b6b);
+  font-size: 0.85em;
+}
+
+/* Pre-translation switch (a checkbox label) in the pane's action row. */
+.dsat-section .dsat-prefetch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  cursor: pointer;
+  font-size: 0.95em;
+}
+
+/* One event per line inside the log dialog. */
+.dsat-log-line {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dsat-log-line-error {
+  color: var(--tag-red, #c0392b);
+}
+
+.dsat-log-line-empty {
+  color: var(--fill-secondary, #6b6b6b);
+  font-style: italic;
+}
+
+/* ---------------------------------------------------------------------------
+ * Translation workspace (stage 2): dual-pane page reader.
+ * ------------------------------------------------------------------------ */
+
+/* The tab deck creates a bare <tab-content> per tab; make ours fill it. */
+#tabs-deck > tab-content[id^="deepseek-translator-ws-"] {
+  display: block;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.dsat-workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: 0.95em;
+}
+
+.dsat-ws-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--fill-quinary, #d7d7d7);
+}
+
+.dsat-ws-nav {
+  min-width: 4.5em;
+}
+
+.dsat-ws-page-input {
+  width: 4.5em;
+}
+
+.dsat-ws-sync {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dsat-ws-status {
+  color: var(--fill-secondary, #6b6b6b);
+}
+
+.dsat-ws-status-right {
+  margin-left: auto;
+}
+
+.dsat-ws-status-error {
+  color: var(--tag-red, #c0392b);
+}
+
+/* Current page's translation progress, next to the translate button. */
+.dsat-ws-progress {
+  color: var(--fill-secondary, #6b6b6b);
+  white-space: nowrap;
+}
+
+.dsat-ws-panes {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.dsat-ws-pane {
+  display: flex;
+  flex: 1 1 50%;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dsat-ws-pane-source {
+  border-right: 1px solid var(--fill-quinary, #d7d7d7);
+}
+
+.dsat-ws-pane-header {
+  flex: 0 0 auto;
+  padding: 4px 12px;
+  font-weight: 600;
+  background: var(--fill-quaternary, rgba(0, 0, 0, 0.04));
+}
+
+.dsat-ws-pane-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px;
+}
+
+.dsat-ws-paragraph {
+  margin: 0 0 0.8em;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dsat-ws-segment {
+  margin: 0 0 0.9em;
+  padding-left: 8px;
+  border-left: 2px solid transparent;
+}
+
+.dsat-ws-segment-pending {
+  color: var(--fill-secondary, #777);
+  font-style: italic;
+}
+
+.dsat-ws-segment-done {
+  color: inherit;
+  font-style: normal;
+}
+
+.dsat-ws-segment-failed {
+  color: var(--tag-red, #c0392b);
+  font-style: normal;
+}
+
+.dsat-ws-segment-label {
+  margin-bottom: 2px;
+  color: var(--fill-secondary, #777);
+  font-size: 0.85em;
+}
+
+.dsat-ws-segment-verbatim {
+  font-family: "Cambria Math", "Latin Modern Math", serif;
+  color: var(--fill-primary, #222);
+}
+
+.dsat-ws-segment[data-state="translating"] {
+  border-left-color: var(--fill-quaternary, #d7d7d7);
+}
+
+.dsat-ws-segment[data-state="done"] {
+  border-left-color: var(--accent-blue, #4077bf);
+}
+
+.dsat-ws-note {
+  margin-top: 0.6em;
+  padding-top: 0.6em;
+  border-top: 1px solid var(--fill-quinary, #d7d7d7);
+  font-size: 0.9em;
+}
+
+.dsat-ws-segment-text {
+  margin: 0;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.dsat-ws-message {
+  color: var(--fill-secondary, #777);
+}
+
+.dsat-ws-message-detail {
+  font-size: 0.9em;
+  opacity: 0.8;
+}
+
+.dsat-ws-error {
+  margin-bottom: 0.5em;
+  font-weight: 600;
+}
+
+/* --- original page layers ------------------------------------------------- */
+
+/*
+ * The text layer's spans are invisible; the glyphs the reader sees are painted
+ * on the canvas below. The colour is set here as well as inline so a missing
+ * inline style can never leave a page full of doubled text.
+ */
+.dsat-ws-text-layer,
+.dsat-ws-text-layer span {
+  color: transparent;
+  cursor: text;
+}
+
+.dsat-ws-text-layer span::selection {
+  background: rgba(64, 119, 191, 0.35);
+}
+
+.dsat-ws-annotation-layer {
+  pointer-events: none;
+}
+
+.dsat-ws-annotate-toolbar {
+  padding: 2px;
+  border-radius: 4px;
+  background: var(--material-menu, #ffffff);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.dsat-ws-annotate {
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dsat-ws-note-input {
+  min-width: 160px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: 12px;
+}

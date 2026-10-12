@@ -1,0 +1,237 @@
+import { ExtractionError, extractPdfPages } from "../adapters/pdf-extractor";
+import type { ExtractedPage } from "../adapters/pdf-extractor";
+import { getCached, loadCache } from "../storage/translation-cache";
+import { segmentCacheKey } from "./cache-keys";
+import { fingerprint } from "./hash";
+import { logger } from "./logger";
+import { SEGMENTER_VERSION, splitPageIntoParagraphs } from "./text-segmenter";
+import { looksLikeReference } from "./text-segmenter";
+import type { AttachmentDocument, PageRecord, SegmentRecord } from "./types";
+
+/**
+ * Owns the extracted documents for this session.
+ *
+ * Stage 2 keeps them in memory: the workspace can be closed and reopened
+ * without re-extracting, but nothing survives a Zotero restart yet. Stage 4
+ * replaces the `Map` with the persistent cache without changing this API, which
+ * is why every caller goes through `ensureDocument()` instead of touching
+ * extraction directly.
+ *
+ * Concurrent calls for the same attachment share one extraction - opening the
+ * workspace twice must never run the extractor twice.
+ */
+
+const MODULE = "document";
+
+const documents = new Map<number, AttachmentDocument>();
+const inflight = new Map<number, Promise<AttachmentDocument>>();
+
+export function getDocument(attachmentID: number): AttachmentDocument | null {
+  return documents.get(attachmentID) ?? null;
+}
+
+export function listDocuments(): AttachmentDocument[] {
+  return [...documents.values()];
+}
+
+export function isExtracting(attachmentID: number): boolean {
+  return inflight.has(attachmentID);
+}
+
+/**
+ * Returns the document for an attachment, extracting it on first use.
+ * Errors surface to the caller with a stable error code.
+ */
+export async function ensureDocument(
+  attachmentID: number,
+): Promise<AttachmentDocument> {
+  const existing = documents.get(attachmentID);
+  if (existing) {
+    return existing;
+  }
+  const pending = inflight.get(attachmentID);
+  if (pending) {
+    return pending;
+  }
+
+  const promise = buildDocument(attachmentID)
+    .then((document) => {
+      documents.set(attachmentID, document);
+      return document;
+    })
+    .finally(() => {
+      inflight.delete(attachmentID);
+    });
+
+  inflight.set(attachmentID, promise);
+  return promise;
+}
+
+export function invalidateDocument(attachmentID: number): void {
+  documents.delete(attachmentID);
+  logger.debug(MODULE, `invalidated document for attachment ${attachmentID}`);
+}
+
+export function clearDocuments(): void {
+  documents.clear();
+  inflight.clear();
+}
+
+async function buildDocument(
+  attachmentID: number,
+): Promise<AttachmentDocument> {
+  const attachment = Zotero.Items.get(attachmentID);
+  if (!attachment) {
+    throw new ExtractionError(
+      "not_attachment",
+      `No item with id ${attachmentID}`,
+    );
+  }
+
+  const extraction = await extractPdfPages(attachmentID);
+  const now = Date.now();
+
+  const pages: PageRecord[] = extraction.pages.map((page) =>
+    buildPage(attachmentID, page, now),
+  );
+
+  let attachmentHash: string | null = null;
+  try {
+    attachmentHash = (await attachment.attachmentHash) ?? null;
+  } catch (error) {
+    // A missing hash only weakens cache invalidation; it must not block work.
+    logger.warn(
+      MODULE,
+      `could not read attachment hash for ${attachment.libraryKey}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+
+  const document: AttachmentDocument = {
+    attachmentID,
+    libraryID: attachment.libraryID,
+    attachmentKey: attachment.libraryKey,
+    attachmentHash,
+    pageCount: pages.length,
+    pages,
+    status: "pending",
+    extraction: extraction.report,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  /**
+   * Resume: a translation cached in an earlier session is applied to the page
+   * model here, so a reopened workspace paints finished pages immediately and
+   * never pays for them again. Cache identity includes the attachment's bytes,
+   * the model, the prompt and the segmenter version (see storage/
+   * translation-cache.ts), so anything that would change the answer misses.
+   */
+  const cached = await loadCache(document.attachmentKey, attachmentHash);
+  if (cached.size) {
+    let restored = 0;
+    for (const page of document.pages) {
+      for (const segment of page.segments) {
+        if (segment.kind !== "paragraph") {
+          continue;
+        }
+        const entry = getCached(
+          document.attachmentKey,
+          segmentCacheKey(document, page, segment),
+        );
+        if (!entry) {
+          continue;
+        }
+        segment.targetText = entry.targetText;
+        segment.status = "done";
+        segment.errorCode = null;
+        segment.updatedAt = entry.createdAt;
+        restored++;
+      }
+      const prose = page.segments.filter((s) => s.kind === "paragraph");
+      page.doneCount = prose.filter((s) => s.status === "done").length;
+      page.status =
+        page.doneCount === 0
+          ? "pending"
+          : page.doneCount === prose.length
+            ? "done"
+            : "partial";
+    }
+    if (restored) {
+      logger.info(
+        MODULE,
+        `restored ${restored} cached translation(s) for ${document.attachmentKey}`,
+      );
+    }
+  }
+
+  logger.info(
+    MODULE,
+    `built document for ${attachment.libraryKey}: ${pages.length} page(s), ` +
+      `segmenter v${SEGMENTER_VERSION}, ` +
+      `segments=${pages.reduce((sum, page) => sum + page.segments.length, 0)}`,
+  );
+  return document;
+}
+
+function buildPage(
+  attachmentID: number,
+  page: ExtractedPage,
+  now: number,
+): PageRecord {
+  // Blocks arrive in reading order and already carry their position, type size
+  // and kind, so nothing has to be re-segmented here. text-segmenter is still
+  // the source of the formula heuristic for the blocks' classification.
+  const segments: SegmentRecord[] = page.blocks.map((block, ordinal) => {
+    const sourceHash = fingerprint(block.text);
+    /**
+     * Reference entries are marked here rather than translated and thrown away
+     * later: the kind is what keeps them out of the request queue, out of the
+     * "pending" count and out of the progress percentage (requirement 6.5).
+     */
+    const kind =
+      block.kind === "paragraph" && looksLikeReference(block.text)
+        ? "reference"
+        : block.kind;
+    return {
+      segmentID: `${attachmentID}:${page.pageIndex}:${ordinal}:${sourceHash}`,
+      attachmentID,
+      pageIndex: page.pageIndex,
+      ordinal,
+      kind,
+      rect: block.rect,
+      fontSize: block.fontSize,
+      indent: block.indent,
+      column: block.column,
+      sourceText: block.text,
+      sourceHash,
+      targetText: null,
+      status: "pending",
+      attempts: 0,
+      errorCode: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+
+  return {
+    attachmentID,
+    pageIndex: page.pageIndex,
+    width: page.width,
+    height: page.height,
+    images: page.images,
+    imageCount: page.images.length,
+    // Printed page labels are not available yet; null means "unknown", and the
+    // UI falls back to the physical page number.
+    displayLabel: null,
+    text: page.text,
+    textHash: fingerprint(page.text),
+    segments,
+    status: page.text ? "pending" : "done",
+    doneCount: 0,
+    error: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}

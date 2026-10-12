@@ -1,0 +1,634 @@
+import { createDispatcher, type Dispatcher } from "../adapters/dispatcher";
+import { Cancellation } from "../adapters/translation-provider";
+import { segmentCacheKey } from "./cache-keys";
+import { dropCached, putCached } from "../storage/translation-cache";
+import { getDocument } from "./document-service";
+import { TranslationError } from "./errors";
+import { fingerprint } from "./hash";
+import { logger } from "./logger";
+import { buildSystemPrompt, buildUserPrompt } from "./prompt";
+import { TranslationQueue, type TaskPriority } from "./task-queue";
+import { getTranslationSettings, targetLanguageName } from "./settings";
+import { getString } from "../utils/locale";
+import { appendViewLog } from "./view-log";
+import type {
+  AttachmentDocument,
+  PageRecord,
+  SegmentRecord,
+  TranslationErrorCode,
+} from "./types";
+
+/**
+ * Translates pages of an extracted document.
+ *
+ * Every page becomes a task on the one global queue (`task-queue.ts`), which owns
+ * the concurrency limit and the priorities, so the page the reader is looking at
+ * is never behind a prefetch and two pages cannot each start their own pool.
+ * Finished segments go into the persistent cache and into the page model, which
+ * is what makes a restart resume instead of re-translating.
+ *
+ * Only `paragraph` segments are sent to the model. `formula` and `table`
+ * segments are kept verbatim - see text-segmenter.ts and pdf-blocks.ts for why.
+ */
+
+const MODULE = "translation";
+
+/**
+ * Concurrency is read per pump so a settings change applies to the next task.
+ */
+export const translationQueue = new TranslationQueue(
+  () => getTranslationSettings().concurrency,
+);
+
+/** Cancellation handles by task id, so a queued page can be stopped too. */
+const cancellations = new Map<string, Cancellation>();
+/** Completion promises by task id, so a second caller joins instead of forking. */
+const pending = new Map<string, Promise<PageProgress>>();
+
+/**
+ * Notifies views that a page's translation state changed.
+ *
+ * The view must redraw when a translation finishes, and the translation can be
+ * started from more than one place (the workspace button, a future queue). Going
+ * through the service means the UI never misses the final state, which is
+ * exactly what happened while testing: a caller that invoked the service
+ * directly got no redraw at the end and the page kept showing partial results.
+ */
+type PageUpdateListener = (attachmentID: number, pageIndex: number) => void;
+const listeners = new Set<PageUpdateListener>();
+
+export function onPageUpdated(listener: PageUpdateListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function notifyPageUpdated(attachmentID: number, pageIndex: number): void {
+  for (const listener of listeners) {
+    try {
+      listener(attachmentID, pageIndex);
+    } catch {
+      /* a broken listener must not break the translation */
+    }
+  }
+}
+
+export interface PageProgress {
+  total: number;
+  done: number;
+  failed: number;
+  running: boolean;
+  /** Set when the whole page stopped because of one fatal error. */
+  error?: { code: TranslationErrorCode; message: string };
+}
+
+export interface TranslatePageCallbacks {
+  onProgress?(progress: PageProgress): void;
+  onSegmentUpdated?(segment: SegmentRecord): void;
+}
+
+function key(attachmentID: number, pageIndex: number): string {
+  return `${attachmentID}:${pageIndex}`;
+}
+
+export function isTranslating(
+  attachmentID: number,
+  pageIndex: number,
+): boolean {
+  return (
+    translationQueue.has(key(attachmentID, pageIndex)) ||
+    cancellations.has(key(attachmentID, pageIndex))
+  );
+}
+
+export function cancelPageTranslation(
+  attachmentID: number,
+  pageIndex: number,
+): boolean {
+  const id = key(attachmentID, pageIndex);
+  // Cancelling a *queued* page is the case requirement 8.5 is about: it must
+  // never start, and it must not leave a task behind that would start later.
+  const cancelled = translationQueue.cancel(id) || cancellations.has(id);
+  cancellations.get(id)?.cancel();
+  if (!cancelled) {
+    return false;
+  }
+  logger.info(MODULE, `translation cancelled for page ${pageIndex + 1}`);
+  return true;
+}
+
+export function cancelAllTranslations(): void {
+  for (const cancellation of cancellations.values()) {
+    cancellation.cancel();
+  }
+  translationQueue.cancelAll();
+  cancellations.clear();
+}
+
+/** Stops the background prefetches (queued or running) for an attachment. */
+export function cancelPrefetch(attachmentID?: number): number {
+  const cancelled = translationQueue.cancelPrefetch(attachmentID);
+  if (cancelled) {
+    logger.info(MODULE, `cancelled ${cancelled} prefetch task(s)`);
+  }
+  return cancelled;
+}
+
+export function queueSnapshot() {
+  return translationQueue.snapshot();
+}
+
+/** Lets views follow the queue without polling. */
+export function onQueueChanged(listener: () => void): () => void {
+  return translationQueue.onChange(() => listener());
+}
+
+export interface EnqueueOptions extends TranslatePageCallbacks {
+  priority?: TaskPriority;
+  /**
+   * Wipe the page's previous results first: the reader asked for a clean
+   * re-translation, not a fill-in of what is still missing. Only the explicit
+   * "translate this page" path sets it - prefetches and auto-translate must
+   * never discard finished work.
+   */
+  reset?: boolean;
+}
+
+/**
+ * Schedules a page and returns a promise for its completion.
+ *
+ * Callers that do not want to wait (prefetch, the workspace's page-change hook)
+ * can ignore the promise; the queue keeps running and the view is notified
+ * through `onPageUpdated` either way.
+ */
+export function enqueuePageTranslation(
+  attachmentID: number,
+  pageIndex: number,
+  options: EnqueueOptions = {},
+): Promise<PageProgress> {
+  const id = key(attachmentID, pageIndex);
+  const existing = pending.get(id);
+  if (existing) {
+    return existing;
+  }
+  const cancellation = new Cancellation();
+  cancellations.set(id, cancellation);
+  let settle!: (progress: PageProgress) => void;
+  let fail!: (error: unknown) => void;
+  const completion = new Promise<PageProgress>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  pending.set(id, completion);
+
+  const accepted = translationQueue.enqueue({
+    id,
+    attachmentID,
+    pageIndex,
+    priority: options.priority ?? "user",
+    run: async () => {
+      try {
+        const progress = await runPageTranslation(
+          attachmentID,
+          pageIndex,
+          options,
+          cancellation,
+        );
+        settle(progress);
+      } catch (error) {
+        fail(error);
+        throw error;
+      } finally {
+        cancellations.delete(id);
+        pending.delete(id);
+      }
+    },
+    cancel: () => cancellation.cancel(),
+  });
+  if (!accepted) {
+    // Something already holds the id (a running task that is not in `pending`,
+    // e.g. a burst of calls before the map was set): report the current state
+    // rather than starting a second request for the same page.
+    pending.delete(id);
+    return Promise.resolve(currentProgress(attachmentID, pageIndex));
+  }
+  return completion;
+}
+
+/** Awaits a page's translation, scheduling it at user priority if needed. */
+export function translatePage(
+  attachmentID: number,
+  pageIndex: number,
+  callbacks: TranslatePageCallbacks = {},
+  options: { reset?: boolean } = {},
+): Promise<PageProgress> {
+  return enqueuePageTranslation(attachmentID, pageIndex, {
+    ...callbacks,
+    priority: "user",
+    reset: options.reset,
+  });
+}
+
+/**
+ * Re-translates only the segments of a page that failed.
+ *
+ * The toolbar button resets the whole page, which is wrong once most of it has
+ * translated: one paragraph that hit a throttled service should not cost the
+ * reader the other eleven. This clears the failed segments back to `pending` and
+ * re-queues the page; the regular path skips everything already `done` and
+ * drops nothing from the cache.
+ */
+export function retryFailedSegments(
+  attachmentID: number,
+  pageIndex: number,
+  callbacks: TranslatePageCallbacks = {},
+): Promise<PageProgress> {
+  const page = getDocument(attachmentID)?.pages[pageIndex];
+  if (page) {
+    for (const segment of page.segments) {
+      if (segment.status === "failed") {
+        segment.status = "pending";
+        segment.errorCode = null;
+        segment.targetText = null;
+      }
+    }
+  }
+  return enqueuePageTranslation(attachmentID, pageIndex, {
+    ...callbacks,
+    priority: "user",
+  });
+}
+
+/**
+ * Pre-translates the pages around the one on screen.
+ *
+ * Nearest first, and never the page itself or anything already finished or
+ * already queued (requirement 8.4). The radius comes from the settings, default
+ * 2 pages each way (requirement 6.2).
+ */
+export function prefetchAround(
+  attachmentID: number,
+  pageIndex: number,
+  radius: number,
+): number {
+  const document_ = getDocument(attachmentID);
+  if (!document_ || radius <= 0) {
+    return 0;
+  }
+  let queued = 0;
+  for (let distance = 1; distance <= radius; distance++) {
+    for (const index of [pageIndex + distance, pageIndex - distance]) {
+      if (index < 0 || index >= document_.pageCount) {
+        continue;
+      }
+      const page = document_.pages[index];
+      if (!page || page.status === "done") {
+        continue;
+      }
+      const id = key(attachmentID, index);
+      if (translationQueue.has(id) || pending.has(id)) {
+        continue;
+      }
+      void enqueuePageTranslation(attachmentID, index, {
+        priority: "prefetch",
+      }).catch(() => {
+        /* a prefetch failure must never surface as a page error */
+      });
+      queued++;
+    }
+  }
+  if (queued) {
+    logger.debug(
+      MODULE,
+      `prefetching ${queued} page(s) around ${pageIndex + 1}`,
+    );
+  }
+  return queued;
+}
+
+function currentProgress(
+  attachmentID: number,
+  pageIndex: number,
+): PageProgress {
+  const page = getDocument(attachmentID)?.pages[pageIndex];
+  const prose = (page?.segments ?? []).filter((s) => s.kind === "paragraph");
+  return {
+    total: prose.length,
+    done: prose.filter((s) => s.status === "done").length,
+    failed: prose.filter((s) => s.status === "failed").length,
+    running: isTranslating(attachmentID, pageIndex),
+  };
+}
+
+async function runPageTranslation(
+  attachmentID: number,
+  pageIndex: number,
+  callbacks: EnqueueOptions,
+  cancellation: Cancellation,
+): Promise<PageProgress> {
+  const document_ = getDocument(attachmentID);
+  if (!document_) {
+    throw new TranslationError(
+      "unknown",
+      "The text of this PDF has not been extracted yet",
+    );
+  }
+  const page = document_.pages[pageIndex];
+  if (!page) {
+    throw new TranslationError("unknown", `No page ${pageIndex}`);
+  }
+
+  const settings = getTranslationSettings();
+  // The dispatcher owns backend selection: it may be a single explicit provider
+  // or the automatic pool. The service below never learns which one it got.
+  const dispatcher = await createDispatcher();
+  appendViewLog(
+    "info",
+    getString("log-page-start", {
+      args: { page: pageIndex + 1, provider: dispatcher.label },
+    }),
+    attachmentID,
+  );
+  const systemPrompt = buildSystemPrompt({
+    targetLanguage: targetLanguageName(settings.targetLang),
+    sourceLanguage: settings.sourceLang,
+    customPrompt: settings.systemPrompt,
+    translateReferences: settings.translateReferences,
+  });
+  const cachingEnabled = settings.cacheEnabled;
+
+  /**
+   * References join the queue only when the user asks for them
+   * (`translateReferences`): by default the reader wants the citation intact and
+   * untranslated, and each entry would otherwise be its own request.
+   */
+  const translatable = (segment: SegmentRecord): boolean =>
+    segment.kind === "paragraph" ||
+    (segment.kind === "reference" && settings.translateReferences);
+  /**
+   * An explicit re-translation: wipe the page's results (and their cache
+   * entries) so a page that finished wrongly can be redone from scratch. The
+   * cache must go too - restoring the same broken text would be pointless.
+   */
+  if (callbacks.reset) {
+    const droppedKeys: string[] = [];
+    for (const segment of page.segments) {
+      if (!translatable(segment)) {
+        continue;
+      }
+      if (cachingEnabled) {
+        droppedKeys.push(
+          segmentCacheKey(document_, page, segment, { systemPrompt }),
+        );
+      }
+      segment.status = "pending";
+      segment.targetText = null;
+    }
+    if (droppedKeys.length) {
+      dropCached(document_.attachmentKey, droppedKeys);
+    }
+    page.doneCount = 0;
+    page.status = "pending";
+  }
+  const queue = page.segments.filter(
+    (segment) => translatable(segment) && segment.status !== "done",
+  );
+
+  const progress: PageProgress = {
+    total: queue.length,
+    done: page.segments.filter((segment) => segment.status === "done").length,
+    failed: 0,
+    running: queue.length > 0,
+  };
+  const emit = () => callbacks.onProgress?.({ ...progress });
+  const emitAll = () => {
+    emit();
+    notifyPageUpdated(attachmentID, pageIndex);
+  };
+  emitAll();
+
+  if (!queue.length) {
+    progress.running = false;
+    emitAll();
+    return progress;
+  }
+
+  let fatal: TranslationError | null = null;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(settings.concurrency, queue.length)) },
+    async () => {
+      while (queue.length) {
+        if (cancellation.cancelled || fatal) {
+          return;
+        }
+        const segment = queue.shift();
+        if (!segment) {
+          return;
+        }
+        try {
+          await translateSegment({
+            dispatcher,
+            systemPrompt,
+            page,
+            segment,
+            documentKey: document_.attachmentKey,
+            cacheKey: cachingEnabled
+              ? segmentCacheKey(document_, page, segment, { systemPrompt })
+              : null,
+            provider: dispatcher.id,
+            settings,
+            cancellation,
+            callbacks,
+          });
+          progress.done++;
+        } catch (error) {
+          if (cancellation.cancelled) {
+            return;
+          }
+          const translationError =
+            error instanceof TranslationError
+              ? error
+              : new TranslationError(
+                  "unknown",
+                  error instanceof Error ? error.message : String(error),
+                );
+          progress.failed++;
+          segment.status = "failed";
+          segment.errorCode = translationError.code;
+          segment.updatedAt = Date.now();
+          callbacks.onSegmentUpdated?.(segment);
+          appendViewLog(
+            "error",
+            getString("log-segment-failed", {
+              args: {
+                page: pageIndex + 1,
+                ordinal: segment.ordinal + 1,
+                message: `${translationError.message} [${translationError.code}]`,
+              },
+            }),
+            attachmentID,
+          );
+          logger.warn(
+            MODULE,
+            `segment ${segment.ordinal + 1} of page ${pageIndex + 1} failed: ` +
+              `${translationError.code} - ${translationError.message}`,
+          );
+          // A bad key or an empty balance will fail every remaining request, so
+          // stop the page instead of burning quota on certain failures.
+          if (
+            translationError.code === "provider_unavailable" ||
+            translationError.code === "auth_failed" ||
+            translationError.code === "insufficient_balance" ||
+            translationError.code === "bad_request" ||
+            translationError.code === "config_missing"
+          ) {
+            fatal = translationError;
+            return;
+          }
+        } finally {
+          emitAll();
+        }
+      }
+    },
+  );
+
+  try {
+    await Promise.all(workers);
+  } finally {
+    progress.running = false;
+  }
+
+  // Formulas are deliberately never translated, so they must not count as
+  // outstanding work - otherwise a page with an equation would report "partial"
+  // forever.
+  const prose = page.segments.filter((segment) => segment.kind === "paragraph");
+  const doneCount = prose.filter((s) => s.status === "done").length;
+  const failedCount = prose.filter((s) => s.status === "failed").length;
+  page.doneCount = doneCount;
+  page.status =
+    doneCount === prose.length
+      ? "done"
+      : doneCount > 0
+        ? "partial"
+        : failedCount > 0
+          ? "failed"
+          : "pending";
+  page.updatedAt = Date.now();
+  document_.updatedAt = page.updatedAt;
+
+  if (fatal) {
+    progress.error = {
+      code: (fatal as TranslationError).code,
+      message: (fatal as TranslationError).message,
+    };
+    appendViewLog(
+      "error",
+      getString("log-page-fatal", {
+        args: {
+          page: pageIndex + 1,
+          message: `${(fatal as TranslationError).message} [${(fatal as TranslationError).code}]`,
+        },
+      }),
+      attachmentID,
+    );
+  }
+  emitAll();
+  appendViewLog(
+    "info",
+    cancellation.cancelled
+      ? getString("log-page-cancelled", { args: { page: pageIndex + 1 } })
+      : getString("log-page-done", {
+          args: { page: pageIndex + 1, done: doneCount, total: prose.length },
+        }),
+    attachmentID,
+  );
+  logger.info(
+    MODULE,
+    // Counted against prose: formulas and tables are never sent to the model, so
+    // counting them would report a finished page as incomplete.
+    `page ${pageIndex + 1} of ${document_.attachmentKey}: ${doneCount}/${prose.length} prose segment(s) translated` +
+      (cancellation.cancelled ? " (cancelled)" : ""),
+  );
+  return progress;
+}
+
+interface TranslateSegmentArgs {
+  dispatcher: Dispatcher;
+  systemPrompt: string;
+  page: PageRecord;
+  segment: SegmentRecord;
+  /** Attachment key, for the cache. */
+  documentKey: string;
+  /** Cache key of this segment, or null when caching is off. */
+  cacheKey: string | null;
+  /** Which backend this dispatcher is, for the cache's metadata. */
+  provider: string;
+  settings: ReturnType<typeof getTranslationSettings>;
+  cancellation: Cancellation;
+  callbacks: TranslatePageCallbacks;
+}
+
+async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
+  const { dispatcher, systemPrompt, page, segment, settings } = args;
+
+  segment.status = "translating";
+  segment.attempts++;
+  segment.updatedAt = Date.now();
+  args.callbacks.onSegmentUpdated?.(segment);
+
+  const previous = page.segments[segment.ordinal - 1];
+  const next = page.segments[segment.ordinal + 1];
+  const userPrompt = buildUserPrompt({
+    sourceText: segment.sourceText,
+    previous:
+      previous?.targetText && settings.contextMaxChars > 0
+        ? {
+            sourceText: previous.sourceText,
+            targetText: previous.targetText,
+          }
+        : undefined,
+    nextSourceText:
+      next && settings.contextMaxChars > 0 ? next.sourceText : undefined,
+  });
+
+  const response = await dispatcher.translate({
+    sourceText: segment.sourceText,
+    systemPrompt,
+    userPrompt,
+    sourceLang: settings.sourceLang,
+    targetLang: settings.targetLang,
+    signal: args.cancellation,
+    // Chinese output is typically shorter than the English source; a generous
+    // cap still catches runaway output without truncating normal paragraphs.
+    maxOutputTokens: Math.min(
+      8000,
+      Math.max(512, Math.round(segment.sourceText.length * 1.2)),
+    ),
+  });
+
+  args.cancellation.throwIfCancelled();
+  segment.targetText = response.targetText;
+  segment.status = "done";
+  segment.errorCode = null;
+  segment.updatedAt = Date.now();
+
+  /**
+   * Store the finished translation. Written through the cache's coalescing
+   * writer, so a page's worth of segments costs one file write (requirement 9.5:
+   * an interrupted run must not lose what already succeeded).
+   */
+  if (args.cacheKey) {
+    putCached(args.documentKey, args.cacheKey, {
+      targetText: segment.targetText,
+      provider: args.provider,
+      model: response.model,
+      createdAt: Date.now(),
+    });
+  }
+  args.callbacks.onSegmentUpdated?.(segment);
+}
+
+export function summarize(document_: AttachmentDocument): string {
+  const pages = document_.pages;
+  const done = pages.filter((page) => page.status === "done").length;
+  return `${done}/${pages.length} page(s) translated`;
+}
