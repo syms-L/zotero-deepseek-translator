@@ -71,7 +71,9 @@ export async function httpRequest(
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
         cancelRequest?.();
-        reject(new Error(`The request timed out after ${options.timeoutMs} ms`));
+        reject(
+          new Error(`The request timed out after ${options.timeoutMs} ms`),
+        );
       }, options.timeoutMs);
     });
     return await raceCancellation(

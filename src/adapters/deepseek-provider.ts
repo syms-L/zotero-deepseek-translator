@@ -177,7 +177,9 @@ export class DeepSeekProvider implements TranslationProvider {
         timer = setTimeout(() => {
           cancelRequest?.();
           reject(
-            new Error(`The request timed out after ${this.options.timeoutMs} ms`),
+            new Error(
+              `The request timed out after ${this.options.timeoutMs} ms`,
+            ),
           );
         }, this.options.timeoutMs);
       });

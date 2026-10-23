@@ -127,9 +127,7 @@ export function createHighlight(
   return createAnnotation("highlight", options);
 }
 
-export function createNote(
-  options: CreateAnnotationOptions,
-): Promise<boolean> {
+export function createNote(options: CreateAnnotationOptions): Promise<boolean> {
   return createAnnotation("note", options);
 }
 
@@ -201,7 +199,10 @@ function parsePosition(item: Zotero.Item): AnnotationPosition | null {
       pageIndex?: unknown;
       rects?: unknown;
     };
-    if (typeof position.pageIndex !== "number" || !Array.isArray(position.rects)) {
+    if (
+      typeof position.pageIndex !== "number" ||
+      !Array.isArray(position.rects)
+    ) {
       return null;
     }
     const rects = position.rects.filter(
