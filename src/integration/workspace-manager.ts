@@ -3,7 +3,11 @@ import { clearDocuments, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { createWorkspaceView } from "../ui/workspace-view";
 import type { WorkspaceView } from "../ui/workspace-view";
-import { getWorkspaceHost, initWorkspaceHost } from "./tabs-host";
+import {
+  buildWorkspaceTabTitle,
+  getWorkspaceHost,
+  initWorkspaceHost,
+} from "./tabs-host";
 
 /**
  * Ties the workspace host (where a workspace is shown) to the workspace view
@@ -52,9 +56,13 @@ export function openWorkspace(attachmentID: number): boolean {
     return false;
   }
 
-  const container = host.open(attachmentID, buildTitle(attachment), () => {
-    releaseWorkspace(attachmentID);
-  });
+  const container = host.open(
+    attachmentID,
+    buildWorkspaceTabTitle(attachment),
+    () => {
+      releaseWorkspace(attachmentID);
+    },
+  );
   if (!container) {
     return false;
   }
@@ -115,11 +123,4 @@ function destroyView(attachmentID: number): void {
   }
   views.delete(attachmentID);
   view.destroy();
-}
-
-function buildTitle(attachment: Zotero.Item): string {
-  const title = attachment.getField("title");
-  return typeof title === "string" && title.trim()
-    ? title.trim()
-    : `PDF ${attachment.id}`;
 }

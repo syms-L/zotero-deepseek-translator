@@ -3,7 +3,12 @@ import { logCapabilityReport } from "./core/capabilities";
 import { logger } from "./core/logger";
 import { cancelAllTranslations } from "./core/translation-service";
 import { runDevVerification } from "./dev/verify-pipeline";
-import { registerItemPane, unregisterItemPane } from "./integration/item-pane";
+import {
+  installItemPaneEntrypoints,
+  registerItemPane,
+  uninstallItemPaneEntrypoints,
+  unregisterItemPane,
+} from "./integration/item-pane";
 import {
   registerPreferencePane,
   unregisterPreferencePane,
@@ -88,11 +93,13 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
   win.MozXULElement.insertFTLIfNeeded(`${config.addonRef}-mainWindow.ftl`);
 
   registerStyleSheet(win);
+  installItemPaneEntrypoints(win);
   logger.debug(MODULE, "main window prepared");
 }
 
 async function onMainWindowUnload(win: Window): Promise<void> {
   try {
+    uninstallItemPaneEntrypoints(win as _ZoteroTypes.MainWindow);
     win.document.getElementById(STYLE_ELEMENT_ID)?.remove();
   } catch {
     // A dead wrapper cannot be cleaned up; Zotero already dropped the DOM.
@@ -116,6 +123,11 @@ function onShutdown(): void {
   // Close before unregistering the entry points so that no workspace is left
   // pointing at a removed item pane section.
   closeAllWorkspaces();
+  for (const win of Zotero.getMainWindows()) {
+    if (isWindowAlive(win)) {
+      uninstallItemPaneEntrypoints(win);
+    }
+  }
   unregisterItemPane();
   unregisterPreferencePane();
 

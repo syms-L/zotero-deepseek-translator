@@ -47,6 +47,14 @@ export interface TranslatedPageOptions {
   /** PDF points -> CSS pixels. */
   scale: number;
   devicePixelRatio: number;
+  /**
+   * Segments the reader asked to see in the original language again.
+   *
+   * Their translation stays in the model and the cache; skipping them here means
+   * the block is neither erased nor redrawn, so the original page shows through.
+   * Edit mode drives this set - clicking a translated block toggles it.
+   */
+  hiddenSegments?: ReadonlySet<string>;
 }
 
 export interface TranslatedPageResult {
@@ -54,6 +62,15 @@ export interface TranslatedPageResult {
   pendingBlocks: number;
   /** True when a block needed more room than its original rectangle. */
   overflowed: boolean;
+  /** Rendered lines, used by the transparent selectable text layer. */
+  textItems: TranslatedTextItem[];
+}
+
+export interface TranslatedTextItem {
+  text: string;
+  left: number;
+  top: number;
+  fontSize: number;
 }
 
 interface LaidOutBlock {
@@ -78,7 +95,12 @@ export function renderTranslatedPage(
     "2d",
   ) as unknown as CanvasRenderingContext2D | null;
   if (!context) {
-    return { translatedBlocks: 0, pendingBlocks: 0, overflowed: false };
+    return {
+      translatedBlocks: 0,
+      pendingBlocks: 0,
+      overflowed: false,
+      textItems: [],
+    };
   }
   const scale = options.scale > 0 ? options.scale : 1;
   const dpr = Math.min(2, options.devicePixelRatio || 1);
@@ -86,7 +108,13 @@ export function renderTranslatedPage(
   const pageHeight = page.height * scale;
 
   // Lay the translated blocks out first: their size decides the canvas height.
-  const { blocks, overflowed } = layoutBlocks(page, context, scale, dpr);
+  const { blocks, overflowed } = layoutBlocks(
+    page,
+    context,
+    scale,
+    dpr,
+    options.hiddenSegments,
+  );
   const extraHeight = blocks.reduce(
     (bottom, block) => Math.max(bottom, block.top + block.height + 6),
     pageHeight,
@@ -172,10 +200,19 @@ export function renderTranslatedPage(
       `pending=${page.segments.length - blocks.length}` +
       (overflowed ? " (a block needed more room)" : ""),
   );
+  const textItems = blocks.flatMap((block) =>
+    block.lines.map((line, index) => ({
+      text: line,
+      left: index === 0 ? block.left + block.indent : block.left,
+      top: block.top + index * block.lineHeight,
+      fontSize: block.fontSize,
+    })),
+  );
   return {
     translatedBlocks: blocks.length,
     pendingBlocks: page.segments.length - blocks.length,
     overflowed,
+    textItems,
   };
 }
 
@@ -184,6 +221,7 @@ function layoutBlocks(
   context: CanvasRenderingContext2D,
   scale: number,
   dpr: number,
+  hiddenSegments?: ReadonlySet<string>,
 ): { blocks: LaidOutBlock[]; overflowed: boolean } {
   const blocks: LaidOutBlock[] = [];
   const cursors = new Map<number, number>();
@@ -192,6 +230,11 @@ function layoutBlocks(
   for (const segment of page.segments) {
     // Only prose with a finished translation replaces anything on the page.
     if (segment.kind !== "paragraph" || !segment.targetText) {
+      continue;
+    }
+    // The reader switched this block back to the original language: leaving it
+    // out means the background page keeps its own text there.
+    if (hiddenSegments?.has(segment.segmentID)) {
       continue;
     }
     /**

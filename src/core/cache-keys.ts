@@ -1,7 +1,7 @@
 import { getBaseUrl, getModel } from "../storage/credential-store";
 import { cacheKey, type CacheKeyParts } from "../storage/translation-cache";
 import { fingerprint } from "./hash";
-import { buildSystemPrompt } from "./prompt";
+import { buildSystemPrompt, PROMPT_VERSION } from "./prompt";
 import { getTranslationSettings, targetLanguageName } from "./settings";
 import { SEGMENTER_VERSION } from "./text-segmenter";
 import type { AttachmentDocument, PageRecord, SegmentRecord } from "./types";
@@ -21,6 +21,8 @@ export function segmentCacheKey(
   options: {
     /** Overrides the current settings, for callers that already read them. */
     systemPrompt?: string;
+    /** Marks translations whose result depends on a continuation context. */
+    contextKey?: string;
   } = {},
 ): string {
   const settings = getTranslationSettings();
@@ -43,7 +45,12 @@ export function segmentCacheKey(
     targetLang: settings.targetLang,
     model: isLlm ? getModel() : "",
     baseUrl: isLlm ? getBaseUrl() : "",
-    promptHash: fingerprint(systemPrompt),
+    // The version is folded in so that a prompt change invalidates cached
+    // translations even for readers who supplied their own prompt: their text
+    // never changes, but the rules around it (here, the symbol placeholders) do.
+    promptHash: fingerprint(
+      `${PROMPT_VERSION}\u0000${systemPrompt}\u0000${options.contextKey ?? ""}`,
+    ),
     segmenterVersion: SEGMENTER_VERSION,
   };
   return cacheKey(parts);

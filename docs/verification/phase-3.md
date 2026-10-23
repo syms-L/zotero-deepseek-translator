@@ -1,5 +1,10 @@
 # Phase 3 verification record
 
+> **Historical record:** This file collects live DeepSeek and layout tests from
+> 2026-10-09/10, including later 0.8.x follow-ups. Its results do not verify the
+> new edit mode, annotations, symbol placeholders, or other 0.9.16 changes. See
+> [../current-status.md](../current-status.md) for the current status.
+
 Date: **2026-10-09**
 Host: Windows x64, Zotero **10.0.6**
 Artifact: development build of the add-on (identical to the shipped code except

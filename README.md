@@ -1,141 +1,153 @@
+<p align="center">
+  <img src="addon/content/icons/deepseek-translator-96.png" width="128" height="128" alt="DeepSeek Academic Translator 图标">
+</p>
+
 # DeepSeek Academic Translator
 
-面向学术论文阅读场景的 Zotero 翻译插件（暂定名 **DeepSeek Academic Translator**）。
+一个面向 **Zotero 10** 的 PDF 翻译插件，能够基于 **DeepSeek API** 实现页面尺度保持的 PDF 全文翻译。当前版本 **1.0**。
 
-目标平台：**Zotero 10.0.6**（2026-10-07 发布的当前稳定版，内核 Mozilla 140.17.0esr）。
+目标平台：**Zotero 10.0.6**（`strict_min_version: 10.0`，
+`strict_max_version: 10.0.*`），开发与真机验证环境为 Windows x64。
 
-## 当前状态
+> 本文按 2026-10-23 的工作区源码更新。代码现状、验证边界和已知缺口见
+> [docs/current-status.md](docs/current-status.md)；`docs/verification/` 下的
+> 阶段报告是历史验收记录，不代表 1.0 的所有新增功能都已重新完成真机验收。
 
-**阶段 1、2 已验收。阶段 3（DeepSeek 逐页翻译）已交付。翻译来源扩展已实现（见下）。尚未开始阶段 4。**
+## 项目简介
 
-### 翻译来源扩展（本次新增）
+DeepSeek Academic Translator 为 Zotero 中的 PDF 论文提供独立翻译工作区。插件
+使用 pdf.js 提取文字、坐标和版面结构，将翻译结果重新排版到与原文尺寸一致的
+Canvas 中；原文与译文可以并排滚动、独立缩放，也可以切换为仅译文阅读。
 
-后端翻译来源从"只有 DeepSeek"扩展为**多个来源统一接口**，业务层完全不知道文本最终发往哪里。
+默认使用 DeepSeek API，同时支持免费在线服务、本地部署服务和正式商业 API。
+翻译任务、并发控制、失败重试、缓存和跨页续段上下文均在插件内统一管理。
 
-- 统一接口 `TranslationProvider`（`src/adapters/translation-provider.ts`）区分两类后端：
-  `llm`（提示词驱动，如 DeepSeek）与 `mt`（传统机器翻译，如 Google/Bing）。
-- **免费来源**：Google 翻译、Bing 翻译、DeepL（网页端点）、MyMemory，全部无需 API Key。
-  其中 Google 需要请求令牌 `tk`，算法已移植（`src/adapters/mt/google.ts`）。
-- **本地部署来源**：LibreTranslate、MTranServer，配置里可改地址，离线零成本。
-- **机器翻译基类**（`src/adapters/mt/mt-base.ts`）统一补上用户要求的
-  **分块 + 限速 + 失败退避**：长文本按句切分、按服务设置最小请求间隔、只对可恢复错误退避重试。
-- **自动模式**（`src/adapters/dispatcher.ts`）：先探测各来源可用性（结果缓存 5 分钟），
-  再把同一页的不同段落分派给可用来源，单个来源失败即摘除并切换下一个；全部失败才报 `provider_unavailable`。
-- 设置面板新增"翻译来源"下拉（自动 / DeepSeek / Google / Bing / DeepL / MyMemory / MTranServer / LibreTranslate）
-  与"测试全部来源"按钮。
+## 主要能力
 
-免费接口为逆向公开端点（非官方、可能失效），因此默认来源仍是 DeepSeek；在设置中切换到
-「自动」或某个免费来源即可零成本翻译。
+- **按原版面阅读和翻译 PDF**：使用随插件分发的 pdf.js 4.x 提取文字与坐标，
+  识别双栏、段落、标题、表格、公式和图片，在右侧 Canvas 中按原版面绘制译文。
+- **可选择、可复制、可标注的原文页**：Canvas 上覆盖透明文本层；选中原文后可直接
+  复制，或通过浮动工具栏创建 Zotero 高亮和便签。标注写入 Zotero 库，与原生阅读器
+  使用同一份标注数据。
+- **逐页翻译工作区**：上一页/下一页、页码跳转、双栏同步滚动、页内进度、取消、
+  失败段重试、翻译来源切换和来源可用性探测。新工作区默认开启同步滚动、关闭
+  自动翻译；顶栏可切换自动翻译、按 Ctrl+滚轮缩放和恢复自适应页面。翻页使用
+  `'<' [页码]/共页数 '>'`，并可切换“仅译文 / 原文对照”。
+  键盘上下键平滑滚动当前面板；左右键在无横向溢出时翻页，有横向溢出时平移页面。
+- **全局任务调度**：当前页、显式用户任务和后台预翻译三级优先级；所有页面共用
+  一个并发上限，重复页面任务会去重。
+- **持久缓存与恢复**：按附件保存译文，写入采用临时文件替换；重新打开文档时恢复
+  已完成段落，附件内容或提示词/分段版本变化后缓存失效。
+- **公式与符号保护**：公式区块不送翻译；行内数学符号在发送前替换为占位符，
+  返回后恢复。模型自行添加的 LaTeX 标记会被清理，目标为简体中文时会额外约束
+  输出字形。
+- **跨页/跨栏续段上下文**：同一段从左栏/上一页延续到另一栏/下一页时，两个版面
+  区块保持独立，但翻译请求会携带相邻原文，改善连接处的代词、术语和句法。
+- **手动区块纠错**：工作区的“编辑”模式显示识别区块。未识别为正文的区块可以
+  手动标记并翻译；已翻译区块可以逐块切换回原文显示，译文仍保留。
+- **运行信息**：条目面板提供来源探测、翻译统计、缓存状态和紧凑日志；日志详情
+  与统计配置使用主窗口浮层，避免条目面板高度溢出。
+- **中英文界面**：设置页、工作区、日志和统计字符串均提供 `zh-CN` / `en-US`。
+- **译文可选择复制**：译文 Canvas 上覆盖与最终排版一致的透明文本层，可直接选择
+  和复制译文。
 
-### 阶段 3 已实现
+## 翻译来源
 
-- DeepSeek Provider（OpenAI 兼容 `POST /chat/completions`），模型可配置，默认 `deepseek-flash`；默认关闭思考模式以省时省费。
-- 统一 `TranslationProvider` 接口，业务层不接触厂商返回结构。
-- 错误分类（认证/参数/余额/限流/网络/超时/服务端/空返回/截断/取消/未知）+ 指数退避 + 抖动 + 遵循 `Retry-After`；不可恢复错误不重试。
-- 逐页翻译：默认并发 3、可取消、逐段状态、页内进度；单段失败不影响其它段落。
-- **公式与图片的合理处置**：公式/公式化片段识别后**不送模型**，原样保留并标注；图片数量在译文栏明确提示（原文见左栏），不静默丢弃。
-- API Key 经 `Zotero.OSKeyStore`（系统钥匙串/DPAPI）加密存储；平台不支持时如实标注为未加密。
+业务层只依赖统一的 `TranslationProvider` / `Dispatcher` 接口。当前代码包含
+18 个来源适配器：
 
-### 阶段 3 实际验证结论
+- **大模型**：DeepSeek。
+- **免费在线端点**：Google、Bing、Lingva、有道、火山、海词、知网、金山词霸、
+  DeepL/DeepLX、MyMemory。
+- **本地部署**：MTranServer、LibreTranslate。
+- **需密钥的正式 API**：DeepL API、Microsoft Translator、Google Cloud
+  Translation、百度翻译、有道智云。
 
-用两篇真实论文直连 DeepSeek API 实测：综述论文第 1 页 9/9 段、生物论文第 1 页 12/12 段、
-第 8 页（最密）**73/73 段全部成功、0 失败**；识别出 5 处公式并原样保留；
-图片计数逐页正确（第 2 页 24 处、第 5 页 10 处）。
+默认来源是 DeepSeek。免费网页端点不是官方稳定接口，可能被限流、改协议或失效；
+正式使用时可在设置中选择自动、固定来源或本地服务。
 
-过程中定位到一个只会在真机暴露的缺陷：`Zotero.HTTP.request` 被当作自由函数调用导致
-`this._requestInternal is not a function`，**所有请求都失败**——用 mock 测是发现不了的。
+## 工作流
 
-详见 [docs/verification/phase-3.md](docs/verification/phase-3.md)。
+```text
+Zotero 条目 / PDF 附件
+  → 条目面板“打开翻译工作区”
+  → pdf.js 逐页提取文字、版面区块和图片
+  → 文档模型与段落哈希
+  → 全局翻译队列
+  → DeepSeek / 免费服务 / 本地服务 / 正式 API
+  → 持久缓存
+  → 原文 Canvas + 文本层 / 标注层
+  → 译文 Canvas + 可编辑区块层
+```
 
-当前仓库是可构建、可在真实 Zotero 10.0.6 中加载的插件工程（阶段 1 范围），
-外加阶段 0 的核验文档。
+工作区使用 `Zotero_Tabs.add` 在 Zotero 主窗口打开标签页。该接口属于 Zotero
+内部 API，相关依赖集中在 `src/integration/tabs-host.ts`。
 
-### 阶段 2 已实现
+## 安装
 
-- PDF 逐页文本提取：`Zotero.PDFWorker.getFullText()` + 分页符还原 + **页数一致性校验**，
-  校验失败自动降级为单页模式并告警。
-- 扫描版/无文本层 PDF 的显式识别（不让空文本冒充成功）。
-- 页眉页脚等重复行的检测（只报告，不擅自删除原文）。
-- 页面数据模型：内部 0 基索引 / 物理页码 / 显示标签三者分离，片段列表与原文哈希齐备。
-- 双栏工作区：原文 / 译文并列、列标题、上一页/下一页/页码跳转、当前页与总页数、同步滚动开关。
-- 工作区宿主抽象：以 `Zotero_Tabs` 打开主窗口标签页，同一 PDF 复用、不同 PDF 隔离。
-- 按页惰性渲染，长论文不会因一次性加载全文而卡顿。
+1. 安装 Zotero 10.0.x。
+2. 下载 `deepseek-academic-translator.xpi`。
+3. 在 Zotero 中打开“工具 → 插件”，点击齿轮按钮并选择“Install Add-on From File”。
+4. 选择下载的 XPI 文件并重启 Zotero。
+5. 打开 PDF 附件，在右侧条目面板展开“DeepSeek 学术翻译”，填写 DeepSeek API
+   Key 后即可打开翻译工作区。
 
-### 阶段 2 实际验证结论
+PDF 文本会发送到当前选择的翻译服务。译文缓存保存在本机；使用在线服务时，请根
+据论文内容和隐私要求选择可接受的服务。
 
-用真实论文（24 页、双栏、含公式与参考文献）在 Zotero 10.0.6 中实测：
-**24 页全部正确分页**（`totalPages == extractedPages == 24`，无降级、无空白页），
-233 ms 完成提取，共 229 个片段；工作区标签页成功挂载并渲染（原文 9 段 / 译文 9 个待译区块）。
-
-详见 [docs/verification/phase-2.md](docs/verification/phase-2.md)。
-
-**阶段 2 未验证项**：生产构建下点击入口的人工路径、同步滚动手感、扫描版 PDF、
-带工作区标签页重启的会话恢复。
-
-### 修订：0.2.0 修复了"双栏变上下堆叠"
-
-用户安装后反馈左右布局未生效，定位为**样式表未应用**（插件版本未变导致 Gecko
-复用了旧版本的 `chrome://` 缓存样式）。修复方式：
-
-1. 结构性布局改为 **inline 样式**，即使样式表完全加载失败也保证左右两栏；
-2. 样式表加载成功/失败都会写入日志，且「运行环境自检」新增 `plugin stylesheet` 一项；
-3. 版本号升到 **0.2.0** 以强制刷新缓存。
-
-已用"故意删除 styles.css 的 XPI"验证：样式表加载失败时布局依旧左右并排。
-详见 [docs/verification/phase-2.md](docs/verification/phase-2.md) 第 6 节。
-
-### 阶段 1 已实现
-
-- 以 `zotero-plugin-template` v3.1.0 为基线，依赖升级到 `zotero-plugin-toolkit` 6.0.0 / `zotero-types` 4.1.3。
-- `manifest.json` 锁定 Zotero 10：`strict_min_version: 10.0`、`strict_max_version: 10.0.*`。
-- 完整 bootstrap 生命周期（含主窗口 load/unload 钩子）与幂等清理。
-- 条目面板侧边栏入口（官方 `Zotero.ItemPaneManager.registerSection`），仅在存在 PDF 附件时可用，并可运行**运行环境自检**（真实 API 能力检测 + 日志）。
-- 最小设置面板（官方 `Zotero.PreferencePanes.register`）：启用开关、恢复默认值、环境自检。
-- 统一日志模块（`Zotero.debug`，带模块与级别标识，敏感信息脱敏）。
-- 简体中文与英文 FTL 资源。
-- 可复现构建：`npm run build` 产出 `.scaffold/build/deepseek-academic-translator.xpi`。
-
-### 阶段 1 实际验证结论
-
-在真实 Zotero 10.0.6（Windows x64）中启动并捕获 Zotero 自身调试输出：
-bootstrap 被调用、生命周期与日志正常、侧边栏入口与设置面板注册成功、
-**11/11 运行时 API 能力检测通过**（含 `Zotero_Tabs.add` 与 `Zotero.OSKeyStore`）。
-
-详见 [docs/verification/phase-1.md](docs/verification/phase-1.md)。
-
-**未验证项**（未完成，不得视为通过）：通过 Zotero UI 安装 `.xpi`、停用→启用往返；
-`npm run test`（scaffold 测试夹具在本机挂起）；macOS / Linux。
-
-## 开发
+## 构建
 
 ```powershell
 npm install
-npm run build          # 生成图标 → 打包 → tsc 类型检查
-npm run lint:check     # prettier + eslint
-npm start              # 用独立开发 profile 启动 Zotero 并加载插件
+npm run build
 ```
 
-构建产物：`.scaffold/build/deepseek-academic-translator.xpi`
+构建产物：
 
-安装与验证步骤见 [docs/development.md](docs/development.md)。
+```text
+.scaffold/build/deepseek-academic-translator.xpi
+```
 
-## 阶段 0 交付物
+常用检查：
 
-| 交付物                      | 文件                                                   |
-| --------------------------- | ------------------------------------------------------ |
-| 版本与兼容性核验报告        | [docs/compatibility.md](docs/compatibility.md)         |
-| 关键 API 对照表             | [docs/api-compatibility.md](docs/api-compatibility.md) |
-| 技术架构设计 + 依赖版本建议 | [docs/architecture.md](docs/architecture.md)           |
-| 分阶段开发计划              | [docs/roadmap.md](docs/roadmap.md)                     |
-| 主要风险及替代方案          | [docs/risks.md](docs/risks.md)                         |
+```powershell
+npx tsc --noEmit
+npm run lint:check
+node scripts/check-response-validation.mjs
+```
 
-## 三条必须先知道的事实修正
+开发环境、独立 profile、pdf.js 引导方式和真机日志抓取见
+[docs/development.md](docs/development.md)。
 
-1. Zotero 10.0.6 真实存在，可作为目标版本；但**当前公开 Git 镜像只有到 `10.0.5` 的 tag**，因此本轮核验基于 `10.0` 分支 HEAD（内容与 10.0.6 变更日志一致）。详见 [docs/compatibility.md](docs/compatibility.md)。
-2. 需求中候选模型 `deepseek4.1-flash` **不是有效模型 ID**。DeepSeek 官方有效 ID 为 `deepseek-flash` 与 `deepseek-v4-pro`。详见 [docs/compatibility.md](docs/compatibility.md)。
-3. `Zotero_Tabs.add` 存在，但属于主窗口内部全局对象，**不是官方文档化的公开 API**；`renderTextSelectionPopup` 是官方公开事件类型。详见 [docs/api-compatibility.md](docs/api-compatibility.md)。
+## 已知边界
+
+- 未实现阅读器原生划词翻译弹窗。“划词”目前指原文选择、复制和创建标注。
+- 扫描版 PDF 没有 OCR；没有文本层时只能明确报错，不能翻译。
+- 表格默认保留原文，不翻译单元格；检测到参考文献标题后，后续页面默认不再发送
+  文献条目，可在设置中开启参考文献翻译。
+- 只有 DeepSeek API Key 通过 `Zotero.OSKeyStore` 加密保存。其他付费来源的密钥
+  当前直接绑定到偏好设置，后续应迁移到统一安全存储。
+- 免费翻译端点、公式识别、表格识别和复杂 PDF 版面仍可能出现误判；手动编辑
+  区块是当前的兜底手段。
+- 自动构建、类型检查和验证脚本已具备，但自动化测试仍以启动测试和专项脚本为主，
+  尚未形成完整单元测试与 UI 回归套件。
+- macOS / Linux 未完成真机验收。
+
+## 文档
+
+| 文档                                                    | 内容                            |
+| ------------------------------------------------------- | ------------------------------- |
+| [current-status.md](docs/current-status.md)             | 1.0 代码现状、能力和验证边界    |
+| [architecture.md](docs/architecture.md)                 | 当前实际架构与关键设计          |
+| [layout-algorithms.md](docs/layout-algorithms.md)       | 版面算法决策、代价与回归记录    |
+| [roadmap.md](docs/roadmap.md)                           | 已完成阶段和后续工作            |
+| [development.md](docs/development.md)                   | 构建、开发、调试与验证          |
+| [risks.md](docs/risks.md)                               | 当前风险与缓解措施              |
+| [compatibility.md](docs/compatibility.md)               | 阶段 0 的 Zotero 10 兼容性调查  |
+| [api-compatibility.md](docs/api-compatibility.md)       | 阶段 0 的关键 API 对照          |
+| [verification/phase-3.md](docs/verification/phase-3.md) | DeepSeek 与版面翻译历史验收记录 |
 
 ## 许可与合规
 
-参考项目（如 zotero-pdf-translate）仅用于研究其接口用法与流程设计，不复用其代码。
-本仓库沿用模板的 **AGPL-3.0-or-later**；如需更换许可证，请在阶段 2 前告知。
+参考项目仅用于研究接口用法与流程设计，不复用其实现代码。本仓库使用
+**AGPL-3.0-or-later**。

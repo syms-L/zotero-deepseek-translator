@@ -14,6 +14,7 @@ item-multiple-pdfs = 发现 { $count } 个 PDF 附件，目前使用第一个。
 item-status-idle = 尚未提取文本。
 item-status-extracted = 已提取 { $pages } 页。
 item-open-workspace = 打开翻译工作区
+sidebar-toggle-tooltip = 显示或隐藏侧栏
 
 # 翻译工作区
 workspace-prev = 上一页
@@ -36,6 +37,13 @@ workspace-translate-page = 翻译本页
 workspace-cancel = 取消
 workspace-cancel-background = 停止预翻译
 workspace-retry-failed = 重试失败段
+workspace-edit = 编辑
+workspace-edit-done = 完成编辑
+workspace-edit-hint = 选择虚线区块后点“完成编辑”翻译；点击译文区块可切换原文。
+workspace-only-translation = 仅译文
+workspace-side-by-side = 原文对照
+workspace-auto-translate = 自动翻译
+workspace-fit-page = 自适应页面
 workspace-annotate-highlight = 高亮
 workspace-annotate-note = 便签
 workspace-annotate-note-placeholder = 输入便签内容…

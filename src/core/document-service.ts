@@ -2,10 +2,15 @@ import { ExtractionError, extractPdfPages } from "../adapters/pdf-extractor";
 import type { ExtractedPage } from "../adapters/pdf-extractor";
 import { getCached, loadCache } from "../storage/translation-cache";
 import { segmentCacheKey } from "./cache-keys";
+import { findSegmentNeighbors } from "./continuation";
 import { fingerprint } from "./hash";
 import { logger } from "./logger";
-import { SEGMENTER_VERSION, splitPageIntoParagraphs } from "./text-segmenter";
-import { looksLikeReference } from "./text-segmenter";
+import {
+  isReferenceHeading,
+  looksLikeReference,
+  SEGMENTER_VERSION,
+  splitPageIntoParagraphs,
+} from "./text-segmenter";
 import type { AttachmentDocument, PageRecord, SegmentRecord } from "./types";
 
 /**
@@ -91,8 +96,9 @@ async function buildDocument(
   const extraction = await extractPdfPages(attachmentID);
   const now = Date.now();
 
+  const referenceSection = { active: false };
   const pages: PageRecord[] = extraction.pages.map((page) =>
-    buildPage(attachmentID, page, now),
+    buildPage(attachmentID, page, now, referenceSection),
   );
 
   let attachmentHash: string | null = null;
@@ -138,7 +144,10 @@ async function buildDocument(
         }
         const entry = getCached(
           document.attachmentKey,
-          segmentCacheKey(document, page, segment),
+          segmentCacheKey(document, page, segment, {
+            contextKey: findSegmentNeighbors(document, segment)
+              .cacheDiscriminator,
+          }),
         );
         if (!entry) {
           continue;
@@ -179,6 +188,7 @@ function buildPage(
   attachmentID: number,
   page: ExtractedPage,
   now: number,
+  referenceSection: { active: boolean },
 ): PageRecord {
   // Blocks arrive in reading order and already carry their position, type size
   // and kind, so nothing has to be re-segmented here. text-segmenter is still
@@ -191,9 +201,14 @@ function buildPage(
      * "pending" count and out of the progress percentage (requirement 6.5).
      */
     const kind =
-      block.kind === "paragraph" && looksLikeReference(block.text)
+      block.kind === "paragraph" &&
+      (referenceSection.active || looksLikeReference(block.text))
         ? "reference"
         : block.kind;
+    // Keep the heading itself translatable, then mark everything after it.
+    if (isReferenceHeading(block.text)) {
+      referenceSection.active = true;
+    }
     return {
       segmentID: `${attachmentID}:${page.pageIndex}:${ordinal}:${sourceHash}`,
       attachmentID,

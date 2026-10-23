@@ -14,6 +14,7 @@ item-multiple-pdfs = { $count } PDF attachments found. The first one is used for
 item-status-idle = Text not extracted yet.
 item-status-extracted = { $pages } page(s) extracted.
 item-open-workspace = Open the translation workspace
+sidebar-toggle-tooltip = Show or hide the sidebar
 
 # Translation workspace
 workspace-prev = Previous page
@@ -36,6 +37,13 @@ workspace-translate-page = Translate this page
 workspace-cancel = Cancel
 workspace-cancel-background = Stop pre-translation
 workspace-retry-failed = Retry failed segments
+workspace-edit = Edit
+workspace-edit-done = Done editing
+workspace-edit-hint = Select dashed blocks, then choose "Done editing" to translate them. Click a translated block to toggle the original text.
+workspace-only-translation = Translation only
+workspace-side-by-side = Side by side
+workspace-auto-translate = Auto translate
+workspace-fit-page = Fit page
 workspace-annotate-highlight = Highlight
 workspace-annotate-note = Note
 workspace-annotate-note-placeholder = Note text

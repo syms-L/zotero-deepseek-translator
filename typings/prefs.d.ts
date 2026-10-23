@@ -42,6 +42,7 @@ declare namespace _ZoteroTypes {
       "perf.segmentMaxChars": number;
       "perf.contextMaxChars": number;
       "translate.auto": boolean;
+      "ui.autoTranslateResetV1": boolean;
       "prefetch.enabled": boolean;
       "prefetch.radius": number;
       "cache.enabled": boolean;

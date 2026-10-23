@@ -35,6 +35,11 @@ const MODULE = "item-pane";
 const PANE_ID = `${config.addonRef}-item-pane`;
 const HEADER_ICON = `chrome://${config.addonRef}/content/icons/section-16.svg`;
 const SIDENAV_ICON = `chrome://${config.addonRef}/content/icons/section-20.svg`;
+const LEGACY_SIDEBAR_TOGGLE_ID = `${config.addonRef}-sidebar-toggle`;
+const SIDENAV_IDS = [
+  "zotero-view-item-sidenav",
+  "zotero-context-pane-sidenav",
+] as const;
 
 type SectionHookArgs = _ZoteroTypes.ItemPaneManagerSection.SectionHookArgs;
 
@@ -52,6 +57,13 @@ interface PdfContext {
  * find the registration and silently fails.
  */
 let registeredPaneID: string | null = null;
+
+type SidenavListener = {
+  click: (event: Event) => void;
+  keydown: (event: Event) => void;
+};
+
+const sidenavListeners = new WeakMap<Element, SidenavListener>();
 
 /**
  * Wakes the statistics line and the log strip whenever translation state moves.
@@ -133,6 +145,103 @@ export function unregisterItemPane(): void {
   const removed = Zotero.ItemPaneManager.unregisterSection(registeredPaneID);
   logger.info(MODULE, `section unregistered: ${registeredPaneID} (${removed})`);
   registeredPaneID = null;
+}
+
+/**
+ * Replaces the two side-panel entry points without changing Zotero's section
+ * API:
+ *
+ * - the section's vertical icon opens the workspace directly;
+ * - the gear button in the workspace header controls the sidebar instead.
+ *
+ * The click is captured on the sidenav parent so Zotero's own handler can be
+ * stopped before it expands the section, while context menus and keyboard
+ * focus behavior stay untouched.
+ */
+export function installItemPaneEntrypoints(win: _ZoteroTypes.MainWindow): void {
+  const doc = win.document;
+  // Remove the top-tab-bar button installed by the previous layout.
+  doc.getElementById(LEGACY_SIDEBAR_TOGGLE_ID)?.remove();
+  for (const id of SIDENAV_IDS) {
+    const sidenav = doc.getElementById(id);
+    if (!sidenav || sidenavListeners.has(sidenav)) {
+      continue;
+    }
+    const listener: SidenavListener = {
+      click: (event) => handleSidenavWorkspaceOpen(event),
+      keydown: (event) => {
+        const keyboardEvent = event as KeyboardEvent;
+        if (keyboardEvent.key !== "Enter" && keyboardEvent.key !== " ") {
+          return;
+        }
+        handleSidenavWorkspaceOpen(event);
+      },
+    };
+    sidenav.addEventListener("click", listener.click, true);
+    sidenav.addEventListener("keydown", listener.keydown, true);
+    sidenavListeners.set(sidenav, listener);
+  }
+}
+
+export function uninstallItemPaneEntrypoints(
+  win: _ZoteroTypes.MainWindow,
+): void {
+  const doc = win.document;
+  for (const id of SIDENAV_IDS) {
+    const sidenav = doc.getElementById(id);
+    const listener = sidenav ? sidenavListeners.get(sidenav) : undefined;
+    if (!sidenav || !listener) {
+      continue;
+    }
+    sidenav.removeEventListener("click", listener.click, true);
+    sidenav.removeEventListener("keydown", listener.keydown, true);
+    sidenavListeners.delete(sidenav);
+  }
+}
+
+function handleSidenavWorkspaceOpen(event: Event): void {
+  if (event.type === "click" && (event as MouseEvent).button !== 0) {
+    return;
+  }
+  const target = event.target as Element | null;
+  const button = target?.closest?.(".btn[data-pane]");
+  if (!button || button.getAttribute("data-pane") !== registeredPaneID) {
+    return;
+  }
+
+  const currentTarget = event.currentTarget as Element | null;
+  const doc = currentTarget?.ownerDocument;
+  if (!doc) {
+    return;
+  }
+  const attachment = resolveCurrentPdf(doc);
+  if (!attachment) {
+    return;
+  }
+
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  openWorkspace(attachment.id);
+}
+
+function resolveCurrentPdf(doc: Document): Zotero.Item | null {
+  const win = doc.defaultView as unknown as DsatMainWindowLike | null;
+  const tabs = win?.Zotero_Tabs;
+
+  if (tabs?.selectedType === "library") {
+    const selected = win?.ZoteroPane?.getSelectedItems() ?? [];
+    if (selected.length !== 1) {
+      return null;
+    }
+    return resolvePdfContext(selected[0]).attachment;
+  }
+
+  const itemID = tabs?.getTabInfo().data?.itemID;
+  if (typeof itemID !== "number") {
+    return null;
+  }
+  const item = Zotero.Items.get(itemID);
+  return item ? resolvePdfContext(item).attachment : null;
 }
 
 /**

@@ -90,6 +90,15 @@ class ZoteroTabsWorkspaceHost implements WorkspaceHost {
         `installed restoreState hook for tab type "${TAB_TYPE}"`,
       );
     }
+    tabs.tabHooks.getTitle ??= {};
+    tabs.tabHooks.getTitle[TAB_TYPE] = (tab) => {
+      const itemID = (tab as DsatWorkspaceTab | undefined)?.data?.itemID;
+      if (typeof itemID !== "number") {
+        return "";
+      }
+      const attachment = Zotero.Items.get(itemID);
+      return attachment ? buildWorkspaceTabTitle(attachment) : "";
+    };
     this.hooksInstalled = true;
     return true;
   }
@@ -188,6 +197,22 @@ class ZoteroTabsWorkspaceHost implements WorkspaceHost {
 }
 
 /**
+ * A whale marks a translation workspace; the readable part is the paper title,
+ * not the often-generic "Full Text PDF" attachment title.
+ */
+export function buildWorkspaceTabTitle(attachment: Zotero.Item): string {
+  const paperTitle = attachment.parentItem?.getField("title");
+  const attachmentTitle = attachment.getField("title");
+  const title =
+    typeof paperTitle === "string" && paperTitle.trim()
+      ? paperTitle.trim()
+      : typeof attachmentTitle === "string" && attachmentTitle.trim()
+        ? attachmentTitle.trim()
+        : `PDF ${attachment.id}`;
+  return `🐋${title.replace(/\p{Cc}/gu, "")}`;
+}
+
+/**
  * `Zotero_Tabs` exposes no "does this tab exist" query, so the tab deck is used
  * as the source of truth. Zotero creates one `tab-content` element per tab and
  * gives it the tab id.
@@ -195,6 +220,12 @@ class ZoteroTabsWorkspaceHost implements WorkspaceHost {
 function getTabsDeck(): Element | null {
   const win = Zotero.getMainWindow() as unknown as DsatMainWindowLike | null;
   return win?.document?.getElementById("tabs-deck") ?? null;
+}
+
+interface DsatWorkspaceTab {
+  data?: {
+    itemID?: number;
+  };
 }
 
 const host = new ZoteroTabsWorkspaceHost();

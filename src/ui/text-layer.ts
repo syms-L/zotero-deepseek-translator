@@ -1,5 +1,6 @@
 import type { AnnotationRecord } from "../adapters/annotations";
 import type { PdfTextItem } from "../adapters/pdf-renderer";
+import type { TranslatedTextItem } from "./translated-page";
 import { logger } from "../core/logger";
 import { createHtmlElement } from "../utils/dom";
 
@@ -97,7 +98,38 @@ export function buildTextLayer(
       span.style.transform = `scaleX(${ratio.toFixed(4)})`;
     }
   });
-  logger.debug(MODULE, `text layer: ${spans.length} run(s) at scale ${scale.toFixed(3)}`);
+  logger.debug(
+    MODULE,
+    `text layer: ${spans.length} run(s) at scale ${scale.toFixed(3)}`,
+  );
+}
+
+/** Lays selectable, transparent text over the translated canvas. */
+export function buildTranslatedTextLayer(
+  doc: Document,
+  layer: HTMLElement,
+  items: TranslatedTextItem[],
+): void {
+  layer.replaceChildren();
+  if (!items.length) {
+    return;
+  }
+  const fragment = doc.createDocumentFragment();
+  for (const item of items) {
+    const span = createHtmlElement(doc, "span", { text: item.text });
+    span.style.position = "absolute";
+    span.style.display = "block";
+    span.style.left = `${item.left}px`;
+    span.style.top = `${item.top}px`;
+    span.style.fontSize = `${item.fontSize}px`;
+    span.style.fontFamily = TEXT_FONT_STACK;
+    span.style.lineHeight = "1";
+    span.style.whiteSpace = "pre";
+    span.style.color = "transparent";
+    fragment.append(span);
+  }
+  layer.append(fragment);
+  logger.debug(MODULE, `translated text layer: ${items.length} line(s)`);
 }
 
 /** Draws the annotations of one page in Zotero's own colours. */
@@ -174,7 +206,10 @@ export function buildAnnotationOverlay(
   }
   layer.append(fragment);
   if (drawn) {
-    logger.debug(MODULE, `annotation overlay: ${drawn} rect(s) on page ${pageIndex + 1}`);
+    logger.debug(
+      MODULE,
+      `annotation overlay: ${drawn} rect(s) on page ${pageIndex + 1}`,
+    );
   }
 }
 

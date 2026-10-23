@@ -1,195 +1,235 @@
-# Development, build and verification
+# 开发、构建与验证
 
-Target runtime: **Zotero 10.0.6** (Mozilla 140.17.0esr) on **Windows x64**.
+更新日期：**2026-10-23**
+当前版本：**1.0**
 
----
+目标运行时：**Zotero 10.0.6**（Mozilla 140.17.0esr），当前真机环境为
+Windows x64。
 
-## 1. Prerequisites
+## 1. 环境
 
-| Requirement | Version used | Notes                                 |
-| ----------- | ------------ | ------------------------------------- |
-| Node.js     | 24.19.0      | `>=18.18` is enough for the toolchain |
-| npm         | 11.17.0      | ships with Node 24                    |
-| Zotero      | 10.0.6       | `C:\Program Files\Zotero\zotero.exe`  |
-| Git         | 2.55         | optional but recommended              |
+| 组件                  | 当前开发环境                  |
+| --------------------- | ----------------------------- |
+| Node.js               | 24.19.0；工具链要求 `>=18.18` |
+| npm                   | 11.17.0                       |
+| Zotero                | 10.0.6                        |
+| TypeScript            | 5.9.x                         |
+| pdf.js                | 4.10.38                       |
+| zotero-plugin-toolkit | 6.0.x                         |
 
-## 2. Install
+安装依赖：
 
 ```powershell
 npm install
 ```
 
-## 3. Commands
+## 2. 命令
 
-| Command              | What it does                                                                                        |
-| -------------------- | --------------------------------------------------------------------------------------------------- |
-| `npm run build`      | regenerates icons → bundles `src/` → writes `.scaffold/build/` → packs `.xpi` → runs `tsc --noEmit` |
-| `npm run lint:check` | Prettier check + ESLint                                                                             |
-| `npm run lint:fix`   | Prettier write + ESLint fix                                                                         |
-| `npm start`          | builds in development mode, starts Zotero with the dev profile and loads the plugin (hot reload)    |
-| `npm test`           | starts Zotero and runs `test/**/*.test.ts` inside it                                                |
-| `npm run icons`      | regenerates the raster app icons (also runs automatically before `build`)                           |
+| 命令                                           | 作用                                                 |
+| ---------------------------------------------- | ---------------------------------------------------- |
+| `npm run build`                                | 生成图标、同步 pdf.js、打包 XPI、运行 `tsc --noEmit` |
+| `npm run lint:check`                           | Prettier 检查和 ESLint                               |
+| `npm run lint:fix`                             | 自动格式化并执行 ESLint 修复                         |
+| `npm start`                                    | 使用独立开发 profile 启动 Zotero 并加载插件          |
+| `npm test`                                     | 启动 Zotero 测试夹具                                 |
+| `npm run icons`                                | 重新生成 PNG 图标                                    |
+| `node scripts/check-response-validation.mjs`   | 检查翻译响应校验器的关键正反例                       |
+| `node scripts/layout-preview.mjs <pdf> <page>` | 不启动 Zotero，直接检查版面区块                      |
 
-Build output:
+构建输出：
 
-- unpacked add-on: `.scaffold/build/addon/`
-- installable package: `.scaffold/build/deepseek-academic-translator.xpi`
-
-## 4. Installing the XPI (manual acceptance)
-
-1. Open Zotero 10.0.6.
-2. **Tools → Add-ons** (or `Ctrl+Shift+A`).
-3. Gear menu → **Install Add-on From File…** → pick
-   `.scaffold/build/deepseek-academic-translator.xpi`.
-4. Restart Zotero when prompted.
-
-To confirm a clean uninstall: disable the add-on, check that the item pane
-entry and the **DeepSeek 翻译** preferences pane disappear, then re-enable and
-check that both come back without duplicates.
-
-> **Always bump `version` in package.json before handing an XPI to someone for
-> manual installation.** Gecko caches `chrome://…/content/…` resources per
-> add-on version. If the version stays the same, a newly installed XPI can keep
-> serving the _previous_ stylesheet (this really happened between stage 1 and
-> stage 2: the workspace rendered, but with the old, workspace-less CSS, so the
-> two panes stacked vertically). Stage releases therefore use a new minor
-> version.
-
-## 5. Development profile (never touches the user's own library)
-
-`.env` (git-ignored) points the toolchain at a dedicated profile and data
-directory:
-
+```text
+.scaffold/build/addon/
+.scaffold/build/deepseek-academic-translator.xpi
+.scaffold/build/update.json
+.scaffold/build/update-beta.json
 ```
+
+### 当前格式基线
+
+2026-10-23 执行 `npm run lint:check` 时，Prettier 报告以下源码文件存在格式差异：
+
+```text
+src/adapters/annotations.ts
+src/adapters/deepseek-provider.ts
+src/adapters/mt/http.ts
+src/core/text-segmenter.ts
+src/ui/text-layer.ts
+src/ui/workspace-view.ts
+```
+
+`npx tsc --noEmit` 和 `git diff --check` 均通过。提交前应运行
+`npm run lint:fix`，但那次格式化应作为独立改动审查，不要和功能修复混在一起。
+
+## 3. 批量升级 XPI
+
+Gecko 会按插件版本缓存 `chrome://.../content/...` 资源。向同一安装环境替换 XPI
+前，应提升 `package.json` 的版本号并重新构建，否则可能继续使用旧样式或旧脚本。
+
+```powershell
+npm run build
+```
+
+安装路径：
+
+```text
+.scaffold/build/deepseek-academic-translator.xpi
+```
+
+Zotero 中通过“工具 → 插件 → 从文件安装插件”安装。开发期间也可以使用
+`npm start` 的独立 profile。
+
+## 4. 开发 profile
+
+`.env` 将工具链指向项目内独立 profile 和数据目录，不会使用用户日常库：
+
+```text
 ZOTERO_PLUGIN_ZOTERO_BIN_PATH = C:\Program Files\Zotero\zotero.exe
 ZOTERO_PLUGIN_PROFILE_PATH    = <repo>\.dev-profile
 ZOTERO_PLUGIN_DATA_DIR        = <repo>\.dev-data
 ```
 
-`.dev-profile/user.js` sets `extensions.autoDisableScopes = 0` so a plugin that
-was sideloaded into the profile stays enabled.
+Zotero 会锁定 profile。启动前确认没有其他进程使用 `.dev-profile`；测试结束后关闭
+完整 Zotero 进程树，而不只是启动器。
 
-> **Important:** Zotero locks its profile. Before starting a development
-> instance, make sure no other Zotero process is using `.dev-profile`, and kill
-> the _whole_ process tree afterwards (Zotero runs a launcher plus a main
-> process and several content processes; killing only the launcher leaves the
-> profile locked).
+## 5. `scripts/scaffold.mjs`
 
-## 6. Why `scripts/scaffold.mjs` wraps the scaffold CLI
+`zotero-plugin-scaffold` 使用 `@swc/core`。新版 SWC 会拒绝加载位于权限不安全缓存链
+中的原生 binding。包装脚本把 `SWC_NATIVE_BINDING_CACHE` 固定到
+`<repo>/.swc-cache`，避免在受管或沙箱化 Windows 环境中出现
+`ERR_SWC_NATIVE_CACHE`。
 
-`zotero-plugin-scaffold` loads `@swc/core`. Since SWC 1.16 the native addon
-refuses to load if the native-binding cache directory chain grants
-"replacement rights" (write/delete) to a foreign security principal — a
-DLL-planting hardening. On sandboxed or some managed Windows setups the default
-cache root (`%LOCALAPPDATA%\swc`) is writable by an AppContainer SID, and every
-`zotero-plugin …` invocation then dies with `ERR_SWC_NATIVE_CACHE` **before our
-code runs**.
+不要绕过这个包装脚本直接调用底层命令，否则不同机器上的行为可能不同。
 
-`scripts/scaffold.mjs` sets `SWC_NATIVE_BINDING_CACHE` to `<repo>/.swc-cache`
-(unless the variable is already set) and forwards to the real CLI, so `npm run
-build`, `start`, `test` and `release` work on every machine. The cache directory
-is git-ignored and contains only the materialised native binding.
+## 6. 真机启动与日志
 
-## 7. Verifying a real startup without the UI
-
-Zotero writes its debug output to stdout when started with `-ZoteroDebugText`.
-That is the cheapest way to prove the plugin really loaded:
+Zotero 使用 `-ZoteroDebugText` 时会把调试输出写到 stdout：
 
 ```powershell
 $root = (Get-Location).Path
-$out  = Join-Path $root "verify.log"
+$out = Join-Path $root "verify.log"
 Start-Process -FilePath "C:\Program Files\Zotero\zotero.exe" `
-  -ArgumentList @('-no-remote','-profile',(Join-Path $root ".dev-profile"),
-                  '--dataDir',(Join-Path $root ".dev-data"),'-ZoteroDebugText') `
-  -RedirectStandardOutput $out -RedirectStandardError "$out.err" `
+  -ArgumentList @(
+    '-no-remote',
+    '-profile', (Join-Path $root ".dev-profile"),
+    '--dataDir', (Join-Path $root ".dev-data"),
+    '-ZoteroDebugText'
+  ) `
+  -RedirectStandardOutput $out `
+  -RedirectStandardError "$out.err" `
   -WindowStyle Hidden
-Start-Sleep -Seconds 45
-Select-String -Path $out -Pattern "DeepSeek" | ForEach-Object { $_.Line }
 ```
 
-Expected output includes a `Calling bootstrap method 'startup' …` line, our
-`[lifecycle][info] … 已就绪` line, and the capability report. Then kill every
-Zotero process whose command line contains the project path.
+等待 Zotero 稳定后检查：
 
-Note: `zotero-plugin serve` writes the same output to `.scaffold/logs/`, but on
-Windows those files can stay at 0 bytes because the GUI-subsystem process
-buffers stdout and is usually killed rather than closed gracefully. The
-`Start-Process` recipe above is the reliable path.
+```powershell
+Select-String -Path $out -Pattern "DeepSeek|deepseek-translator" |
+  ForEach-Object { $_.Line }
+```
 
-## 7b. Inspecting page layout without starting Zotero
+至少应看到 bootstrap startup、插件版本、生命周期和能力报告。测试完成后关闭所有
+命令行中包含当前项目 profile 路径的 Zotero 进程。
 
-Most layout work is decided by `src/adapters/pdf-blocks.ts`, which depends only
-on pdf.js and a debug logger. `scripts/layout-preview.mjs` bundles that module
-with those two dependencies stubbed and runs it against a PDF, so the exact
-production code can be read off the command line:
+## 7. 版面预览
+
+复杂 PDF 的版面算法可以在 Node 中单独运行：
 
 ```powershell
 node scripts/layout-preview.mjs "paper.pdf" 14 --gutters
 ```
 
-It prints, per page, the detected gutters, then one line per block: column, kind
-(`paragraph` / `formula` / `table`), type size, rectangle, first-line indent and
-the first characters of the text. `--gutters` also prints the `gutters:` and
-`tables:` lines the debug log shows at runtime. A block with a wrong rectangle or
-a paragraph that should have been split is visible immediately, which turns the
-usual "launch Zotero, translate the page, look at the export" loop into a
-two-second command. Zotero is then needed only to confirm the result once.
+输出包括页眉、双栏沟槽、表格区域、每个区块的栏号、类型、字号、矩形、首行缩进和
+文本开头。修改 `pdf-blocks.ts` 时，优先用固定 PDF 页面比较修改前后的区块数量和
+矩形，再用真实 Zotero 检查最终 Canvas。
 
-A copy of the module can be kept in `.swc-cache/` and swapped in to compare two
-revisions of the algorithm on the same pages (that is how the "no regression on
-the single-column paper" checks were made).
+修改任何版面阈值或区块规则前，先查阅
+[layout-algorithms.md](layout-algorithms.md)，并同步更新对应的决策记录和回归样本。
 
-## 7c. Checking the response validator
-
-`scripts/check-response-validation.mjs` runs the answer validator against the
-failures it exists to catch - a free service's error sentence, that sentence
-repeated once per chunk, an HTML error page, an empty answer, a service echoing
-the source - and against the cases it must **not** touch: a real Chinese
-translation, a reference entry returned unchanged, and a translation whose
-source quotes an error phrase. It prints one line per case and exits non-zero on
-a regression, so it belongs next to `lint:check`:
+## 8. 响应校验
 
 ```powershell
 node scripts/check-response-validation.mjs
 ```
 
-## 7d. Checking sync scrolling
+该脚本验证以下情况：
 
-Jitter in the two-pane scroll cannot be seen in a screenshot, so the development
-harness has a check for it. With `debug.testSyncScroll` set (development build
-only) it turns sync on, scrolls the original pane the way the wheel would, then
-samples both panes twice 600 ms apart:
+- 拒绝服务错误句、重复错误句和 HTML 错误页；
+- 拒绝空响应和机器翻译回显原文；
+- 接受真实中文译文；
+- 接受 LLM 原样返回的参考文献；
+- 原文本身包含错误词时不会误杀正确译文。
+
+当前基线为 10/10 通过。
+
+## 9. pdf.js 特殊约束
+
+1. 使用 pdf.js 4.x，不使用 5.x；Firefox 140 缺少 5.x 所需的
+   `Map.prototype.getOrInsertComputed`。
+2. 使用现代 `build/`，不要使用带 core-js polyfill 的 legacy 构建。
+3. pdf.js 模块需要自己的 `navigator` / `document` 环境，因此保留
+   `dsat-pdfjs-env.mjs` 和 `dsat-pdfjs-boot.mjs`。
+4. 使用 fake worker 在主线程解析；当前特权沙箱没有可依赖的 Worker URL。
+5. 使用 `disableFontFace: true` 按字形路径绘制，避免无浏览上下文的 inert document
+   导致字体乱码。
+6. 不能假定有 `ResizeObserver`；窗口变化使用 `resize`。
+
+## 10. 源码结构
 
 ```text
-VERIFY sync scroll: mirrored=true stable=true source=144.0->144.0 target=145.0->145.0
-```
-
-`mirrored` proves the panes follow each other; `stable` proves neither keeps
-moving afterwards, which is the bug that a boolean "syncing" flag produces.
-
-## 8. Repository layout
-
-```
 src/
-  index.ts                     # bundle entry (defines the global ztoolkit/getters)
-  addon.ts                     # plugin instance + data
-  hooks.ts                     # lifecycle only, no business rules
-  core/logger.ts               # Zotero.debug wrapper with redaction
-  core/capabilities.ts         # runtime API detection + report
-  integration/item-pane.ts     # item pane section (official API)
-  integration/preferences-pane.ts
-  integration/preferences-script.ts
-  ui/diagnostics.ts            # shared capability report popup
-  utils/{dom,locale,prefs,window,ztoolkit}.ts
-addon/                         # static assets copied verbatim into the XPI
-  manifest.json bootstrap.js prefs.js
-  content/{preferences.xhtml,styles.css,icons/}
-  locale/{en-US,zh-CN}/*.ftl
-scripts/{generate-icons.mjs,scaffold.mjs}
-test/                          # tests executed inside Zotero
-typings/                       # hand-written globals + generated i18n/prefs d.ts
+  index.ts                     bundle 入口
+  addon.ts                     插件实例与数据
+  hooks.ts                     生命周期与注册
+  integration/
+    item-pane.ts               条目面板、来源测试、统计和日志入口
+    preferences-pane.ts        设置页注册
+    preferences-script.ts      设置页交互与凭据保存
+    tabs-host.ts               Zotero_Tabs 宿主
+    workspace-manager.ts       工作区生命周期
+  core/
+    types.ts                   页面与片段模型
+    document-service.ts        文档构建、缓存恢复
+    text-segmenter.ts          段落、参考文献和符号处理
+    translation-service.ts     翻译编排与进度
+    task-queue.ts              全局调度
+    cache-keys.ts              缓存身份
+    prompt.ts                  提示词与版本
+    view-log.ts                用户可见内存日志
+  adapters/
+    pdf-renderer.ts            pdf.js 导入与 Canvas 渲染
+    pdf-blocks.ts              版面分析
+    provider-registry.ts       来源目录与工厂
+    dispatcher.ts              单来源/自动来源调度
+    annotations.ts             Zotero 标注读写
+    mt/                        机器翻译适配器
+  storage/
+    translation-cache.ts       按附件持久缓存
+    credential-store.ts        DeepSeek 安全存储
+    usage-stats.ts             用量统计
+  ui/
+    workspace-view.ts          工作区交互
+    translated-page.ts         译文 Canvas
+    text-layer.ts              文本层与标注层
+    log-dialog.ts              日志详情
+    stats-dialog.ts            统计配置
+addon/                         静态资源、FTL、设置页与 pdf.js
+scripts/                       构建、打包、版面和校验脚本
+test/                          Zotero 内启动测试
+docs/                          当前文档与历史验证报告
 ```
 
-`typings/i10n.d.ts` and `typings/prefs.d.ts` are **generated** by the build from
-the FTL files and `addon/prefs.js`. Do not edit them by hand; they are
-regenerated on every `npm run build`.
+注意：`pdf-blocks.ts` 在当前源码中位于 `src/adapters/`，不是 `src/core/`。
+
+## 11. 测试现状
+
+当前 `test/` 只有启动测试。缓存、队列、来源调度、标注坐标、编辑模式和版面算法
+主要依赖专项脚本与人工真机验证。发布前至少执行：
+
+1. `npx tsc --noEmit`
+2. `npm run lint:check`
+3. `node scripts/check-response-validation.mjs`
+4. 真实 Zotero 中导入搜索版和扫描版 PDF
+5. DeepSeek、一个免费来源、一个本地来源的真实翻译
+6. 翻页、取消、重试、重启恢复、清缓存、编辑区块和标注
+
+更完整的当前缺口见 [current-status.md](current-status.md)。

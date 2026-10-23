@@ -23,6 +23,32 @@
   padding-right: 30px;
 }
 
+/* Sidebar toggle at the end of the workspace toolbar. */
+.dsat-ws-settings {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent
+    url("chrome://deepseek-translator/content/icons/gear-16.svg") center / 16px
+    16px no-repeat;
+  color: inherit;
+  cursor: pointer;
+  -moz-context-properties: fill;
+  fill: currentColor;
+}
+
+.dsat-ws-settings:hover {
+  background-color: var(--fill-quinary, rgba(0, 0, 0, 0.06));
+}
+
+.dsat-ws-settings:focus-visible {
+  outline: 2px solid var(--accent-blue, #4072e5);
+  outline-offset: 1px;
+}
+
 .dsat-section .dsat-row {
   display: flex;
   flex-direction: column;
@@ -230,21 +256,38 @@
 .dsat-ws-toolbar {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
+  overflow-x: auto;
   border-bottom: 1px solid var(--fill-quinary, #d7d7d7);
 }
 
+.dsat-ws-toolbar > :not(.dsat-ws-status-right) {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.dsat-ws-status-right {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .dsat-ws-nav {
-  min-width: 4.5em;
+  min-width: 2em;
+  padding: 2px 5px;
 }
 
 .dsat-ws-page-input {
-  width: 4.5em;
+  width: 3.5em;
 }
 
-.dsat-ws-sync {
+.dsat-ws-sync,
+.dsat-ws-option {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -392,6 +435,17 @@
   background: rgba(64, 119, 191, 0.35);
 }
 
+.dsat-ws-target-text-layer,
+.dsat-ws-target-text-layer span {
+  color: transparent;
+  cursor: text;
+  user-select: text;
+}
+
+.dsat-ws-target-text-layer span::selection {
+  background: rgba(64, 119, 191, 0.35);
+}
+
 .dsat-ws-annotation-layer {
   pointer-events: none;
 }
@@ -415,4 +469,67 @@
   padding: 2px 6px;
   font: inherit;
   font-size: 12px;
+}
+
+/* --- edit mode ------------------------------------------------------------ */
+
+/*
+ * Dashed block overlay over the translated page. The layer itself is inert - the
+ * page underneath has to keep scrolling - and only a block the classifier did
+ * not read as prose takes the pointer, because only those can be marked.
+ */
+.dsat-ws-edit-layer {
+  pointer-events: none;
+}
+
+.dsat-ws-edit-block {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px dashed rgba(64, 119, 191, 0.75);
+  border-radius: 2px;
+}
+
+/*
+ * Already sent to the translator: tinted from the start, and clickable so the
+ * reader can switch one block back to the original language.
+ */
+.dsat-ws-edit-block-known {
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(64, 119, 191, 0.14);
+}
+
+.dsat-ws-edit-block-known:hover {
+  background: rgba(64, 119, 191, 0.26);
+}
+
+/*
+ * Switched back to the original language: the translation is kept but not drawn,
+ * so the block gets a grey hatched fill to say "this one shows the source".
+ */
+.dsat-ws-edit-block-hidden {
+  border-color: rgba(120, 120, 120, 0.7);
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(120, 120, 120, 0.16) 0,
+    rgba(120, 120, 120, 0.16) 4px,
+    rgba(120, 120, 120, 0.04) 4px,
+    rgba(120, 120, 120, 0.04) 8px
+  );
+}
+
+.dsat-ws-edit-block-hidden:hover {
+  background: rgba(120, 120, 120, 0.3);
+}
+
+/* Not recognised: darkens under the cursor, and stays dark once clicked. */
+.dsat-ws-edit-block-unknown {
+  pointer-events: auto;
+  cursor: pointer;
+  background: rgba(64, 119, 191, 0.03);
+}
+
+.dsat-ws-edit-block-unknown:hover,
+.dsat-ws-edit-block-selected {
+  background: rgba(64, 119, 191, 0.34);
 }

@@ -3,11 +3,18 @@ import { Cancellation } from "../adapters/translation-provider";
 import { segmentCacheKey } from "./cache-keys";
 import { dropCached, putCached } from "../storage/translation-cache";
 import { getDocument } from "./document-service";
+import { findSegmentNeighbors, type SegmentNeighbors } from "./continuation";
 import { TranslationError } from "./errors";
 import { fingerprint } from "./hash";
 import { logger } from "./logger";
 import { buildSystemPrompt, buildUserPrompt } from "./prompt";
 import { TranslationQueue, type TaskPriority } from "./task-queue";
+import {
+  hasUnrestoredSpans,
+  protectSymbolSpans,
+  restoreSymbolSpans,
+  stripLatexMarkup,
+} from "./text-segmenter";
 import { getTranslationSettings, targetLanguageName } from "./settings";
 import { getString } from "../utils/locale";
 import { appendViewLog } from "./view-log";
@@ -376,8 +383,12 @@ async function runPageTranslation(
         continue;
       }
       if (cachingEnabled) {
+        const neighbors = findSegmentNeighbors(document_, segment);
         droppedKeys.push(
-          segmentCacheKey(document_, page, segment, { systemPrompt }),
+          segmentCacheKey(document_, page, segment, {
+            systemPrompt,
+            contextKey: neighbors.cacheDiscriminator,
+          }),
         );
       }
       segment.status = "pending";
@@ -425,6 +436,7 @@ async function runPageTranslation(
           return;
         }
         try {
+          const neighbors = findSegmentNeighbors(document_, segment);
           await translateSegment({
             dispatcher,
             systemPrompt,
@@ -432,8 +444,12 @@ async function runPageTranslation(
             segment,
             documentKey: document_.attachmentKey,
             cacheKey: cachingEnabled
-              ? segmentCacheKey(document_, page, segment, { systemPrompt })
+              ? segmentCacheKey(document_, page, segment, {
+                  systemPrompt,
+                  contextKey: neighbors.cacheDiscriminator,
+                })
               : null,
+            neighbors,
             provider: dispatcher.id,
             settings,
             cancellation,
@@ -562,6 +578,7 @@ interface TranslateSegmentArgs {
   cacheKey: string | null;
   /** Which backend this dispatcher is, for the cache's metadata. */
   provider: string;
+  neighbors: SegmentNeighbors;
   settings: ReturnType<typeof getTranslationSettings>;
   cancellation: Cancellation;
   callbacks: TranslatePageCallbacks;
@@ -577,21 +594,50 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
 
   const previous = page.segments[segment.ordinal - 1];
   const next = page.segments[segment.ordinal + 1];
+  const continuationPrevious =
+    args.neighbors.previousContinues && args.neighbors.previous
+      ? args.neighbors.previous.segment
+      : null;
+  const continuationNext =
+    args.neighbors.nextContinues && args.neighbors.next
+      ? args.neighbors.next.segment
+      : null;
+  /**
+   * Formulas and inline mathematics are masked before the text leaves the
+   * plugin and put back afterwards.
+   *
+   * Machine-translation backends rewrite or drop anything they do not recognise
+   * as a word, which is how a symbol came back as a tofu box or a stray glyph.
+   * They translate `sourceText` only and ignore every prompt, so the instruction
+   * route cannot cover them; replacing the spans with a plain marker does, and
+   * it works for the LLM providers too. The context around the segment stays
+   * unmasked: it is only background for the model and is never rewritten here.
+   */
+  const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
   const userPrompt = buildUserPrompt({
-    sourceText: segment.sourceText,
+    sourceText: maskedSource,
     previous:
-      previous?.targetText && settings.contextMaxChars > 0
+      settings.contextMaxChars > 0 && continuationPrevious
         ? {
-            sourceText: previous.sourceText,
-            targetText: previous.targetText,
+            sourceText: continuationPrevious.sourceText,
+            targetText: continuationPrevious.targetText,
           }
-        : undefined,
+        : previous?.targetText && settings.contextMaxChars > 0
+          ? {
+              sourceText: previous.sourceText,
+              targetText: previous.targetText,
+            }
+          : undefined,
     nextSourceText:
-      next && settings.contextMaxChars > 0 ? next.sourceText : undefined,
+      settings.contextMaxChars > 0
+        ? (continuationNext?.sourceText ?? next?.sourceText)
+        : undefined,
+    continuation:
+      args.neighbors.previousContinues || args.neighbors.nextContinues,
   });
 
   const response = await dispatcher.translate({
-    sourceText: segment.sourceText,
+    sourceText: maskedSource,
     systemPrompt,
     userPrompt,
     sourceLang: settings.sourceLang,
@@ -601,12 +647,29 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     // cap still catches runaway output without truncating normal paragraphs.
     maxOutputTokens: Math.min(
       8000,
-      Math.max(512, Math.round(segment.sourceText.length * 1.2)),
+      Math.max(512, Math.round(maskedSource.length * 1.2)),
     ),
   });
 
   args.cancellation.throwIfCancelled();
-  segment.targetText = response.targetText;
+  /**
+   * Clean the model's own markup first, then restore the shielded symbols - in
+   * that order so the cleanup can never touch text that came from the PDF.
+   */
+  const restored = restoreSymbolSpans(
+    stripLatexMarkup(response.targetText),
+    spans,
+  );
+  if (spans.length && hasUnrestoredSpans(restored)) {
+    // The backend dropped or mangled a marker, so a formula came back missing.
+    // Keep the translation (it is still readable) but leave a trace to explain
+    // the gap instead of failing silently.
+    logger.warn(
+      MODULE,
+      `provider ${args.provider} left ${spans.length} symbol placeholder(s) unrestored on page ${page.pageIndex + 1} segment ${segment.ordinal}`,
+    );
+  }
+  segment.targetText = restored;
   segment.status = "done";
   segment.errorCode = null;
   segment.updatedAt = Date.now();

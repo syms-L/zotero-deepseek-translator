@@ -45,9 +45,15 @@ export function mtranserverLang(code: string): string {
 }
 
 export function deeplLang(code: string): string {
-  // Verified against the live endpoint: DeepL's web front end wants plain "ZH"
-  // for Chinese and rejects the API-style "ZH-HANS"/"ZH-HANT". The remaining
-  // languages use their upper-case base code (and "AUTO" for auto-detect).
+  /**
+   * Re-checked against the live web endpoint (`www2.deepl.com/jsonrpc`): plain
+   * "ZH" is the only accepted Chinese code - "ZH-HANS" and "ZH-HANT" both come
+   * back as HTTP 400 "Invalid target_lang" - and "ZH" answers in Simplified
+   * Chinese. So this umbrella code is not the reason a translation ever comes
+   * back Traditional, and switching it to a variant code only breaks the source.
+   * The remaining languages use their upper-case base code ("AUTO" for
+   * auto-detect).
+   */
   if (CHINESE_SIMPLIFIED.includes(code) || CHINESE_TRADITIONAL.includes(code)) {
     return "ZH";
   }

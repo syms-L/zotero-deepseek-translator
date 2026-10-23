@@ -1,5 +1,10 @@
 # Phase 2 verification record
 
+> **Historical record:** This file records the Phase 2 build and its 2026-10-09
+> evidence. It is not a verification report for version 0.9.16. See
+> [../current-status.md](../current-status.md) for the current implementation
+> status and known gaps.
+
 Date: **2026-10-09**
 Host: Windows x64, Zotero **10.0.6**
 Artifact under test: development build of the add-on (identical to the shipped

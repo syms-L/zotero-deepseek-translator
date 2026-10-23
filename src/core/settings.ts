@@ -90,7 +90,7 @@ export function getTranslationSettings(): TranslationSettings {
     cacheEnabled: getBoolean("cache.enabled", true),
     prefetchRadius: clamp(getNumber("prefetch.radius", 2), 0, 10),
     prefetchEnabled: getBoolean("prefetch.enabled", true),
-    autoTranslatePage: getBoolean("translate.auto", true),
+    autoTranslatePage: getBoolean("translate.auto", false),
     logLines: Math.round(clamp(getNumber("ui.logLines", 5), 1, 15)),
   };
 }

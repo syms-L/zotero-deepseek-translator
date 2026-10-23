@@ -60,7 +60,8 @@ pref("perf.segmentMaxChars", 1200);
 pref("perf.contextMaxChars", 2000);
 
 // Translation flow
-pref("translate.auto", true);
+pref("translate.auto", false);
+pref("ui.autoTranslateResetV1", false);
 pref("prefetch.enabled", true);
 pref("prefetch.radius", 2);
 

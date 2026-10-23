@@ -25,7 +25,12 @@
  * So "\n" is the paragraph separator, and blank lines only appear at page ends.
  */
 
-export const SEGMENTER_VERSION = 1;
+/**
+ * Bumped whenever the block model changes shape, so cached translations made
+ * from the previous segmentation are not reused. 3: the page model stopped
+ * admitting narrow corridors its own rows contradict (pdf-blocks).
+ */
+export const SEGMENTER_VERSION = 3;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -36,6 +41,15 @@ export const SEGMENTER_VERSION = 1;
  * but no comma before them, and is part of a sentence, not a citation.
  */
 const QUOTED_TITLE = /,\s*[“"][^”"]{12,}[”"]/;
+
+/**
+ * A sentence opening: end punctuation followed by a capitalised word.
+ *
+ * A bibliography entry is one entry however many commas it carries, so it shows
+ * at most one of these (from an abbreviation such as "IEEE Trans. Robot.").
+ * Running prose shows several.
+ */
+const SENTENCE_OPENING = /[.!?]["”'’)\]]?\s+["“'‘]?[A-Z][a-z]/g;
 
 /**
  * Does this block belong to a reference list?
@@ -95,10 +109,43 @@ export function looksLikeReference(text: string): boolean {
    * translated.
    */
   const initials = (trimmed.match(/\b[A-Z]\./g) ?? []).length;
+  /**
+   * An ampersand is only evidence of an author list once the block has been
+   * ruled out as running prose.
+   *
+   * A body paragraph continued from the previous page can open with the author
+   * list it cites - "Bashyal & Venyaminov, 2008; Goodrich et al., 2011. One
+   * refers to “assistive swarming” (Penders et al., 2011), whenever the human
+   * being is integrated into the swarm ..." - which carries two year markers,
+   * eight commas and an ampersand, so the rule below read it as a bibliography
+   * continuation and it was never translated. That is how a whole paragraph came
+   * out in English on a page whose other paragraphs were translated.
+   *
+   * The initials and quoted-title signals keep their meaning: those really are
+   * bibliography shapes, and dropping them would send every reference entry to
+   * the translator.
+   */
+  const joinedAuthors =
+    trimmed.includes("&") && (trimmed.match(SENTENCE_OPENING) ?? []).length < 2;
   return (
     markerCount >= 2 &&
     commas >= 3 &&
-    (initials >= 2 || trimmed.includes("&") || QUOTED_TITLE.test(trimmed))
+    (initials >= 2 || joinedAuthors || QUOTED_TITLE.test(trimmed))
+  );
+}
+
+/**
+ * A bibliography heading starts the reference section for the rest of the
+ * document. Keep this anchored and short so a sentence that merely mentions
+ * references cannot suppress translation of the pages after it.
+ */
+export function isReferenceHeading(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, " ");
+  if (!normalized || normalized.length > 48) {
+    return false;
+  }
+  return /^(?:(?:\d+(?:\.\d+)*)[.)]?\s+)?(?:references(?: and notes)?|bibliography|works cited|literature cited|参考文献|引用文献|参考资料)[\s:：.]*$/i.test(
+    normalized,
   );
 }
 
@@ -266,11 +313,318 @@ export function looksLikeFormula(text: string): boolean {
 const SYMBOL_FONT_ARTEFACT =
   /[\u2044\u00bc-\u00be\u00d0\u00de\u00fe\u00f0\u00ff\u02c6-\u02dc]/;
 
+/**
+ * The codes a PDF's text layer emits for glyphs it could not map to text.
+ *
+ * Separate from `SYMBOL_FONT_ARTEFACT`: that set is a *detector* - "this block
+ * reads like a symbol font" - and is consulted before cleaning, so its Latin-1
+ * members are also listed here for the cleaner to drop.
+ */
+const PDF_GLYPH_CODE =
+  /[\ufffd\ufdd0-\ufdef\ufffe\uffff\ue000-\uf8ff\u2044\u00bc-\u00be\u00d0\u00de\u00fe\u00f0\u00ff\u02c6-\u02dc]/;
+
+/**
+ * Drops the codes that stand for glyphs the PDF never gave a Unicode meaning.
+ *
+ * A paper that sets mathematics in a font without a Unicode mapping makes pdf.js
+ * report whatever the font's encoding happens to say: control codes (\u0002,
+ * \u0005, \u0010), the replacement character for glyphs it cannot map at all,
+ * and Latin-1 letters standing in for brackets and fraction bars ("r ðtÞ", the
+ * "1⁄4 v!iðtÞ" shape). Such a run is meaningless to a translator, but it sits
+ * *inside* a sentence that is otherwise prose, so it used to be carried into the
+ * translation - the model echoed the codes back into the Chinese as fraction
+ * signs and empty boxes. Cleaning here happens *after* the verbatim decision, so
+ * a block that is entirely a mis-mapped formula is still recognised as one and
+ * left as the original pixels; only the prose that does get translated is
+ * cleaned.
+ *
+ * Only codes that cannot be content are removed. Accented letters, Greek, CJK
+ * and the mathematical operators all survive, so an inline formula keeps every
+ * symbol the text layer did map correctly.
+ */
+export function stripPdfGlyphArtefacts(text: string): string {
+  let result = "";
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    // Control codes; tab, newline and carriage return are ordinary spacing.
+    const control =
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      (code >= 0x7f && code <= 0x9f);
+    if (control || PDF_GLYPH_CODE.test(char)) {
+      continue;
+    }
+    result += char;
+  }
+  return result;
+}
+
 /** A single character that suggests mathematics rather than prose. */
 const MATH_INDICATOR = /[=+×÷∑∏∫√∞≤≥≠≈±→←↔⇒∈∉∂∇^_{}]|[\u0391-\u03c9]/;
 
 export function hasMathSymbol(text: string): boolean {
   return MATH_INDICATOR.test(text);
+}
+
+/**
+ * Characters that mean "mathematics" rather than "prose": the mathematical
+ * operators, the arrows, the super/subscript digits, the set and relation
+ * symbols, the special brackets, the primes and the Greek alphabet.
+ *
+ * Deliberately *not* included: the ASCII hyphen, the en/em dashes (U+2013/
+ * U+2014) and the ordinary brackets. Those read as prose punctuation far more
+ * often than as notation, and masking them would take whole clauses with them.
+ */
+const SYMBOL_CORE =
+  /[\u00b0\u00b1\u00b7\u00d7\u00f7\u0391-\u03c9\u2016\u2020\u2021\u2032\u2033\u2070-\u209f\u2113\u2135\u2190-\u21ff\u2200-\u22ff\u2308-\u230b\u27c0-\u27ef\u2a00-\u2aff]/;
+
+/** Placeholder delimiters; see `protectSymbolSpans`. */
+const MASK_OPEN = "\u27e6";
+const MASK_CLOSE = "\u27e7";
+
+/** Longest span of mathematics that is ever replaced by one placeholder. */
+const MAX_SPAN_CHARS = 30;
+
+/**
+ * Shields inline mathematics from the translator.
+ *
+ * Free machine-translation endpoints ignore the prompt entirely, so the only
+ * way to keep a formula intact is to hide it from them: each run of mathematics
+ * is swapped for a placeholder before the request and put back afterwards. This
+ * is what stopped `[t - τ, t]` coming back as `½t[□□□]τ,t[□□]` - the model had
+ * dropped or transliterated the symbols because it could see them.
+ *
+ * A whitespace-delimited token is mathematics when it carries at least one
+ * symbol from `SYMBOL_CORE` and is not mostly letters ("M(t,τ)", "≥0", "ω(t)"
+ * qualify; "(see", "Fig." and "al." do not). Adjacent tokens are then merged so
+ * `λ = 1` and `[t - τ, t]` become a single placeholder rather than several.
+ *
+ * `restoreSymbolSpans` puts the original characters back.
+ */
+export function protectSymbolSpans(text: string): {
+  text: string;
+  spans: string[];
+} {
+  const spans: string[] = [];
+  if (!text || !SYMBOL_CORE.test(text)) {
+    return { text, spans };
+  }
+  // `split` with a capture keeps the whitespace, so even indexes are words.
+  const parts = text.split(/(\s+)/);
+  const isSymbol = parts.map(
+    (part, index) => index % 2 === 0 && isSymbolToken(part),
+  );
+  const out: string[] = [];
+  let index = 0;
+  while (index < parts.length) {
+    if (!isSymbol[index]) {
+      out.push(parts[index]);
+      index += 1;
+      continue;
+    }
+    let end = index;
+    let length = parts[index].length;
+    while (
+      end + 2 < parts.length &&
+      parts[end + 1] === " " &&
+      isSymbol[end + 2] &&
+      // Never merge across a sentence boundary: the punctuation is the
+      // translator's cue that one sentence ended and the next began.
+      !/[.!?]/.test(parts[end]) &&
+      length + 1 + parts[end + 2].length <= MAX_SPAN_CHARS
+    ) {
+      end += 2;
+      length += 1 + parts[end].length;
+    }
+    spans.push(parts.slice(index, end + 1).join(""));
+    out.push(`${MASK_OPEN}${spans.length - 1}${MASK_CLOSE}`);
+    index = end + 1;
+  }
+  return { text: out.join(""), spans };
+}
+
+/** Puts the spans `protectSymbolSpans` removed back into the translation. */
+export function restoreSymbolSpans(text: string, spans: string[]): string {
+  if (!spans.length) {
+    return text;
+  }
+  return text.replace(/\u27e6\s*(\d+)\s*\u27e7/g, (match, digits: string) => {
+    const span = spans[Number(digits)];
+    return span === undefined ? match : span;
+  });
+}
+
+/** True when a placeholder is still in `text`, i.e. the backend dropped one. */
+export function hasUnrestoredSpans(text: string): boolean {
+  return /\u27e6\s*\d+\s*\u27e7/.test(text);
+}
+
+/**
+ * The Greek letters and operators a language model writes as LaTeX commands.
+ *
+ * `stripLatexMarkup` uses this to turn `\tau` back into `τ`, which is what the
+ * PDF text layer actually contains.
+ */
+const LATEX_SYMBOL_COMMANDS: Record<string, string> = {
+  alpha: "α",
+  beta: "β",
+  gamma: "γ",
+  delta: "δ",
+  epsilon: "ε",
+  varepsilon: "ε",
+  zeta: "ζ",
+  eta: "η",
+  theta: "θ",
+  vartheta: "ϑ",
+  iota: "ι",
+  kappa: "κ",
+  lambda: "λ",
+  mu: "μ",
+  nu: "ν",
+  xi: "ξ",
+  pi: "π",
+  rho: "ρ",
+  sigma: "σ",
+  tau: "τ",
+  upsilon: "υ",
+  phi: "φ",
+  varphi: "φ",
+  chi: "χ",
+  psi: "ψ",
+  omega: "ω",
+  varkappa: "ϰ",
+  Gamma: "Γ",
+  Delta: "Δ",
+  Theta: "Θ",
+  Lambda: "Λ",
+  Xi: "Ξ",
+  Pi: "Π",
+  Sigma: "Σ",
+  Upsilon: "Υ",
+  Phi: "Φ",
+  Psi: "Ψ",
+  Omega: "Ω",
+  times: "×",
+  div: "÷",
+  pm: "±",
+  mp: "∓",
+  cdot: "·",
+  ast: "∗",
+  leq: "≤",
+  le: "≤",
+  geq: "≥",
+  ge: "≥",
+  neq: "≠",
+  ne: "≠",
+  ll: "≪",
+  gg: "≫",
+  approx: "≈",
+  equiv: "≡",
+  sim: "∼",
+  propto: "∝",
+  infty: "∞",
+  partial: "∂",
+  nabla: "∇",
+  in: "∈",
+  notin: "∉",
+  to: "→",
+  rightarrow: "→",
+  leftarrow: "←",
+  forall: "∀",
+  exists: "∃",
+  sum: "∑",
+  prod: "∏",
+  int: "∫",
+  sqrt: "√",
+};
+
+/** Wrapping commands whose argument is the real content. */
+const LATEX_WRAPPERS =
+  /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mbox|operatorname|textrm|textit|textbf)\s*\{([^{}]*)\}/g;
+
+/**
+ * Removes the LaTeX a language model adds on its own.
+ *
+ * The PDF text layer holds plain Unicode (`t`, `τLF`, `M(t,τ)`), never LaTeX -
+ * so `\(t\)`, `\(\tau_{LF}\)` and even a bare `\tauLF` are introduced by the
+ * translator, and the reader then sees the markup on the page. An earlier prompt
+ * invited exactly that by listing "LaTeX" among the things to preserve.
+ *
+ * This is a deliberate undo, not a LaTeX parser: it reverses the four shapes the
+ * model produces and leaves everything else alone, so an identifier such as
+ * `n_agents` survives.
+ *
+ *   1. `\(...\)` / `\[...\]` - drop the delimiters, keep the content;
+ *   2. `\text{...}` and friends - keep the argument;
+ *   3. a known command name (`\tau`) - replace it with its symbol (`τ`);
+ *   4. `_{...}` / `^{...}` - keep the subscript/superscript as plain text, so
+ *      `\tau_{LF}` ends up as `τLF` exactly as the PDF writes it.
+ */
+export function stripLatexMarkup(text: string): string {
+  // Fast path: nothing to undo unless a backslash or a `_{}`/`^{}` group is
+  // present, which is what keeps plain prose out of the regex work.
+  if (!text || (text.indexOf("\\") < 0 && !/[_^]\s*\{/.test(text))) {
+    return text;
+  }
+  return (
+    text
+      .replace(/\\\(([\s\S]*?)\\\)/g, "$1")
+      .replace(/\\\[([\s\S]*?)\\\]/g, "$1")
+      .replace(LATEX_WRAPPERS, "$1")
+      .replace(/\\([A-Za-z]+)/g, (match: string, name: string) => {
+        return latexCommandToSymbol(name) ?? match;
+      })
+      // Only after the command names are gone: this turns `\tau_{LF}` -> `\tauLF`
+      // -> (above) `τ`, then `τ_{LF}` -> `τLF`.
+      .replace(/[_^]\s*\{([^{}]*)\}/g, "$1")
+  );
+}
+
+/**
+ * The symbol for a LaTeX command name, or null when it is not a known command.
+ *
+ * The model sometimes glues the variable onto the command without a delimiter
+ * (`\tauLF` instead of `\tau_{LF}`). A longer unknown name is therefore split at
+ * the longest known prefix, but only when what follows reads as a variable
+ * (an upper-case letter or a digit) - so `\tauLF` becomes `τLF` while a
+ * mis-prefixed English word is left untouched.
+ */
+function latexCommandToSymbol(name: string): string | null {
+  const exact = LATEX_SYMBOL_COMMANDS[name];
+  if (exact !== undefined) {
+    return exact;
+  }
+  for (let end = name.length - 1; end >= 2; end -= 1) {
+    const symbol = LATEX_SYMBOL_COMMANDS[name.slice(0, end)];
+    if (symbol === undefined) {
+      continue;
+    }
+    const rest = name.slice(end);
+    return /^[A-Z0-9]/.test(rest) ? symbol + rest : null;
+  }
+  return null;
+}
+
+function isSymbolToken(token: string): boolean {
+  if (!token || !SYMBOL_CORE.test(token)) {
+    return false;
+  }
+  if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(token)) {
+    return false;
+  }
+  const compact = token.replace(/\s+/g, "");
+  if (!compact) {
+    return false;
+  }
+  /**
+   * A symbol from `SYMBOL_CORE` is already strong evidence of mathematics, so
+   * the only job left is to reject words that merely carry one. A letter *ratio*
+   * used to do that, but it also let real variables through: `τLF` is two thirds
+   * letters, so it was handed to the translator, which rewrote it as `\tauLF`.
+   * A plain letter count keeps `τLF` and `MSE`-style variables masked, while
+   * ordinary words never reach this line (they carry no core symbol at all).
+   */
+  const letters = (compact.match(/[A-Za-z]/g) ?? []).length;
+  return letters <= 6;
 }
 
 export function looksLikeSymbolText(text: string): boolean {

@@ -14,6 +14,9 @@
  * `chrome/content/zotero/tabs.js`) that the workspace host relies on.
  */
 interface DsatTabsApi {
+  readonly selectedID: string;
+  readonly selectedType: string;
+
   add(options: {
     id?: string;
     type: string;
@@ -32,6 +35,16 @@ interface DsatTabsApi {
     options?: Record<string, unknown>,
   ): void;
 
+  getTabInfo(tabID?: string): {
+    type: string;
+    title: string;
+    data?: {
+      itemID?: number;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+
   /**
    * Per-tab-content-type hook table. Zotero looks hooks up by the *first*
    * `-`-separated segment of a tab's type, and falls back to a no-op for
@@ -44,6 +57,13 @@ interface DsatTabsApi {
 /** A main window that exposes the internal tab API. */
 interface DsatMainWindowLike {
   Zotero_Tabs?: DsatTabsApi;
+  ZoteroPane?: {
+    getSelectedItems(): Zotero.Item[];
+    toggleItemPane(): void;
+  };
+  ZoteroContextPane?: {
+    togglePane(): void;
+  };
   document?: Document;
 }
 

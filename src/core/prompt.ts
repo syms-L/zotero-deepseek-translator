@@ -6,7 +6,7 @@
  * and figures the user asked for.
  */
 
-export const PROMPT_VERSION = 1;
+export const PROMPT_VERSION = 3;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",
@@ -14,12 +14,14 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "Rules:",
   "1. Be faithful. Do not add explanations, summaries, commentary or your own reasoning. Output only the translation.",
   "2. Use accurate, natural academic prose in the target language. Do not imitate English word order when it reads badly.",
-  "3. Preserve verbatim, without translation or reformatting: mathematics and formulas, variable and function names, units, code, LaTeX, URLs, DOIs.",
+  "3. Preserve verbatim, without translation or reformatting: variable and function names, units, numbers, symbols, code, URLs and DOIs. They arrive as plain text from a PDF, so copy them exactly as they appear - do not convert them into any markup or formula syntax.",
   "4. Preserve citation markers, reference numbers, figure/table/equation numbers exactly as written (e.g. [12], (Smith et al., 2019), Fig. 3, Eq. (2), Table 1).",
   "5. Keep terminology consistent throughout. Do not expand an abbreviation unless the source text defines it.",
   "6. Do not omit, merge or reorder content. Translate every sentence you are given.",
   "7. The user message may contain reference context (previous or neighbouring paragraphs). Use it only to resolve terminology and pronouns; never translate it and never include it in the output.",
   "8. If the text you are given is not prose but a formula, an equation list, a table of numbers or a reference entry, return it unchanged.",
+  "9. The source may contain placeholders of the form \u27e60\u27e7, \u27e61\u27e7 and so on, each standing for a formula or symbol that must not be translated. Copy every placeholder into the translation exactly as written, in the same position, and never translate, space out, renumber, drop or explain it.",
+  "10. Never add markup of your own. Do not wrap anything in \\(...\\), \\[...\\], \\text{...} or any other command, and never spell a symbol as a command name. Write what you see - write t, not \\(t\\) or \\tau.",
   "",
   "Output the translation only. No preamble, no notes, no quotes.",
 ].join("\n");
@@ -43,6 +45,16 @@ export function buildSystemPrompt(options: PromptOptions): string {
     `Target language: ${options.targetLanguage}.`,
     `Source language: ${options.sourceLanguage === "auto" ? "detect it from the text" : options.sourceLanguage}.`,
   ];
+  if (options.targetLanguage === "Simplified Chinese") {
+    /**
+     * The model picks the script itself otherwise, and a page can come back half
+     * Simplified and half Traditional. Naming the target "Simplified Chinese" is
+     * not always enough on its own, so the script is spelled out here.
+     */
+    lines.push(
+      "Write the translation in Simplified Chinese characters (简体中文). Never use Traditional Chinese characters.",
+    );
+  }
   if (!options.translateReferences) {
     lines.push(
       "If the text is part of a bibliography or reference list, return it unchanged instead of translating it.",
@@ -54,9 +66,11 @@ export function buildSystemPrompt(options: PromptOptions): string {
 export interface SegmentPromptInput {
   sourceText: string;
   /** Previous segment of the same document, for terminology continuity. */
-  previous?: { sourceText: string; targetText: string };
+  previous?: { sourceText: string; targetText?: string | null };
   /** Following segment's source text, as background only. */
   nextSourceText?: string;
+  /** True when this block continues a paragraph across a page or column. */
+  continuation?: boolean;
 }
 
 /**
@@ -70,7 +84,9 @@ export function buildUserPrompt(input: SegmentPromptInput): string {
     parts.push(
       "<previous_context>",
       `SOURCE: ${truncate(input.previous.sourceText)}`,
-      `TRANSLATION: ${truncate(input.previous.targetText)}`,
+      ...(input.previous.targetText
+        ? [`TRANSLATION: ${truncate(input.previous.targetText)}`]
+        : []),
       "</previous_context>",
       "",
     );
@@ -80,6 +96,14 @@ export function buildUserPrompt(input: SegmentPromptInput): string {
       "<following_context>",
       truncate(input.nextSourceText),
       "</following_context>",
+      "",
+    );
+  }
+  if (input.continuation) {
+    parts.push(
+      "<continuation_context>",
+      "The text to translate continues a paragraph across a page or column boundary. Use the adjacent source as context for pronouns, terminology and sentence connection, but output only the current text and do not repeat the context.",
+      "</continuation_context>",
       "",
     );
   }

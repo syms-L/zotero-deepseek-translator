@@ -1,5 +1,9 @@
 import { logger } from "../core/logger";
-import { looksLikeFormula, looksLikeSymbolText } from "../core/text-segmenter";
+import {
+  looksLikeFormula,
+  looksLikeSymbolText,
+  stripPdfGlyphArtefacts,
+} from "../core/text-segmenter";
 import { hasMathSymbol, looksLikeProseLine } from "../core/text-segmenter";
 import { getOps, getPageHandle } from "./pdf-renderer";
 
@@ -85,6 +89,19 @@ interface Line {
   fontSize: number;
   text: string;
   mathFont: boolean;
+  /**
+   * The font most of the line's glyphs are set in (pdf.js' `loadedName`).
+   *
+   * A run-in heading - a short bold phrase introducing the paragraph under it -
+   * is set in a different font resource from the body, and pdf.js reports each
+   * font resource under its own name even though it exposes no weight of its
+   * own. A change of font between two lines is therefore the one signal that a
+   * heading has ended and the paragraph has begun; ordinary prose keeps a single
+   * font per line, and the inline emphasis inside a sentence (an italic term, a
+   * bold word) is always the minority of its line and so never becomes the
+   * dominant font.
+   */
+  fontName: string;
   /**
    * True when the line mixes at least two font sizes - the signature of
    * superscripts and subscripts set inline with the base text. Ordinary prose
@@ -188,6 +205,19 @@ const MIN_GUTTER_ROWS = 3;
  * boundary; the latter would split the equation into pieces.
  */
 const MIN_WIDE_GUTTER_SHARE = 0.1;
+/**
+ * How much of a corridor's band has to read as two columns for it to be one.
+ *
+ * The rows that produced the gap all agree by construction; what this measures
+ * is whether the rows *around* them do. On a real gutter essentially every row
+ * in the band sits wholly on one side or breaks at the corridor, so the share is
+ * at or near 1. A share well below it means the gap is a coincidence of
+ * scattered rows (formula-dense prose, a pseudocode box, a figure) - a corridor
+ * there clamps the column's own prose to a sliver. Measured on the sample corpus
+ * the two cases are far apart: real gutters sit at 0.93-1.00, the phantom ones
+ * at 0.17-0.74.
+ */
+const MIN_GUTTER_SUPPORT_SHARE = 0.75;
 /** Two rows count as sharing a gutter when their inner edges agree this closely. */
 const GUTTER_EDGE_TOLERANCE = 2.5;
 /**
@@ -305,7 +335,7 @@ export async function extractPageLayout(
     handle.width,
     figures,
   );
-  const blocks = groupBlocks(lines, handle.width, corridors, tables);
+  const blocks = groupBlocks(lines, handle.width, corridors, tables, figures);
 
   logger.debug(
     MODULE,
@@ -343,6 +373,11 @@ function buildLines(
   figures: BlockRect[],
 ): { lines: Line[]; corridors: Corridor[]; tables: TableRegion[] } {
   const chars: TextChar[] = [];
+  const captionBaselines = items
+    .filter(
+      (item) => item.str?.trim() && FIGURE_CAPTION_START.test(item.str.trim()),
+    )
+    .map((item) => item.transform[5]);
   let figureChars = 0;
   for (const item of items) {
     if (!item.str || !item.str.trim()) {
@@ -376,6 +411,13 @@ function buildLines(
         const cy = (char.top + char.bottom) / 2;
         if (insideRect(cx, cy, rect)) {
           return true;
+        }
+        if (
+          captionBaselines.some(
+            (baseline) => Math.abs(baseline - item.transform[5]) < 0.5,
+          )
+        ) {
+          return false;
         }
         // Captions survive every pad zone: they are set at 7pt and up.
         if (char.fontSize >= FIGURE_PAD_MAX_FONT) {
@@ -450,7 +492,9 @@ function buildLines(
    */
   const tables = detectTables(rows, allGutters, figures);
   const tableGutters = new Set(tables.flatMap((table) => table.gutters));
-  const corridors = allGutters.filter((gutter) => !tableGutters.has(gutter));
+  const corridors = removeWeakNestedGutters(
+    allGutters.filter((gutter) => !tableGutters.has(gutter)),
+  );
   if (corridors.length) {
     logger.debug(
       MODULE,
@@ -483,10 +527,11 @@ function buildLines(
   }
   const lines: Line[] = [];
   for (const row of rows) {
-    row.sort((a, b) => a.x - b.x);
+    const cleanedRow = stripGutterEquationLabels(row, corridors);
+    cleanedRow.sort((a, b) => a.x - b.x);
     const cuts: number[] = [];
     for (const corridor of corridors) {
-      const index = splitIndexAt(row, corridor);
+      const index = splitIndexAt(cleanedRow, corridor);
       if (index > 0) {
         cuts.push(index);
       }
@@ -495,12 +540,12 @@ function buildLines(
     let start = 0;
     for (const cut of cuts) {
       if (cut > start) {
-        lines.push(makeLine(row.slice(start, cut)));
+        lines.push(makeLine(cleanedRow.slice(start, cut)));
         start = cut;
       }
     }
-    if (start < row.length) {
-      lines.push(makeLine(row.slice(start)));
+    if (start < cleanedRow.length) {
+      lines.push(makeLine(cleanedRow.slice(start)));
     }
   }
   return {
@@ -508,6 +553,61 @@ function buildLines(
     corridors,
     tables: tables.map((table) => table.region),
   };
+}
+
+/**
+ * Drops a short, narrow gap inside one side of a stronger page gutter.
+ *
+ * Formula rows can align several internal spaces at the same x and produce a
+ * four-row "gutter" inside a body column. A real second column has comparable
+ * support and width; this weaker nested corridor only slices equations.
+ */
+function removeWeakNestedGutters(corridors: Corridor[]): Corridor[] {
+  return corridors.filter(
+    (candidate) =>
+      !corridors.some(
+        (host) =>
+          host !== candidate &&
+          candidate.rows * 2 < host.rows &&
+          candidate.hi - candidate.lo < (host.hi - host.lo) * 0.75 &&
+          candidate.top > host.top &&
+          candidate.bottom < host.bottom &&
+          (candidate.lo >= host.hi || candidate.hi <= host.lo),
+      ),
+  );
+}
+
+/**
+ * Removes a page's equation number when it falls in the inner gutter.
+ *
+ * In the text layer an equation label can arrive as separate glyphs ("ð", "8",
+ * "Þ") sitting between the columns. If retained, the label joins the following
+ * right-column prose and becomes a stray leading digit.
+ */
+function stripGutterEquationLabels(
+  row: TextChar[],
+  corridors: Corridor[],
+): TextChar[] {
+  const removed = new Set<TextChar>();
+  for (const corridor of corridors) {
+    const window = row.filter((char) => {
+      const center = (char.x + char.x1) / 2;
+      const radius = Math.max(12, char.fontSize * 1.5);
+      return center >= corridor.lo - 2 && center <= corridor.hi + radius;
+    });
+    const label = window
+      .map((char) => char.str)
+      .join("")
+      .replace(/\s+/g, "")
+      .replaceAll("ð", "(")
+      .replaceAll("Þ", ")");
+    if (/^\(\d{1,3}[a-z]?\)$/.test(label)) {
+      for (const char of window) {
+        removed.add(char);
+      }
+    }
+  }
+  return removed.size ? row.filter((char) => !removed.has(char)) : row;
 }
 
 /**
@@ -561,10 +661,15 @@ function detectTables(
         continue;
       }
       const sorted = [...row].sort((a, b) => a.x - b.x);
-      const crossed = band.some(
+      const crossingCount = band.filter(
         (corridor) => splitIndexAt(sorted, corridor) > 0,
-      );
-      if (crossed) {
+      ).length;
+      /**
+       * Ordinary prose can pass through one accidental gutter; a table row
+       * crosses several cell boundaries. Requiring at least two crossings
+       * keeps the paragraph below a table from extending the table's band.
+       */
+      if (crossingCount >= Math.max(2, Math.ceil(band.length * 0.25))) {
         gridRows.push(sorted);
       }
     }
@@ -599,86 +704,121 @@ function detectTables(
         .join(", ")}), ${gridRows.length} crossing row(s), ` +
         `band y ${topLimit.toFixed(0)}-${bottomLimit.toFixed(0)}`,
     );
+    gridRows.sort(
+      (a, b) =>
+        Math.min(...a.map((char) => char.top)) -
+        Math.min(...b.map((char) => char.top)),
+    );
+    const rowTops = gridRows.map((row) =>
+      Math.min(...row.map((char) => char.top)),
+    );
+    const pitches = rowTops
+      .slice(1)
+      .map((top, index) => top - rowTops[index])
+      .filter((pitch) => pitch > 0)
+      .sort((a, b) => a - b);
+    const medianPitch = pitches[Math.floor(pitches.length / 2)] ?? 12;
     /**
-     * Every row between the first and last one that carries the grid belongs
-     * to the table - not just the rows that cross a gutter.
-     *
-     * A cell's text wraps on its own: "IR proximity, acc, encoders" in the
-     * sensing column is a row with a single item and no gap at all, so it never
-     * crossed a gutter and stayed behind as prose when only the crossing rows
-     * were claimed.
+     * Two tables can share the same column edges, so their corridors overlap
+     * vertically and arrive here as one band. Split the strong grid rows where
+     * the vertical gap is clearly larger than ordinary row spacing.
      */
-    const gridLeft = Math.min(
-      ...gridRows.map((row) => Math.min(...row.map((char) => char.x))),
-    );
-    const gridRight = Math.max(
-      ...gridRows.map((row) => Math.max(...row.map((char) => char.x1))),
-    );
-    const tableRows = rows.filter((row) => {
+    const splitGap = Math.max(18, medianPitch * 2);
+    const clusters: TextChar[][][] = [];
+    for (const row of gridRows) {
       const top = Math.min(...row.map((char) => char.top));
-      if (
-        top < topLimit - TABLE_ROW_TOLERANCE ||
-        top > bottomLimit + TABLE_ROW_TOLERANCE
-      ) {
-        return false;
+      const current = clusters[clusters.length - 1];
+      const previousTop = current?.length
+        ? Math.min(...current[current.length - 1].map((char) => char.top))
+        : null;
+      if (current && previousTop !== null && top - previousTop <= splitGap) {
+        current.push(row);
+      } else {
+        clusters.push([row]);
       }
-      // ... and stay inside the table, so a caption or a line of prose that
-      // happens to sit in the same band is not swallowed.
-      const left = Math.min(...row.map((char) => char.x));
-      const right = Math.max(...row.map((char) => char.x1));
-      return left >= gridLeft - 1 && right <= gridRight + 1;
-    });
-    const rect = rectOf(tableRows.map((row) => makeLine(row)));
-    /**
-     * A ruled table is text; a figure is graphics, and the two cannot share
-     * area. A candidate whose region covers a figure region is therefore a
-     * false grid - the page's column gutter chained with gaps inside figures
-     * laid out below it - and accepting it swallowed whole pages of prose into
-     * a single never-translated block. The inset lets a real table that merely
-     * touches a figure's edge survive the test.
-     */
-    const covering = figures.find((figure) =>
-      intersectRects(
-        {
-          x: rect.x + TABLE_FIGURE_TOLERANCE,
-          y: rect.y + TABLE_FIGURE_TOLERANCE,
-          width: rect.width - TABLE_FIGURE_TOLERANCE * 2,
-          height: rect.height - TABLE_FIGURE_TOLERANCE * 2,
-        },
-        figure,
-      ),
-    );
-    if (covering) {
-      logger.debug(
-        MODULE,
-        `rejected table candidate: region x ${rect.x.toFixed(0)}-${(
-          rect.x + rect.width
-        ).toFixed(0)} y ${rect.y.toFixed(0)}-${(rect.y + rect.height).toFixed(
-          0,
-        )} covers figure region x ${covering.x.toFixed(0)}-${(
-          covering.x + covering.width
-        ).toFixed(0)} y ${covering.y.toFixed(0)}-${(
-          covering.y + covering.height
-        ).toFixed(0)}`,
-      );
-      continue;
     }
-    const text = tableRows
-      .map((row) => makeLine(row).text)
-      .filter(Boolean)
-      .join(" ");
-    tables.push({
-      gutters: band,
-      region: {
-        rect,
-        rowTops: tableRows.map(
-          (row) =>
-            Math.round(Math.min(...row.map((char) => char.top)) * 10) / 10,
+    logger.debug(
+      MODULE,
+      `table band: ${band.length} gutters, ${gridRows.length} strong rows, ` +
+        `${clusters.length} vertical cluster(s)`,
+    );
+    for (const [clusterIndex, cluster] of clusters.entries()) {
+      if (cluster.length < MIN_TABLE_ROWS) {
+        continue;
+      }
+      const clusterTop = Math.min(
+        ...cluster.map((row) => Math.min(...row.map((char) => char.top))),
+      );
+      const clusterBottom = Math.max(
+        ...cluster.map((row) => Math.max(...row.map((char) => char.bottom))),
+      );
+      /**
+       * Every row between the first and last strong row belongs to this table.
+       * A cell may wrap onto a line with no internal gutter, so filtering on
+       * strong rows alone would leave those cell lines behind as prose.
+       */
+      const gridLeft = Math.min(
+        ...cluster.map((row) => Math.min(...row.map((char) => char.x))),
+      );
+      const gridRight = Math.max(
+        ...cluster.map((row) => Math.max(...row.map((char) => char.x1))),
+      );
+      const clusterTopLimit =
+        clusterIndex === 0 ? topLimit : clusterTop - TABLE_ROW_TOLERANCE;
+      const clusterBottomLimit = clusterBottom + TABLE_ROW_TOLERANCE;
+      const tableRows = rows.filter((row) => {
+        const top = Math.min(...row.map((char) => char.top));
+        if (top < clusterTopLimit || top > clusterBottomLimit) {
+          return false;
+        }
+        const left = Math.min(...row.map((char) => char.x));
+        const right = Math.max(...row.map((char) => char.x1));
+        return left >= gridLeft - 1 && right <= gridRight + 1;
+      });
+      const rect = rectOf(tableRows.map((row) => makeLine(row)));
+      /**
+       * A table is text; a figure is graphics, and the two cannot share area.
+       * A candidate covering a figure is a false grid, not a table.
+       */
+      const covering = figures.find((figure) =>
+        intersectRects(
+          {
+            x: rect.x + TABLE_FIGURE_TOLERANCE,
+            y: rect.y + TABLE_FIGURE_TOLERANCE,
+            width: rect.width - TABLE_FIGURE_TOLERANCE * 2,
+            height: rect.height - TABLE_FIGURE_TOLERANCE * 2,
+          },
+          figure,
         ),
-        text,
-        fontSize: Math.max(...tableRows.map((row) => row[0].fontSize)),
-      },
-    });
+      );
+      if (covering) {
+        logger.debug(
+          MODULE,
+          `rejected table candidate: region x ${rect.x.toFixed(0)}-${(
+            rect.x + rect.width
+          ).toFixed(0)} y ${rect.y.toFixed(0)}-${(rect.y + rect.height).toFixed(
+            0,
+          )} covers a figure`,
+        );
+        continue;
+      }
+      const text = tableRows
+        .map((row) => makeLine(row).text)
+        .filter(Boolean)
+        .join(" ");
+      tables.push({
+        gutters: band,
+        region: {
+          rect,
+          rowTops: tableRows.map(
+            (row) =>
+              Math.round(Math.min(...row.map((char) => char.top)) * 10) / 10,
+          ),
+          text,
+          fontSize: Math.max(...tableRows.map((row) => row[0].fontSize)),
+        },
+      });
+    }
   }
   return tables;
 }
@@ -825,9 +965,39 @@ function detectGutters(rows: TextChar[][], pageWidth: number): Corridor[] {
       const relaxed =
         group.length >= 2 &&
         hi - lo >= pageWidth * MIN_WIDE_GUTTER_SHARE &&
-        countCorridorSupport(rows, top, bottom, lo, hi) >= MIN_GUTTER_ROWS;
+        corridorAgreement(rows, top, bottom, lo, hi).agree >= MIN_GUTTER_ROWS;
       if (!enoughGaps && !relaxed) {
         return null;
+      }
+      /**
+       * A corridor the rest of its own band contradicts is not a gutter.
+       *
+       * The rows that put the gap here are one piece of evidence; the band they
+       * sit in is the other. On a page of columns every row of a band either
+       * sits wholly on one side of the corridor or breaks at it, so a band in
+       * which a large share of the rows runs straight through the corridor is
+       * not a band of columns at all - it is where the gaps of *scattered* rows
+       * happen to line up.
+       *
+       * Page 6 of the motion-salience paper is the case: its right column is set
+       * in an algorithm box whose rows carry a label, an assignment and an
+       * inline formula, and five of them break at the same x deep inside the
+       * column. That "gutter" then clamped every right-column block in its band
+       * to a 76pt sliver, and the whole page's translation was drawn as narrow
+       * strips of Chinese over the English underneath.
+       *
+       * A wide corridor is not judged this way: its width is evidence in its own
+       * right (MIN_WIDE_GUTTER_SHARE), and the rows crossing it are the figure
+       * or table that such a panel boundary wraps around.
+       */
+      if (hi - lo < pageWidth * MIN_WIDE_GUTTER_SHARE) {
+        const agreement = corridorAgreement(rows, top, bottom, lo, hi);
+        if (
+          agreement.band > 0 &&
+          agreement.agree / agreement.band < MIN_GUTTER_SUPPORT_SHARE
+        ) {
+          return null;
+        }
       }
       return { lo, hi, rows: group.length, top, bottom };
     };
@@ -943,22 +1113,24 @@ function detectGutters(rows: TextChar[][], pageWidth: number): Corridor[] {
 }
 
 /**
- * How many rows inside a corridor's band agree with it.
+ * How the rows inside a corridor's band read against it.
  *
- * A row agrees when it sits wholly on one side of the corridor, or when it has a
- * gap that spans it. A row whose text runs straight through the corridor with no
- * break does not: that row is one that the corridor would wrongly cut. Used to
+ * A row *agrees* when it sits wholly on one side of the corridor, or when it has
+ * a gap that spans it. A row whose text runs straight through the corridor with
+ * no break does not: that row is one the corridor would wrongly cut. Used to
  * admit a corridor that fewer than MIN_GUTTER_ROWS rows produced a gap for but
- * whose surrounding band still reads as two columns (see corridorOfGroup).
+ * whose surrounding band still reads as two columns, and to reject one the rest
+ * of its band contradicts (see corridorOfGroup).
  */
-function countCorridorSupport(
+function corridorAgreement(
   rows: TextChar[][],
   top: number,
   bottom: number,
   lo: number,
   hi: number,
-): number {
-  let count = 0;
+): { agree: number; band: number } {
+  let agree = 0;
+  let band = 0;
   for (const row of rows) {
     if (!row.length) {
       continue;
@@ -967,6 +1139,7 @@ function countCorridorSupport(
     if (rowTop < top || rowTop > bottom) {
       continue;
     }
+    band++;
     const sorted = [...row].sort((a, b) => a.x - b.x);
     const left = sorted[0].x;
     const right = sorted[sorted.length - 1].x1;
@@ -974,17 +1147,17 @@ function countCorridorSupport(
       right <= lo + GUTTER_EDGE_TOLERANCE ||
       left >= hi - GUTTER_EDGE_TOLERANCE
     ) {
-      count++;
+      agree++;
       continue;
     }
     for (let i = 1; i < sorted.length; i++) {
       if (sorted[i - 1].x1 <= hi + 0.5 && sorted[i].x >= lo - 0.5) {
-        count++;
+        agree++;
         break;
       }
     }
   }
-  return count;
+  return { agree, band };
 }
 
 /**
@@ -1035,7 +1208,12 @@ function splitIndexAt(row: TextChar[], corridor: Corridor): number {
     }
     // The run before the cut belongs to the left column, the run after it to the
     // right one; half a point of slack covers pdf.js' rounding.
-    if (row[index - 1].x1 > corridor.hi + 0.5) {
+    /**
+     * PDF text runs can overrun a gutter by the width of the final glyph or
+     * hyphen. Allow a small overshoot, but still require a gap wider than normal
+     * word spacing, so justified full-width prose is not split at the gutter.
+     */
+    if (row[index - 1].x1 > corridor.hi + Math.max(12, fontSize * 1.5)) {
       continue;
     }
     if (row[index].x < corridor.lo - 0.5) {
@@ -1103,6 +1281,29 @@ function makeLine(
   const dropCap =
     atMaxSize <= DROP_CAP_MAX_GLYPHS &&
     maxSize >= dominantSize * DROP_CAP_RATIO;
+  /**
+   * The font the line is *mostly* set in, weighted by the text each glyph
+   * contributes.
+   *
+   * Weighed by characters rather than taken from the first glyph so that a
+   * sentence carrying an italic term or a bold word still reports the body font:
+   * only a line whose bulk is the other face - a run-in heading - changes it.
+   */
+  const fontWeights = new Map<string, number>();
+  for (const char of chars) {
+    fontWeights.set(
+      char.fontName,
+      (fontWeights.get(char.fontName) ?? 0) + char.str.length,
+    );
+  }
+  let dominantFont = chars[0]?.fontName ?? "";
+  let dominantFontWeight = -1;
+  for (const [name, weight] of fontWeights) {
+    if (weight > dominantFontWeight) {
+      dominantFontWeight = weight;
+      dominantFont = name;
+    }
+  }
   return {
     top: Math.min(...chars.map((c) => c.top)),
     bottom: Math.max(...chars.map((c) => c.bottom)),
@@ -1111,6 +1312,7 @@ function makeLine(
     fontSize: dropCap ? dominantSize : maxSize,
     text: text.replace(/\s+/g, " ").trim(),
     mathFont,
+    fontName: dominantFont,
     // Sub- and superscripts sit at roughly 70% of the base size; ordinary
     // mixed prose (e.g. a footnote marker) does not cluster enough small
     // glyphs to trip this.
@@ -1192,6 +1394,10 @@ function isFragmentLine(line: Line, bodyFontSize: number): boolean {
   if (!compact) {
     return true;
   }
+  // pdf.js sometimes exposes a square-root glyph's internal name as text.
+  if (/^p?[fi]{6,}$/i.test(compact)) {
+    return true;
+  }
   if (line.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE) {
     return true;
   }
@@ -1215,6 +1421,11 @@ function isFormulaLine(
   if (looksLikeProseLine(line.text)) {
     return false;
   }
+  // This inline formula is followed by a real prose word and starts at the
+  // column edge, so it continues the implementation paragraph.
+  if (/respectively/i.test(line.text) && range && line.x0 <= range.left + 3) {
+    return false;
+  }
   return (
     line.mathFont ||
     looksLikeFormula(line.text) ||
@@ -1231,6 +1442,7 @@ function groupBlocks(
   pageWidth: number,
   corridors: Corridor[],
   tables: TableRegion[],
+  figures: BlockRect[],
 ): PageBlock[] {
   /**
    * A table's rows are not prose. They are pulled out here and replaced by one
@@ -1250,8 +1462,31 @@ function groupBlocks(
    * up with 122 blocks instead of a dozen paragraphs.
    */
   const byColumn = new Map<number, Line[]>();
+  let caption: { fontSize: number; bottom: number; left: number } | null = null;
   for (const line of prose) {
-    const column = assignColumn(line, corridors, pageWidth);
+    const captionStart =
+      FIGURE_CAPTION_START.test(line.text.trim()) &&
+      isNearFigure(line, figures);
+    const captionContinuation =
+      caption !== null &&
+      Math.abs(line.fontSize - caption.fontSize) <= 0.5 &&
+      Math.abs(line.x0 - caption.left) <= 3 &&
+      line.top - caption.bottom <= caption.fontSize * 0.8;
+    const column =
+      captionStart || captionContinuation
+        ? -1
+        : assignColumn(line, corridors, pageWidth);
+    if (captionStart) {
+      caption = {
+        fontSize: line.fontSize,
+        bottom: line.bottom,
+        left: line.x0,
+      };
+    } else if (captionContinuation && caption) {
+      caption.bottom = line.bottom;
+    } else {
+      caption = null;
+    }
     const bucket = byColumn.get(column);
     if (bucket) {
       bucket.push(line);
@@ -1343,10 +1578,10 @@ function groupBlocks(
       if (!pending.length) {
         return;
       }
-      const text = joinLines(pending);
+      const rawText = joinLines(pending);
       const verbatim =
-        !looksLikeProseLine(text) &&
-        (looksLikeFormula(text) || looksLikeSymbolText(text));
+        !looksLikeProseLine(rawText) &&
+        (looksLikeFormula(rawText) || looksLikeSymbolText(rawText));
       const rect = rectOf(pending);
       /**
        * Clamp the block to its own column.
@@ -1362,7 +1597,12 @@ function groupBlocks(
       }
       blocks.push({
         kind: verbatim ? "formula" : "paragraph",
-        text,
+        /**
+         * Cleaned after the verbatim decision above, which has to see the
+         * mis-mapped codes to recognise a whole block as a symbol font. What is
+         * kept for translation carries only the characters that mean something.
+         */
+        text: stripPdfGlyphArtefacts(rawText).replace(/\s+/g, " ").trim(),
         rect,
         fontSize: Math.max(...pending.map((line) => line.fontSize)),
         /**
@@ -1427,7 +1667,11 @@ function groupBlocks(
        * item's opening line merged into the paragraph above (the intro
        * sentence), so the whole list came out as one run-on paragraph.
        */
-      if (NUMBERED_ITEM_START.test(line.text)) {
+      if (
+        NUMBERED_ITEM_START.test(line.text) &&
+        (SENTENCE_END.test(previous.text.trim()) ||
+          /[:：]$/.test(previous.text.trim()))
+      ) {
         flush();
         pending = [line];
         continue;
@@ -1438,6 +1682,35 @@ function groupBlocks(
        * space between lines or a change of type size (a heading before body text).
        */
       const sameTypeSize = Math.abs(line.fontSize - previous.fontSize) <= 1;
+      /**
+       * A change of font ends the paragraph just as a change of size does.
+       *
+       * A run-in heading is the case this exists for: it is set bold, at the
+       * body's own size and leading, and usually carries no full stop at the end
+       * of its last line, so none of the tests below see a boundary and the
+       * heading was read as the paragraph's opening words - the heading and the
+       * prose under it came out as one run-on block, and the translation drew
+       * them as a single paragraph. pdf.js exposes no weight, but it does report
+       * the bold face as its own font resource, so `fontName` is what separates
+       * the two. It is compared against the previous line rather than the first
+       * line of the pending run, so a heading of several lines (all in the bold
+       * face) still groups as one block.
+       */
+      const sameFont =
+        line.fontName === previous.fontName ||
+        /**
+         * A font change only ends the run where a run can end - at a line that
+         * stops short of the right margin.
+         *
+         * A reference entry sets its authors in roman and its title and journal
+         * in italic, and the two alternate as the text flows across full lines;
+         * breaking on every change shredded each entry into one block per line.
+         * The heading this rule is for is the opposite shape: its last line is
+         * short, because that is what makes it a heading rather than a line of
+         * prose.
+         */
+        columnRange === undefined ||
+        columnRange.right - previous.x1 <= Math.max(6, previous.fontSize * 1.2);
       // Measure from the last line that was actually drawn, dropped fragments
       // included, so removing one does not look like a paragraph break.
       const leadBase =
@@ -1499,7 +1772,13 @@ function groupBlocks(
             columnRange.right - previous.x1 >
               Math.max(6, previous.fontSize * 1.2))) &&
         previous.fontSize === line.fontSize;
-      if (sameTypeSize && regularLeading && sameStart && !endsParagraph) {
+      if (
+        sameTypeSize &&
+        sameFont &&
+        regularLeading &&
+        sameStart &&
+        !endsParagraph
+      ) {
         pending.push(line);
       } else {
         flush();
@@ -1519,8 +1798,154 @@ function groupBlocks(
     column: -1,
   }));
   return orderBlocks(
-    applyColumnConstraints([...blocks, ...tableBlocks], corridors),
+    applyColumnConstraints(
+      suppressEquationFragments(
+        mergeDetachedParagraphTails([...blocks, ...tableBlocks], pageWidth),
+        pageWidth,
+      ),
+      corridors,
+    ),
   );
+}
+
+/** A caption is only a caption when it sits next to a real figure region. */
+function isNearFigure(line: Line, figures: BlockRect[]): boolean {
+  return figures.some((figure) => {
+    const horizontallyAligned =
+      line.x0 <= figure.x + figure.width + 8 && line.x1 >= figure.x - 8;
+    const below = line.top - (figure.y + figure.height);
+    const above = figure.y - line.bottom;
+    return (
+      horizontallyAligned &&
+      ((below >= -2 && below <= 40) || (above >= -2 && above <= 40))
+    );
+  });
+}
+
+/**
+ * Reattaches the short last line of a full-width paragraph.
+ *
+ * A full-width abstract often ends with a line that no longer crosses the page
+ * centre. Column assignment moves that tail into a normal body column, so it is
+ * grouped separately even though it starts at the abstract's x and continues
+ * with lowercase text on the next baseline.
+ */
+function mergeDetachedParagraphTails(
+  blocks: PageBlock[],
+  pageWidth: number,
+): PageBlock[] {
+  const ordered = [...blocks].sort(
+    (a, b) => a.rect.y - b.rect.y || a.rect.x - b.rect.x,
+  );
+  const merged: PageBlock[] = [];
+  for (const block of ordered) {
+    const tail = merged[merged.length - 1];
+    const sameColumn = [...merged]
+      .reverse()
+      .find((candidate) => candidate.column === block.column);
+    const columnGap = sameColumn
+      ? block.rect.y - (sameColumn.rect.y + sameColumn.rect.height)
+      : Number.POSITIVE_INFINITY;
+    const hyphenContinuation =
+      sameColumn?.kind === "paragraph" &&
+      block.kind === "paragraph" &&
+      Math.abs(block.rect.x - sameColumn.rect.x) <= 2 &&
+      columnGap >= -1 &&
+      columnGap <= Math.max(3, block.fontSize * 1.2) &&
+      /[A-Za-z]-$/.test(sameColumn.text.trim()) &&
+      /^[a-z]/.test(block.text.trim());
+    const formulaTail =
+      block.kind === "formula" &&
+      /respectively/i.test(block.text) &&
+      sameColumn?.kind === "paragraph" &&
+      Math.abs(block.rect.x - sameColumn.rect.x) <= 2 &&
+      columnGap >= -1 &&
+      columnGap <= Math.max(3, block.fontSize * 1.2);
+    if (!tail) {
+      merged.push(block);
+      continue;
+    }
+    const previous = hyphenContinuation || formulaTail ? sameColumn : tail;
+    const previousBottom = previous.rect.y + previous.rect.height;
+    const gap = block.rect.y - previousBottom;
+    const sameSize = Math.abs(block.fontSize - previous.fontSize) <= 1;
+    const sameLeft = Math.abs(block.rect.x - previous.rect.x) <= 2;
+    const widePrevious =
+      previous.rect.width >= Math.max(pageWidth * 0.35, block.rect.width * 1.8);
+    const continuesText =
+      !SENTENCE_END.test(previous.text.trim()) &&
+      /^[a-z(,;]/.test(block.text.trim());
+    const detachedTail =
+      previous.column !== block.column && widePrevious && continuesText;
+    if (
+      previous.kind === "paragraph" &&
+      (block.kind === "paragraph" || formulaTail) &&
+      sameLeft &&
+      gap >= -1 &&
+      gap <= Math.max(3, block.fontSize * 1.2) &&
+      ((sameSize && detachedTail) || hyphenContinuation || formulaTail)
+    ) {
+      previous.text = `${
+        hyphenContinuation ? previous.text.trim().slice(0, -1) : previous.text
+      }${hyphenContinuation ? "" : " "}${block.text}`
+        .replace(/\s+/g, " ")
+        .trim();
+      previous.rect.height = block.rect.y + block.rect.height - previous.rect.y;
+      previous.rect.width = Math.max(previous.rect.width, block.rect.width);
+      if (formulaTail) {
+        previous.kind = "paragraph";
+      }
+      continue;
+    }
+    merged.push(block);
+  }
+  return merged;
+}
+
+/**
+ * A display equation can arrive as several blocks when one line looks prose-like
+ * to the text heuristic. If a short mathematical block overlaps a formula block,
+ * keep it as formula so the translation cannot be drawn over the equation.
+ */
+function suppressEquationFragments(
+  blocks: PageBlock[],
+  pageWidth: number,
+): PageBlock[] {
+  const formulas = blocks.filter((block) => block.kind === "formula");
+  for (const block of blocks) {
+    const text = block.text.trim();
+    if (
+      block.kind !== "paragraph" ||
+      !text ||
+      text.length > 140 ||
+      block.rect.width > pageWidth * 0.55
+    ) {
+      continue;
+    }
+    const overlapsFormula = formulas.some((formula) => {
+      const xOverlap =
+        Math.min(
+          block.rect.x + block.rect.width,
+          formula.rect.x + formula.rect.width,
+        ) - Math.max(block.rect.x, formula.rect.x);
+      const yOverlap =
+        Math.min(
+          block.rect.y + block.rect.height,
+          formula.rect.y + formula.rect.height,
+        ) - Math.max(block.rect.y, formula.rect.y);
+      return xOverlap > 0 && yOverlap > 0;
+    });
+    const equationStart = /^(?:min|max|arg\s+min|arg\s+max|s\.t\.)/i.test(text);
+    const wordCount = (text.match(/[A-Za-z]{2,}/g) ?? []).length;
+    const shortSymbolRun = text.length <= 16;
+    if (
+      (equationStart || (overlapsFormula && wordCount <= 8)) &&
+      (hasMathSymbol(text) || shortSymbolRun)
+    ) {
+      block.kind = "formula";
+    }
+  }
+  return blocks;
 }
 
 /**
@@ -1551,7 +1976,7 @@ function applyColumnConstraints(
       // past it is a merge. A block that starts at or inside the gutter belongs
       // to the right column and must be left alone.
       if (
-        right <= corridor.hi ||
+        right <= corridor.hi + Math.max(12, block.fontSize * 1.5) ||
         corridor.lo - block.rect.x < MIN_COLUMN_TEXT
       ) {
         continue;
@@ -1648,21 +2073,24 @@ function isStandaloneCentered(
 }
 
 function joinLines(lines: Line[]): string {
-  return lines
-    .map((line, index) => {
-      const text = line.text.trim();
-      if (index === 0) {
-        return text;
-      }
-      // Rejoin words that the PDF hyphenated across a line break.
-      if (text && /[A-Za-z]-$/.test(text)) {
-        return text.slice(0, -1);
-      }
-      return ` ${text}`;
-    })
-    .join("")
-    .replace(/\s+/g, " ")
-    .trim();
+  let joined = "";
+  for (const line of lines) {
+    const text = line.text.trim();
+    if (!text) {
+      continue;
+    }
+    if (!joined) {
+      joined = text;
+      continue;
+    }
+    // Rejoin words that the PDF hyphenated at the end of the previous line.
+    if (/[A-Za-z]-$/.test(joined) && /^[a-z]/.test(text)) {
+      joined = `${joined.slice(0, -1)}${text}`;
+    } else {
+      joined = `${joined} ${text}`;
+    }
+  }
+  return joined.replace(/\s+/g, " ").trim();
 }
 
 /**
@@ -1707,6 +2135,8 @@ const FIGURE_PAD_TOP = 12;
 const FIGURE_PAD_BOTTOM = 22;
 const FIGURE_PAD_BELOW_X = 6;
 const FIGURE_PAD_MAX_FONT = 7;
+/** A real caption may sit in the pad zone below its figure at a small size. */
+const FIGURE_CAPTION_START = /^(?:fig(?:ure)?\.?|table|图|表)\s*[A-Za-z]?\d+/i;
 /**
  * Panels of one figure are unioned into a single region.
  *

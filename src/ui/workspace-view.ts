@@ -29,12 +29,19 @@ import {
   translatePage,
 } from "../core/translation-service";
 import { toDisplayPageLabel, toPhysicalPageNumber } from "../core/types";
-import type { AttachmentDocument, PageRecord } from "../core/types";
+import type {
+  AttachmentDocument,
+  PageRecord,
+  SegmentRecord,
+} from "../core/types";
 import { createHtmlElement } from "../utils/dom";
 import { getString } from "../utils/locale";
+import { SerialExecutor } from "../utils/serial-executor";
+import { toggleZoteroSidebar } from "../integration/sidebar";
 import {
   buildAnnotationOverlay,
   buildTextLayer,
+  buildTranslatedTextLayer,
   selectedText,
   selectionAnchor,
   selectionRects,
@@ -54,6 +61,9 @@ import { renderTranslatedPage } from "./translated-page";
  */
 
 const MODULE = "workspace";
+// WheelEvent is not guaranteed in the bootstrap sandbox, so use the DOM values.
+const WHEEL_DELTA_LINE = 1;
+const WHEEL_DELTA_PAGE = 2;
 
 /**
  * Structural layout is applied inline rather than only through the plugin
@@ -86,7 +96,11 @@ interface ViewElements {
   pageInput: HTMLInputElement;
   prevButton: HTMLButtonElement;
   nextButton: HTMLButtonElement;
+  autoTranslateToggle: HTMLInputElement;
+  translationOnlyButton: HTMLButtonElement;
+  syncLabel: HTMLElement;
   syncToggle: HTMLInputElement;
+  fitPageButton: HTMLButtonElement;
   /**
    * Toggles between "translate this page" and "cancel": while a page is being
    * translated the button *is* the cancel control, so there is never a second,
@@ -98,6 +112,12 @@ interface ViewElements {
    * throttled paragraph can be redone without wiping the ones that worked.
    */
   retryButton: HTMLButtonElement;
+  /**
+   * "Edit" / "Done editing": turns the block overlay on the translated page on
+   * and off, so a block the classifier did not read as prose can be marked by
+   * hand and translated.
+   */
+  editButton: HTMLButtonElement;
   /** Current page's translation progress, e.g. "3/12 segments translated". */
   progressLabel: HTMLElement;
   /** One-line queue status next to the toolbar. */
@@ -108,6 +128,7 @@ interface ViewElements {
   status: HTMLElement;
   /** Scroll container holding the rendered PDF page. */
   sourceBody: HTMLElement;
+  sourcePane: HTMLElement;
   /** Positioning context for the canvas and the two layers drawn over it. */
   sourcePage: HTMLElement;
   sourceCanvas: HTMLCanvasElement;
@@ -125,6 +146,11 @@ interface ViewElements {
   /** Scroll container holding the layout-matched translation. */
   targetBody: HTMLElement;
   targetCanvas: HTMLCanvasElement;
+  /** Positioning context for the translated canvas and the edit overlay. */
+  targetPage: HTMLElement;
+  targetTextLayer: HTMLElement;
+  /** Dashed block rectangles, drawn in edit mode only. */
+  targetEditLayer: HTMLElement;
 }
 
 export function createWorkspaceView(
@@ -132,6 +158,13 @@ export function createWorkspaceView(
   attachmentID: number,
   doc: Document,
 ): WorkspaceView {
+  const autoTranslateResetKey = `${config.prefsPrefix}.ui.autoTranslateResetV1`;
+  if (!Zotero.Prefs.get(autoTranslateResetKey, true)) {
+    // The old build defaulted this on; reset it once so existing readers start
+    // with manual translation, while later checkbox choices remain respected.
+    Zotero.Prefs.set(`${config.prefsPrefix}.translate.auto`, false, true);
+    Zotero.Prefs.set(autoTranslateResetKey, true, true);
+  }
   // `tab-content` provides no layout of its own, so make it fill the deck.
   const styled = container as HTMLElement;
   applyLayout(styled, {
@@ -147,12 +180,24 @@ export function createWorkspaceView(
 
   let document_: AttachmentDocument | null = getDocument(attachmentID);
   let pageIndex = 0;
-  let syncScroll = false;
+  let syncScroll = true;
+  let translationOnly = false;
+  let sourceZoom = 1;
+  let targetZoom = 1;
+  let lastTranslatedScale = 0;
+  let zoomCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  let zoomSourceDirty = false;
+  let zoomTargetDirty = false;
+  let zoomPreviewFrame: number | null = null;
+  let activePane: "source" | "target" = "source";
+  let pointerInside = false;
   let destroyed = false;
-  // Renders are serialised: only one pdf.js render may be in flight, and only
-  // the most recently requested page is drawn, so fast page flipping cannot
-  // end with an older page on screen.
-  let renderChain: Promise<void> = Promise.resolve();
+  /**
+   * pdf.js page proxies are shared by rendering, text-layer reads and document
+   * extraction. Running those operations together caused intermittent blank or
+   * failed pages, so every access goes through this one queue.
+   */
+  const pdfWork = new SerialExecutor();
   let lastRequestedPage = 0;
   let renderRetries = 0;
   /**
@@ -165,6 +210,7 @@ export function createWorkspaceView(
   let lastRendered: {
     pageIndex: number;
     scale: number;
+    fitScale: number;
     pageWidth: number;
     pageHeight: number;
   } | null = null;
@@ -203,7 +249,7 @@ export function createWorkspaceView(
 
     const page = document_?.pages[pageIndex];
     if (!page) {
-      elements.targetBody.replaceChildren(elements.targetCanvas);
+      elements.targetBody.replaceChildren(elements.targetPage);
       return;
     }
     // A new page starts at its top; marked as a programmatic write so the sync
@@ -236,7 +282,12 @@ export function createWorkspaceView(
       return;
     }
     const settings = getTranslationSettings();
-    if (settings.autoTranslatePage && page.status !== "done") {
+    if (!settings.autoTranslatePage) {
+      cancelPrefetch(attachmentID);
+      updateQueueStatus();
+      return;
+    }
+    if (page.status !== "done") {
       void enqueuePageTranslation(attachmentID, pageIndex, {
         priority: "current",
       }).catch((error: unknown) => {
@@ -499,15 +550,16 @@ export function createWorkspaceView(
     if (destroyed || !page) {
       return;
     }
-    if (!elements.targetBody.contains(elements.targetCanvas)) {
-      elements.targetBody.replaceChildren(elements.targetCanvas);
+    if (!elements.targetBody.contains(elements.targetPage)) {
+      elements.targetBody.replaceChildren(elements.targetPage);
     }
-    const scale =
-      lastRendered?.pageIndex === pageIndex ? lastRendered.scale : 0;
-    if (!scale) {
+    const fitScale =
+      lastRendered?.pageIndex === pageIndex ? lastRendered.fitScale : 0;
+    if (!fitScale) {
       // Nothing to align to yet; the original page has not been rendered.
       return;
     }
+    const scale = fitScale * targetZoom;
     const targetScrollRatio = scrollRatio(elements.targetBody);
     const result = renderTranslatedPage({
       page,
@@ -515,13 +567,20 @@ export function createWorkspaceView(
       canvas: elements.targetCanvas,
       scale,
       devicePixelRatio: Zotero.getMainWindow()?.devicePixelRatio ?? 1,
+      hiddenSegments,
     });
+    lastTranslatedScale = scale;
+    elements.targetPage.style.transform = "";
+    buildTranslatedTextLayer(doc, elements.targetTextLayer, result.textItems);
     /**
      * The canvas changed height with this render (translations stretch or push
      * blocks), so the pane's pixel offset now points somewhere else. Keep the
      * reader where they were.
      */
     restoreScrollRatio(elements.targetBody, targetScrollRatio);
+    // Rebuilt with the canvas: a redraw follows every translation update and every
+    // resize, and the overlay has to track the same scale the canvas was drawn at.
+    buildEditLayer();
     logger.debug(
       MODULE,
       `translated page ${pageIndex + 1}: translated=${result.translatedBlocks} ` +
@@ -529,11 +588,11 @@ export function createWorkspaceView(
     );
   }
 
-  /** Queues a render, keeping at most one pdf.js render in flight. */
-  function requestPdfRender(index: number): void {
+  /** Queues a render behind every other operation using the pdf.js document. */
+  function requestPdfRender(index: number): Promise<void> {
     lastRequestedPage = index;
-    renderChain = renderChain
-      .then(async () => {
+    return pdfWork
+      .run(async () => {
         if (destroyed || lastRequestedPage !== index) {
           return;
         }
@@ -544,8 +603,9 @@ export function createWorkspaceView(
       });
   }
 
-  async function renderPdfPage(index: number): Promise<void> {
-    const width = sourceTargetWidth();
+  async function renderPdfPage(index: number, attempt = 0): Promise<void> {
+    const zoom = sourceZoom;
+    const width = sourceTargetWidth() * zoom;
     if (width <= 0) {
       // The pane may not be laid out yet (tab just created, window hidden).
       // Retry a few times instead of leaving the pane permanently blank.
@@ -572,7 +632,7 @@ export function createWorkspaceView(
       if (destroyed || lastRequestedPage !== index) {
         return;
       }
-      paintSourcePage(index, rendered);
+      paintSourcePage(index, rendered, zoom);
       restoreScrollRatio(elements.sourceBody, sourceScrollRatio);
       // The translated page aligns to the original, and copies figure regions
       // out of it, so it can only be drawn once the original exists.
@@ -585,12 +645,30 @@ export function createWorkspaceView(
       if (destroyed) {
         return;
       }
+      if (lastRequestedPage !== index) {
+        logger.debug(
+          MODULE,
+          `ignored stale render failure for page ${index + 1}`,
+        );
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       logger.error(
         MODULE,
-        `could not render page ${index + 1}: ${message}`,
+        `could not render page ${index + 1} (attempt ${attempt + 1}): ${message}`,
         error instanceof Error ? error.stack : "",
       );
+      if (attempt === 0 && !destroyed && lastRequestedPage === index) {
+        logger.warn(
+          MODULE,
+          `retrying page ${index + 1} after a transient render failure`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        if (!destroyed && lastRequestedPage === index) {
+          await renderPdfPage(index, attempt + 1);
+        }
+        return;
+      }
       showSourceMessage(getString("workspace-error-render"));
     }
   }
@@ -613,22 +691,8 @@ export function createWorkspaceView(
    * vertical scrollbar and the canvas overflowed its pane by exactly that much.
    */
   function sourceTargetWidth(): number {
-    return elements.sourceBody.clientWidth - 24 - 16;
-  }
-
-  /** Paints one page and, once it exists, the translated overlay on top. */
-  async function renderPageNow(index: number): Promise<void> {
-    const rendered = await renderPageToCanvas(
-      attachmentID,
-      index,
-      elements.sourceCanvas,
-      sourceTargetWidth(),
-    );
-    if (destroyed || lastRequestedPage !== index) {
-      return;
-    }
-    paintSourcePage(index, rendered);
-    scheduleTranslatedPageRender();
+    const body = translationOnly ? elements.targetBody : elements.sourceBody;
+    return body.clientWidth - 24 - 16;
   }
 
   /**
@@ -637,20 +701,27 @@ export function createWorkspaceView(
    * Both layers are rebuilt rather than patched: a resize changes the scale, and
    * with it the position of every rectangle in each of them.
    */
-  function paintSourcePage(index: number, rendered: RenderedPage): void {
+  function paintSourcePage(
+    index: number,
+    rendered: RenderedPage,
+    zoom: number,
+  ): void {
     if (!elements.sourceBody.contains(elements.sourcePage)) {
       elements.sourceBody.replaceChildren(elements.sourcePage);
     }
     elements.sourcePage.style.width = `${rendered.width}px`;
     elements.sourcePage.style.height = `${rendered.height}px`;
+    elements.sourcePage.style.transform = "";
     lastRendered = {
       pageIndex: index,
       scale: rendered.scale,
-      pageWidth: rendered.scale > 0 ? rendered.width / rendered.scale : rendered.width,
+      fitScale: rendered.scale / zoom,
+      pageWidth:
+        rendered.scale > 0 ? rendered.width / rendered.scale : rendered.width,
       pageHeight:
         rendered.scale > 0 ? rendered.height / rendered.scale : rendered.height,
     };
-    void refreshTextLayer(index, rendered.scale);
+    void pdfWork.run(() => refreshTextLayer(index, rendered.scale));
     refreshAnnotationLayer(index, rendered.scale);
   }
 
@@ -760,22 +831,10 @@ export function createWorkspaceView(
      * renderer used the same pdf.js page objects. Rendering first makes the page
      * appear in well under a second.
      */
-    try {
-      await renderPageNow(pageIndex);
-    } catch (error) {
-      if (!destroyed) {
-        logger.error(
-          MODULE,
-          `could not render page ${pageIndex + 1}: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-        showSourceMessage(getString("workspace-error-render"));
-      }
-    }
+    await requestPdfRender(pageIndex);
 
     try {
-      document_ = await ensureDocument(attachmentID);
+      document_ = await pdfWork.run(() => ensureDocument(attachmentID));
       if (destroyed) {
         return;
       }
@@ -819,6 +878,203 @@ export function createWorkspaceView(
     updateToolbar();
   }
 
+  // --- edit mode ------------------------------------------------------------
+
+  /**
+   * Blocks the reader marked by hand.
+   *
+   * Held by segment id rather than on the page model: a mark is only a pending
+   * decision until "done editing" bakes it into the segment's kind, and ids keep
+   * the marks alive across the redraws that a running translation causes.
+   */
+  const editSelection = new Set<string>();
+  /**
+   * Translated blocks the reader asked to see in the original language again.
+   *
+   * View-only: the segment keeps its `targetText`, its status and its cache
+   * entry, and the renderer simply leaves the block out so the background page
+   * shows its own text. Clicking the block again puts the translation back.
+   */
+  const hiddenSegments = new Set<string>();
+  let editMode = false;
+
+  /** True when this segment is one the translator already receives. */
+  function isTranslatableBlock(segment: SegmentRecord): boolean {
+    return (
+      segment.kind === "paragraph" ||
+      (segment.kind === "reference" &&
+        getTranslationSettings().translateReferences)
+    );
+  }
+
+  /**
+   * Draws the dashed block overlay over the translated page.
+   *
+   * Every block gets a rectangle, so the reader can see how the page was cut up.
+   * A block already read as prose starts tinted; the rest - formulas, tables,
+   * references - are the reason edit mode exists, so they darken on hover and a
+   * click marks them for translation.
+   */
+  function buildEditLayer(): void {
+    const layer = elements.targetEditLayer;
+    layer.replaceChildren();
+    const page = document_?.pages[pageIndex];
+    const scale =
+      lastRendered?.pageIndex === pageIndex ? lastTranslatedScale : 0;
+    if (!editMode || !page || !scale) {
+      return;
+    }
+    for (const segment of page.segments) {
+      const known = isTranslatableBlock(segment);
+      const classes = ["dsat-ws-edit-block"];
+      if (known) {
+        classes.push("dsat-ws-edit-block-known");
+        if (hiddenSegments.has(segment.segmentID)) {
+          classes.push("dsat-ws-edit-block-hidden");
+        }
+      } else {
+        classes.push("dsat-ws-edit-block-unknown");
+      }
+      const box = createHtmlElement(doc, "div", {
+        className: classes.join(" "),
+      });
+      // Positioned exactly where the block sits on the page, in the same CSS
+      // pixel space as the canvas underneath it. `position` is inline for the
+      // same reason the workspace layout is: without the stylesheet these would
+      // otherwise stack as empty blocks under the canvas.
+      applyLayout(box, {
+        position: "absolute",
+        left: `${segment.rect.x * scale}px`,
+        top: `${segment.rect.y * scale}px`,
+        width: `${Math.max(4, segment.rect.width * scale)}px`,
+        height: `${Math.max(4, segment.rect.height * scale)}px`,
+      });
+      box.dataset.segmentId = segment.segmentID;
+      if (editSelection.has(segment.segmentID)) {
+        box.classList.add("dsat-ws-edit-block-selected");
+      }
+      layer.append(box);
+    }
+  }
+
+  function setEditMode(on: boolean): void {
+    editMode = on;
+    elements.editButton.textContent = on
+      ? getString("workspace-edit-done")
+      : getString("workspace-edit");
+    elements.targetEditLayer.style.display = on ? "block" : "none";
+    buildEditLayer();
+  }
+
+  /**
+   * Marks and unmarks blocks.
+   *
+   * One delegated listener rather than one per rectangle: the layer is rebuilt on
+   * every translation update, and a listener per box would pile up a discarded
+   * element and its closure on each of them.
+   */
+  on(elements.targetEditLayer, "click", (event) => {
+    const box = event.target as HTMLElement | null;
+    const segmentID = box?.dataset?.segmentId;
+    if (!segmentID) {
+      return;
+    }
+    const segment = document_?.pages[pageIndex]?.segments.find(
+      (candidate) => candidate.segmentID === segmentID,
+    );
+    if (segment && isTranslatableBlock(segment)) {
+      // Already translated: the click swaps the block back to the original
+      // language. Nothing is thrown away - only the drawing is skipped - so a
+      // second click brings the translation back.
+      if (hiddenSegments.has(segmentID)) {
+        hiddenSegments.delete(segmentID);
+      } else {
+        hiddenSegments.add(segmentID);
+      }
+      scheduleTranslatedPageRender();
+      return;
+    }
+    // Not read as prose: this click marks it, so "done editing" translates it.
+    if (editSelection.has(segmentID)) {
+      editSelection.delete(segmentID);
+      box.classList.remove("dsat-ws-edit-block-selected");
+    } else {
+      editSelection.add(segmentID);
+      box.classList.add("dsat-ws-edit-block-selected");
+    }
+  });
+
+  /**
+   * "Edit" -> "Done editing".
+   *
+   * Leaving edit mode applies the marks: a block the reader selected but the
+   * classifier did not read as prose becomes an ordinary paragraph. That is the
+   * shape the rest of the pipeline already understands - it joins the progress
+   * count and is sent to the translator.
+   */
+  function onEditClicked(): void {
+    if (!editMode) {
+      setEditMode(true);
+      setStatus(getString("workspace-edit-hint"));
+      return;
+    }
+    const page = document_?.pages[pageIndex];
+    let added = 0;
+    if (page) {
+      for (const segment of page.segments) {
+        if (
+          segment.kind === "paragraph" ||
+          !editSelection.has(segment.segmentID)
+        ) {
+          continue;
+        }
+        segment.kind = "paragraph";
+        added++;
+      }
+    }
+    editSelection.clear();
+    setEditMode(false);
+    setStatus(getString("workspace-status-ready"));
+    updateProgress();
+    scheduleTranslatedPageRender();
+    if (added > 0) {
+      void translateEditedBlocks();
+    }
+  }
+
+  /**
+   * Translates the blocks that were just marked.
+   *
+   * A run already in flight cannot pick them up: its queue was built from the
+   * page as it was before they were marked. Joining it and then starting again
+   * costs one extra call and is the only way the new blocks get translated.
+   */
+  async function translateEditedBlocks(): Promise<void> {
+    const requestedPage = pageIndex;
+    updateTranslateButton();
+    try {
+      if (isTranslating(attachmentID, requestedPage)) {
+        await translatePage(attachmentID, requestedPage);
+      }
+      await translatePage(attachmentID, requestedPage);
+    } catch (error) {
+      if (!destroyed && pageIndex === requestedPage) {
+        const code =
+          error && typeof error === "object" && "code" in error
+            ? String((error as { code: unknown }).code)
+            : "unknown";
+        const message = error instanceof Error ? error.message : String(error);
+        setStatus(`${message} [${code}]`, "error");
+      }
+    } finally {
+      if (!destroyed) {
+        updateTranslateButton();
+        updateProgress();
+        scheduleTranslatedPageRender();
+      }
+    }
+  }
+
   // --- toolbar wiring -------------------------------------------------------
 
   on(elements.prevButton, "click", () => {
@@ -841,6 +1097,146 @@ export function createWorkspaceView(
       // Line the panes up straight away instead of waiting for the first scroll.
       mirrorScroll(elements.sourceBody, elements.targetBody);
     }
+  });
+  on(elements.autoTranslateToggle, "change", () => {
+    const enabled = elements.autoTranslateToggle.checked;
+    Zotero.Prefs.set(`${config.prefsPrefix}.translate.auto`, enabled, true);
+    if (enabled) {
+      scheduleBackgroundTranslation();
+    } else {
+      const cancelled = cancelPrefetch(attachmentID);
+      logger.debug(MODULE, `automatic translation off; cancelled ${cancelled}`);
+      updateQueueStatus();
+    }
+  });
+  on(elements.translationOnlyButton, "click", () => {
+    translationOnly = !translationOnly;
+    elements.sourcePane.style.display = translationOnly ? "none" : "flex";
+    elements.syncLabel.style.display = translationOnly ? "none" : "flex";
+    elements.translationOnlyButton.textContent = getString(
+      translationOnly ? "workspace-side-by-side" : "workspace-only-translation",
+    );
+    requestPdfRender(pageIndex);
+  });
+
+  const scheduleZoomPreview = (): void => {
+    if (zoomPreviewFrame !== null) {
+      return;
+    }
+    const win = doc.defaultView;
+    if (!win) {
+      return;
+    }
+    zoomPreviewFrame = win.requestAnimationFrame(() => {
+      zoomPreviewFrame = null;
+      if (lastRendered?.pageIndex === pageIndex) {
+        const sourceRatio =
+          (lastRendered.fitScale * sourceZoom) / lastRendered.scale;
+        elements.sourcePage.style.transformOrigin = "top center";
+        elements.sourcePage.style.transform = `scale(${sourceRatio})`;
+      }
+      if (lastRendered?.pageIndex === pageIndex && lastTranslatedScale > 0) {
+        const targetRatio =
+          (lastRendered.fitScale * targetZoom) / lastTranslatedScale;
+        elements.targetPage.style.transformOrigin = "top center";
+        elements.targetPage.style.transform = `scale(${targetRatio})`;
+      }
+    });
+  };
+
+  const setZoom = (pane: "source" | "target", factor: number): void => {
+    const clamp = (value: number) => Math.min(5, Math.max(0.1, value));
+    const oldSourceZoom = sourceZoom;
+    const oldTargetZoom = targetZoom;
+    if (syncScroll) {
+      const next = clamp(
+        (pane === "source" ? sourceZoom : targetZoom) * factor,
+      );
+      sourceZoom = next;
+      targetZoom = next;
+    } else if (pane === "source") {
+      sourceZoom = clamp(sourceZoom * factor);
+    } else {
+      targetZoom = clamp(targetZoom * factor);
+    }
+    if (sourceZoom === oldSourceZoom && targetZoom === oldTargetZoom) {
+      return;
+    }
+    if (sourceZoom !== oldSourceZoom) {
+      zoomSourceDirty = true;
+    }
+    if (targetZoom !== oldTargetZoom) {
+      zoomTargetDirty = true;
+    }
+    scheduleZoomPreview();
+    if (zoomCommitTimer !== null) {
+      clearTimeout(zoomCommitTimer);
+    }
+    zoomCommitTimer = setTimeout(() => {
+      zoomCommitTimer = null;
+      const rerenderSource = zoomSourceDirty;
+      const rerenderTarget = zoomTargetDirty;
+      zoomSourceDirty = false;
+      zoomTargetDirty = false;
+      if (rerenderSource) {
+        requestPdfRender(pageIndex);
+      } else if (rerenderTarget) {
+        scheduleTranslatedPageRender();
+      }
+    }, 100);
+  };
+  const onZoomWheel =
+    (pane: "source" | "target") =>
+    (event: Event): void => {
+      const wheel = event as WheelEvent;
+      activePane = pane;
+      pointerInside = true;
+      if (!wheel.ctrlKey && !wheel.metaKey) {
+        return;
+      }
+      wheel.preventDefault();
+      wheel.stopPropagation();
+      const body =
+        pane === "source" ? elements.sourceBody : elements.targetBody;
+      const delta =
+        wheel.deltaMode === WHEEL_DELTA_LINE
+          ? wheel.deltaY * 16
+          : wheel.deltaMode === WHEEL_DELTA_PAGE
+            ? wheel.deltaY * Math.max(1, body.clientHeight)
+            : wheel.deltaY;
+      setZoom(pane, Math.exp(-delta * 0.0025));
+    };
+  const sourceWheel = onZoomWheel("source");
+  const targetWheel = onZoomWheel("target");
+  elements.sourceBody.addEventListener("wheel", sourceWheel, {
+    passive: false,
+  });
+  elements.targetBody.addEventListener("wheel", targetWheel, {
+    passive: false,
+  });
+  disposers.push(() => {
+    elements.sourceBody.removeEventListener("wheel", sourceWheel);
+    elements.targetBody.removeEventListener("wheel", targetWheel);
+    if (zoomCommitTimer !== null) {
+      clearTimeout(zoomCommitTimer);
+    }
+    if (zoomPreviewFrame !== null) {
+      doc.defaultView?.cancelAnimationFrame(zoomPreviewFrame);
+      zoomPreviewFrame = null;
+    }
+  });
+  on(elements.fitPageButton, "click", () => {
+    if (zoomCommitTimer !== null) {
+      clearTimeout(zoomCommitTimer);
+      zoomCommitTimer = null;
+    }
+    zoomSourceDirty = false;
+    zoomTargetDirty = false;
+    sourceZoom = 1;
+    targetZoom = 1;
+    elements.sourcePage.style.transform = "";
+    elements.targetPage.style.transform = "";
+    requestPdfRender(pageIndex);
   });
 
   // --- source picker and source test ---------------------------------------
@@ -898,6 +1294,9 @@ export function createWorkspaceView(
   on(elements.retryButton, "click", () => {
     void onRetryFailedClicked();
   });
+  on(elements.editButton, "click", () => {
+    onEditClicked();
+  });
 
   // --- selection and annotations -------------------------------------------
 
@@ -912,7 +1311,12 @@ export function createWorkspaceView(
   } | null {
     const win = doc.defaultView;
     const rendered = lastRendered;
-    if (!win || !rendered || rendered.pageIndex !== pageIndex || rendered.scale <= 0) {
+    if (
+      !win ||
+      !rendered ||
+      rendered.pageIndex !== pageIndex ||
+      rendered.scale <= 0
+    ) {
       return null;
     }
     return { win, rendered };
@@ -1123,7 +1527,10 @@ export function createWorkspaceView(
   // a note is actually being written.
   on(doc, "mousedown", (event) => {
     const target = event.target as Node | null;
-    if (pendingSelection && !(target && elements.annotateToolbar.contains(target))) {
+    if (
+      pendingSelection &&
+      !(target && elements.annotateToolbar.contains(target))
+    ) {
       hideAnnotateToolbar();
     }
   });
@@ -1174,11 +1581,17 @@ export function createWorkspaceView(
     }, 250);
   };
   const annotationObserver = {
-    notify: (event: string, type: string, ids: Array<string | number>): void => {
+    notify: (
+      event: string,
+      type: string,
+      ids: Array<string | number>,
+    ): void => {
       if (destroyed || type !== "item") {
         return;
       }
-      const relevant = ids.some((id) => isAnnotationOf(Number(id), attachmentID));
+      const relevant = ids.some((id) =>
+        isAnnotationOf(Number(id), attachmentID),
+      );
       // A deleted item can no longer be attributed to an attachment, so a
       // deletion or a move to the trash always refreshes.
       if (relevant || event === "delete" || event === "trash") {
@@ -1263,6 +1676,30 @@ export function createWorkspaceView(
   };
   on(elements.sourceBody, "scroll", onSourceScroll);
   on(elements.targetBody, "scroll", onTargetScroll);
+  on(elements.sourceBody, "mouseenter", () => {
+    if (!translationOnly) {
+      activePane = "source";
+    }
+  });
+  on(elements.targetBody, "mouseenter", () => {
+    activePane = "target";
+  });
+  on(elements.root, "mouseenter", () => {
+    pointerInside = true;
+  });
+  on(elements.root, "mouseleave", () => {
+    pointerInside = false;
+  });
+  on(elements.sourceBody, "pointerdown", () => {
+    activePane = "source";
+    pointerInside = true;
+    elements.sourceBody.focus({ preventScroll: true });
+  });
+  on(elements.targetBody, "pointerdown", () => {
+    activePane = "target";
+    pointerInside = true;
+    elements.targetBody.focus({ preventScroll: true });
+  });
 
   // Re-render at the new width so the page keeps fitting its pane.
   // ResizeObserver is not part of the add-on sandbox's global scope, so the
@@ -1281,11 +1718,71 @@ export function createWorkspaceView(
     }, 250);
   };
   const viewWindow = doc.defaultView;
+  const onWorkspaceKeyDown = (event: KeyboardEvent): void => {
+    if (!elements.root.getClientRects().length) {
+      return;
+    }
+    if (
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)
+    ) {
+      return;
+    }
+    const target = event.target as HTMLElement | null;
+    if (
+      target?.closest?.(
+        "input, textarea, select, button, [contenteditable]:not([contenteditable='false'])",
+      )
+    ) {
+      return;
+    }
+    const active = doc.activeElement;
+    if (
+      !pointerInside &&
+      !elements.root.matches(":hover") &&
+      !elements.root.contains(active)
+    ) {
+      return;
+    }
+
+    const body =
+      translationOnly || activePane === "target"
+        ? elements.targetBody
+        : elements.sourceBody;
+    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      const step = Math.max(48, body.clientHeight * 0.12);
+      body.scrollBy({
+        top: event.key === "ArrowUp" ? -step : step,
+        behavior: "smooth",
+      });
+      return;
+    }
+
+    const horizontal = body.scrollWidth - body.clientWidth;
+    if (horizontal > 2) {
+      event.preventDefault();
+      const step = Math.max(64, body.clientWidth * 0.2);
+      body.scrollBy({
+        left: event.key === "ArrowLeft" ? -step : step,
+        behavior: "smooth",
+      });
+    } else {
+      event.preventDefault();
+      goToPage(pageIndex + (event.key === "ArrowLeft" ? -1 : 1));
+    }
+  };
+  // Capture before Zotero's tab shortcuts see the arrow key and consume it.
+  doc.addEventListener("keydown", onWorkspaceKeyDown, true);
   viewWindow?.addEventListener("resize", scheduleResizeRender);
   disposers.push(() => {
     if (resizeTimer !== null) {
       clearTimeout(resizeTimer);
     }
+    doc.removeEventListener("keydown", onWorkspaceKeyDown, true);
     viewWindow?.removeEventListener("resize", scheduleResizeRender);
   });
 
@@ -1321,17 +1818,27 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
   applyLayout(toolbar, {
     display: "flex",
     flex: "0 0 auto",
+    flexWrap: "nowrap",
     alignItems: "center",
     gap: "8px",
     padding: "6px 10px",
+    overflowX: "auto",
   });
   const prevButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-nav",
-    text: getString("workspace-prev"),
+    text: "<",
+    attrs: {
+      title: getString("workspace-prev"),
+      "aria-label": getString("workspace-prev"),
+    },
   });
   const nextButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-nav",
-    text: getString("workspace-next"),
+    text: ">",
+    attrs: {
+      title: getString("workspace-next"),
+      "aria-label": getString("workspace-next"),
+    },
   });
   const pageInput = createHtmlElement(doc, "input", {
     className: "dsat-ws-page-input",
@@ -1349,9 +1856,31 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     text: getString("workspace-retry-failed"),
   });
   retryButton.hidden = true;
+  const editButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-edit",
+    text: getString("workspace-edit"),
+  });
+  const translationOnlyButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-translation-only",
+    text: getString("workspace-only-translation"),
+  });
   const progressLabel = createHtmlElement(doc, "span", {
     className: "dsat-ws-progress",
   });
+  const autoTranslateLabel = createHtmlElement(doc, "label", {
+    className: "dsat-ws-option",
+  });
+  const autoTranslateToggle = createHtmlElement(doc, "input", {
+    className: "dsat-ws-auto-translate",
+    attrs: { type: "checkbox" },
+  });
+  autoTranslateToggle.checked = getTranslationSettings().autoTranslatePage;
+  autoTranslateLabel.append(
+    autoTranslateToggle,
+    createHtmlElement(doc, "span", {
+      text: getString("workspace-auto-translate"),
+    }),
+  );
   const syncLabel = createHtmlElement(doc, "label", {
     className: "dsat-ws-sync",
   });
@@ -1359,16 +1888,28 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     className: "dsat-ws-sync-input",
     attrs: { type: "checkbox" },
   });
+  syncToggle.checked = true;
   syncLabel.append(
     syncToggle,
     createHtmlElement(doc, "span", {
       text: getString("workspace-sync-scroll"),
     }),
   );
+  const fitPageButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-fit",
+    text: getString("workspace-fit-page"),
+  });
   const status = createHtmlElement(doc, "span", {
     className: "dsat-ws-status dsat-ws-status-right",
   });
-  applyLayout(status, { marginLeft: "auto" });
+  applyLayout(status, {
+    flex: "1 1 0",
+    minWidth: "0",
+    marginLeft: "auto",
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    textOverflow: "ellipsis",
+  });
   // Background work is visible and interruptible: a prefetch is a courtesy, not
   // something the reader should have to guess about or wait for.
   const queueLabel = createHtmlElement(doc, "span", {
@@ -1392,20 +1933,36 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
   const sourceSelect = createHtmlElement(doc, "select", {
     className: "dsat-ws-source",
   });
+  const settingsButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-settings",
+    attrs: {
+      type: "button",
+      title: getString("sidebar-toggle-tooltip"),
+      "aria-label": getString("sidebar-toggle-tooltip"),
+    },
+  });
+  settingsButton.addEventListener("click", () => {
+    toggleZoteroSidebar(doc);
+  });
 
   toolbar.append(
     prevButton,
-    nextButton,
     pageInput,
     pageLabel,
+    nextButton,
     translateButton,
     retryButton,
+    editButton,
+    translationOnlyButton,
     progressLabel,
+    autoTranslateLabel,
     syncLabel,
+    fitPageButton,
     sourceSelect,
     cancelBackgroundButton,
     queueLabel,
     status,
+    settingsButton,
   );
 
   const panes = createHtmlElement(doc, "div", { className: "dsat-ws-panes" });
@@ -1422,7 +1979,9 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
       minHeight: "0",
       overflow: "auto",
       padding: "10px 12px",
+      outline: "none",
     });
+    body.tabIndex = 0;
   }
   /**
    * The original page is a canvas with two transparent layers over it: the
@@ -1437,6 +1996,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     margin: "0 auto",
     background: "#ffffff",
     lineHeight: "0",
+    willChange: "transform",
   });
   const sourceCanvas = createHtmlElement(doc, "canvas", {
     className: "dsat-ws-page-canvas",
@@ -1515,12 +2075,47 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     margin: "0 auto",
     background: "#ffffff",
   });
-  targetBody.append(targetCanvas);
+  /**
+   * The translated page is wrapped so the edit overlay has a positioning context
+   * that is exactly the canvas: the wrapper shrinks to the canvas (`fit-content`)
+   * and centres itself, so a CSS pixel in a block rectangle is a CSS pixel on the
+   * canvas.
+   */
+  const targetPage = createHtmlElement(doc, "div", {
+    className: "dsat-ws-translated-page",
+  });
+  applyLayout(targetPage, {
+    position: "relative",
+    width: "fit-content",
+    margin: "0 auto",
+    lineHeight: "0",
+    willChange: "transform",
+  });
+  const targetTextLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-target-text-layer",
+  });
+  applyLayout(targetTextLayer, {
+    position: "absolute",
+    inset: "0",
+    overflow: "hidden",
+    lineHeight: "1",
+    userSelect: "text",
+  });
+  const targetEditLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-edit-layer",
+  });
+  applyLayout(targetEditLayer, {
+    position: "absolute",
+    inset: "0",
+    overflow: "hidden",
+    display: "none",
+  });
+  targetPage.append(targetCanvas, targetTextLayer, targetEditLayer);
+  targetBody.append(targetPage);
 
-  panes.append(
-    buildPane(doc, "source", sourceBody),
-    buildPane(doc, "target", targetBody),
-  );
+  const sourcePane = buildPane(doc, "source", sourceBody);
+  const targetPane = buildPane(doc, "target", targetBody);
+  panes.append(sourcePane, targetPane);
 
   root.append(toolbar, panes);
   container.append(root);
@@ -1532,15 +2127,21 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     pageInput,
     prevButton,
     nextButton,
+    autoTranslateToggle,
+    translationOnlyButton,
+    syncLabel,
     syncToggle,
+    fitPageButton,
     translateButton,
     retryButton,
+    editButton,
     progressLabel,
     queueLabel,
     cancelBackgroundButton,
     sourceSelect,
     status,
     sourceBody,
+    sourcePane,
     sourcePage,
     sourceCanvas,
     sourceTextLayer,
@@ -1552,6 +2153,9 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     noteSaveButton,
     targetBody,
     targetCanvas,
+    targetPage,
+    targetTextLayer,
+    targetEditLayer,
   };
 }
 
