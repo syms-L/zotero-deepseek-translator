@@ -60,8 +60,17 @@ interface DsatMainWindowLike {
   ZoteroPane?: {
     getSelectedItems(): Zotero.Item[];
     toggleItemPane(): void;
+    itemPane?: {
+      scrollToPane(paneID: string, behavior?: string): Promise<void>;
+    };
   };
   ZoteroContextPane?: {
+    readonly collapsed: boolean;
+    readonly sidenav?: {
+      container?: {
+        scrollToPane(paneID: string, behavior?: string): Promise<void>;
+      } | null;
+    };
     togglePane(): void;
   };
   document?: Document;

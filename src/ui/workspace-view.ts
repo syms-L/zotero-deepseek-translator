@@ -17,6 +17,7 @@ import { config } from "../../package.json";
 import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { getTranslationSettings } from "../core/settings";
+import { appendViewLog } from "../core/view-log";
 import {
   cancelPrefetch,
   cancelPageTranslation,
@@ -38,7 +39,8 @@ import type {
 import { createHtmlElement } from "../utils/dom";
 import { getString } from "../utils/locale";
 import { SerialExecutor } from "../utils/serial-executor";
-import { toggleZoteroSidebar } from "../integration/sidebar";
+import { showZoteroSidebar } from "../integration/sidebar";
+import { showLogDialog } from "./log-dialog";
 import {
   buildAnnotationOverlay,
   buildTextLayer,
@@ -180,7 +182,7 @@ export function createWorkspaceView(
   });
   container.replaceChildren();
 
-  const elements = buildSkeleton(container, doc);
+  const elements = buildSkeleton(container, doc, attachmentID);
   const disposers: Array<() => void> = [];
 
   let document_: AttachmentDocument | null = getDocument(attachmentID);
@@ -1816,7 +1818,11 @@ export function createWorkspaceView(
   };
 }
 
-function buildSkeleton(container: Element, doc: Document): ViewElements {
+function buildSkeleton(
+  container: Element,
+  doc: Document,
+  attachmentID: number,
+): ViewElements {
   const root = createHtmlElement(doc, "div", { className: "dsat-workspace" });
   applyLayout(root, {
     display: "flex",
@@ -1955,7 +1961,11 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     },
   });
   settingsButton.addEventListener("click", () => {
-    toggleZoteroSidebar(doc);
+    void showZoteroSidebar(doc).then((shown) => {
+      if (!shown) {
+        showLogDialog(attachmentID);
+      }
+    });
   });
 
   toolbar.append(
@@ -2345,7 +2355,13 @@ function renderRichTranslationLayer(
       overflowWrap: "anywhere",
       whiteSpace: "normal",
     });
-    appendRichText(doc, block, richText);
+    appendRichText(doc, block, richText, segment.attachmentID);
+    if (richText.includes("$") && !block.querySelector(".katex")) {
+      const message =
+        "公式分隔符未能形成完整的 KaTeX 表达式，请检查模型返回的 $...$ 是否闭合";
+      logger.warn("workspace", message);
+      appendViewLog("error", message, segment.attachmentID);
+    }
     layer.append(block);
     const height = Math.max(
       segment.rect.height * scale,
@@ -2355,7 +2371,13 @@ function renderRichTranslationLayer(
   }
 }
 
-function appendRichText(doc: Document, root: HTMLElement, text: string): void {
+function appendRichText(
+  doc: Document,
+  root: HTMLElement,
+  text: string,
+  attachmentID: number,
+): void {
+  text = text.replace(/\\\$/g, "$");
   const pattern =
     /(\$\$[\s\S]*?\$\$|\$[\s\S]*?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g;
   let cursor = 0;
@@ -2388,12 +2410,9 @@ function appendRichText(doc: Document, root: HTMLElement, text: string): void {
       });
       root.append(wrapper);
     } catch (error) {
-      logger.warn(
-        "workspace",
-        `KaTeX formula render failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn("workspace", `KaTeX formula render failed: ${message}`);
+      appendViewLog("error", `公式渲染失败：${message}`, attachmentID);
       root.append(doc.createTextNode(token));
     }
     cursor = match.index + token.length;
