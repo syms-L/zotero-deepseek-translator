@@ -338,6 +338,7 @@ function layoutBlocks(
     const width = Math.max(24, segment.rect.width * scale);
     const boxHeight = Math.max(8, segment.rect.height * scale);
     const maxFont = Math.max(6, segment.fontSize * scale);
+    const renderText = segment.renderText ?? segment.targetText;
 
     /**
      * Type size and position are snapped to the device pixel grid before
@@ -354,7 +355,7 @@ function layoutBlocks(
     const indent = Math.min(width * 0.25, Math.max(0, segment.indent * scale));
     let lines = wrapRichText(
       context,
-      segment.targetText,
+      renderText,
       segment.inlineFormulas ?? [],
       scale,
       width,
@@ -373,7 +374,7 @@ function layoutBlocks(
       fontSize = next;
       lines = wrapRichText(
         context,
-        segment.targetText,
+        renderText,
         segment.inlineFormulas ?? [],
         scale,
         width,
@@ -594,6 +595,18 @@ export function buildRichTokens(
   scale: number,
 ): RichToken[] {
   const tokens: RichToken[] = [];
+  const pushFormula = (formula: InlineFormulaRun | undefined): boolean => {
+    if (!formula) {
+      return false;
+    }
+    tokens.push({
+      kind: "formula",
+      formula,
+      width: Math.max(4, formula.rect.width * scale),
+      height: Math.max(4, formula.rect.height * scale),
+    });
+    return true;
+  };
   let cursor = 0;
   const appendText = (value: string): void => {
     for (const part of tokenize(value)) {
@@ -604,18 +617,33 @@ export function buildRichTokens(
       });
     }
   };
+  const marker = /\u27e6\s*(\d+)\s*\u27e7/g;
+  let match: RegExpExecArray | null;
+  let hasMarkers = false;
+  while ((match = marker.exec(text))) {
+    hasMarkers = true;
+    appendText(text.slice(cursor, match.index));
+    const index = Number(match[1]);
+    const formula =
+      formulas.find((candidate) => candidate.placeholder === index) ??
+      formulas[index];
+    if (!pushFormula(formula)) {
+      appendText(match[0]);
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (hasMarkers) {
+    appendText(text.slice(cursor));
+    return tokens;
+  }
+  cursor = 0;
   for (const formula of formulas) {
     const index = text.indexOf(formula.text, cursor);
     if (index < 0) {
       continue;
     }
     appendText(text.slice(cursor, index));
-    tokens.push({
-      kind: "formula",
-      formula,
-      width: Math.max(4, formula.rect.width * scale),
-      height: Math.max(4, formula.rect.height * scale),
-    });
+    pushFormula(formula);
     cursor = index + formula.text.length;
   }
   appendText(text.slice(cursor));

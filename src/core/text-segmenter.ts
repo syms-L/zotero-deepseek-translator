@@ -552,6 +552,28 @@ export function restoreSymbolSpans(text: string, spans: string[]): string {
   });
 }
 
+/** Numbers formula rectangles in the same order as protected source spans. */
+export function assignFormulaPlaceholders(
+  formulas: readonly InlineFormulaRun[],
+  spans: readonly string[],
+): void {
+  const used = new Set<InlineFormulaRun>();
+  spans.forEach((span, index) => {
+    const normalized = span.replace(/\s+/g, "");
+    const formula =
+      formulas.find(
+        (candidate) =>
+          !used.has(candidate) &&
+          candidate.text.replace(/\s+/g, "") === normalized,
+      ) ?? formulas.find((candidate) => !used.has(candidate));
+    if (!formula) {
+      return;
+    }
+    formula.placeholder = index;
+    used.add(formula);
+  });
+}
+
 /** True when a placeholder is still in `text`, i.e. the backend dropped one. */
 export function hasUnrestoredSpans(text: string): boolean {
   return /\u27e6\s*\d+\s*\u27e7/.test(text);
@@ -761,3 +783,4 @@ export function looksLikeSymbolText(text: string): boolean {
   ).length;
   return readable / compact.length < 0.55;
 }
+import type { InlineFormulaRun } from "./types";

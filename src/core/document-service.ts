@@ -8,6 +8,8 @@ import { logger } from "./logger";
 import {
   isReferenceHeading,
   looksLikeReference,
+  assignFormulaPlaceholders,
+  protectSymbolSpans,
   SEGMENTER_VERSION,
   splitPageIntoParagraphs,
 } from "./text-segmenter";
@@ -153,6 +155,11 @@ async function buildDocument(
           continue;
         }
         segment.targetText = entry.targetText;
+        segment.renderText = entry.renderText ?? entry.targetText;
+        assignFormulaPlaceholders(
+          segment.inlineFormulas ?? [],
+          protectSymbolSpans(segment.sourceText).spans,
+        );
         if (entry.formulaMathML) {
           for (const formula of segment.inlineFormulas ?? []) {
             formula.mathml = entry.formulaMathML[formula.text];

@@ -83,6 +83,8 @@ export interface InlineFormulaRun {
   glyphs?: InlineFormulaGlyph[];
   /** Structured formula returned by the model; rendered over the source patch. */
   mathml?: string;
+  /** Placeholder index assigned after source-text protection. */
+  placeholder?: number;
 }
 
 export interface InlineFormulaGlyph {
@@ -182,6 +184,8 @@ export interface SegmentRecord {
   sourceText: string;
   sourceHash: string;
   targetText: string | null;
+  /** Translation with formula placeholders retained, used for exact placement. */
+  renderText?: string | null;
   status: TranslationStatus;
   attempts: number;
   errorCode: TranslationErrorCode | null;

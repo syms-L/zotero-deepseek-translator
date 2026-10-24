@@ -11,6 +11,7 @@ import { buildFormulaMap, buildSystemPrompt, buildUserPrompt } from "./prompt";
 import { TranslationQueue, type TaskPriority } from "./task-queue";
 import {
   hasUnrestoredSpans,
+  assignFormulaPlaceholders,
   protectSymbolSpans,
   restoreSymbolSpans,
   stripLatexMarkup,
@@ -615,6 +616,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * unmasked: it is only background for the model and is never rewritten here.
    */
   const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
+  assignFormulaPlaceholders(segment.inlineFormulas ?? [], spans);
   const formulaMap = buildFormulaMap(spans, segment.inlineFormulas ?? []);
   const userPrompt = buildUserPrompt({
     sourceText: maskedSource,
@@ -669,10 +671,10 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
       "The model did not return the requested translation and formula JSON",
     );
   }
-  const restored = restoreSymbolSpans(
-    stripLatexMarkup(structured?.translation ?? response.targetText),
-    spans,
+  const renderText = stripLatexMarkup(
+    structured?.translation ?? response.targetText,
   );
+  const restored = restoreSymbolSpans(renderText, spans);
   if (spans.length && hasUnrestoredSpans(restored)) {
     // The backend dropped or mangled a marker, so a formula came back missing.
     // Keep the translation (it is still readable) but leave a trace to explain
@@ -683,6 +685,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     );
   }
   segment.targetText = restored;
+  segment.renderText = renderText;
   if (structured) {
     applyFormulaMathML(
       segment.inlineFormulas ?? [],
@@ -702,6 +705,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   if (args.cacheKey) {
     putCached(args.documentKey, args.cacheKey, {
       targetText: segment.targetText,
+      renderText: segment.renderText ?? undefined,
       provider: args.provider,
       model: response.model,
       createdAt: Date.now(),
