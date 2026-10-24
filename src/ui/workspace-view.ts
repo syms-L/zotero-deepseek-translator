@@ -2139,6 +2139,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     inset: "0",
     overflow: "hidden",
     display: "none",
+    zIndex: "5",
   });
   targetPage.append(
     targetCanvas,
@@ -2356,7 +2357,7 @@ function renderRichTranslationLayer(
 
 function appendRichText(doc: Document, root: HTMLElement, text: string): void {
   const pattern =
-    /(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g;
+    /(\$\$[\s\S]*?\$\$|\$[\s\S]*?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g;
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text))) {
@@ -2365,12 +2366,15 @@ function appendRichText(doc: Document, root: HTMLElement, text: string): void {
     const display =
       (token.startsWith("$$") && token.endsWith("$$")) ||
       (token.startsWith("\\[") && token.endsWith("\\]"));
-    const formula = display
+    const rawFormula = display
       ? token.slice(2, -2)
       : token.slice(
           token.startsWith("\\(") ? 2 : 1,
           -(token.endsWith("\\)") ? 2 : 1),
         );
+    const formula = /\\\\[A-Za-z]/.test(rawFormula)
+      ? rawFormula.replace(/\\\\/g, "\\")
+      : rawFormula;
     const wrapper = createHtmlElement(doc, "span", {
       className: "dsat-ws-katex",
     });
@@ -2383,7 +2387,13 @@ function appendRichText(doc: Document, root: HTMLElement, text: string): void {
         output: "htmlAndMathml",
       });
       root.append(wrapper);
-    } catch {
+    } catch (error) {
+      logger.warn(
+        "workspace",
+        `KaTeX formula render failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
       root.append(doc.createTextNode(token));
     }
     cursor = match.index + token.length;

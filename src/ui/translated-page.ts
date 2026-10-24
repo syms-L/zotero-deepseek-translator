@@ -217,6 +217,11 @@ export function renderTranslatedPage(
   // 3. Draw the translations.
   const mathItems: TranslatedMathItem[] = [];
   for (const block of blocks) {
+    // Rich paragraphs are rendered by the HTML/KaTeX layer above this canvas.
+    // Drawing the same text here leaves a second, unformatted copy underneath.
+    if (usesRichRenderer(block.segment)) {
+      continue;
+    }
     context.font = fontFor(block.fontSize);
     context.textBaseline = "top";
     context.fillStyle = "#1a1a1a";
@@ -301,6 +306,14 @@ export function renderTranslatedPage(
     textItems,
     mathItems,
   };
+}
+
+function usesRichRenderer(segment: SegmentRecord): boolean {
+  const text = segment.renderText;
+  return !!(
+    text &&
+    (text.includes("$") || text.includes("\\(") || text.includes("\\["))
+  );
 }
 
 function layoutBlocks(

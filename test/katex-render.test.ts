@@ -15,4 +15,19 @@ describe("KaTeX formula rendering", function () {
     assert.include(html, "katex");
     assert.include(html, "rank");
   });
+
+  it("renders a double-escaped formula produced by JSON", function () {
+    const richText =
+      "张量 $B\\\\in\\\\mathbb{R}^{H\\\\times W\\\\times T}$ 的空间维度";
+    const match = richText.match(/\$[\s\S]*?\$/)?.[0];
+    assert.isDefined(match);
+    const latex = (match ?? "").slice(1, -1).replace(/\\\\/g, "\\");
+    const html = katex.renderToString(latex, {
+      displayMode: false,
+      throwOnError: true,
+      trust: false,
+    });
+
+    assert.include(html, "katex");
+  });
 });
