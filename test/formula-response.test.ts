@@ -1,7 +1,21 @@
 import { assert } from "chai";
-import { parseStructuredFormulaResponse } from "../src/core/translation-service";
+import {
+  parseRichTranslationResponse,
+  parseStructuredFormulaResponse,
+} from "../src/core/translation-service";
 
 describe("structured formula response", function () {
+  it("accepts a whole paragraph containing KaTeX delimiters", function () {
+    const parsed = parseRichTranslationResponse(
+      JSON.stringify({
+        translation: "张量 $B\\in\\mathbb{R}^{H\\times W\\times T}$ 的空间维度",
+      }),
+    );
+
+    assert.isNotNull(parsed);
+    assert.include(parsed?.translation ?? "", "$B\\in");
+  });
+
   it("accepts translation plus MathML keyed by placeholder", function () {
     const parsed = parseStructuredFormulaResponse(
       JSON.stringify({

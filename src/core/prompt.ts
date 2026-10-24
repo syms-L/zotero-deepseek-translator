@@ -8,7 +8,7 @@
 
 import type { InlineFormulaRun } from "./types";
 
-export const PROMPT_VERSION = 5;
+export const PROMPT_VERSION = 6;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",

@@ -19,7 +19,7 @@
   "license": "AGPL-3.0-or-later",
   "scripts": {
     "start": "node scripts/scaffold.mjs serve",
-    "prebuild": "node scripts/vendor-pdfjs.mjs",
+    "prebuild": "node scripts/vendor-pdfjs.mjs && node scripts/vendor-katex.mjs",
     "build": "node scripts/scaffold.mjs build && tsc --noEmit",
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
@@ -29,6 +29,7 @@
     "update-deps": "npm update --save"
   },
   "dependencies": {
+    "katex": "^0.19.1",
     "pdfjs-components": "npm:pdfjs-dist@^4.10.38",
     "zotero-plugin-toolkit": "^6.0.0"
   },

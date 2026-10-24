@@ -1,3 +1,4 @@
+import katex from "katex";
 import { ExtractionError } from "../adapters/pdf-extractor";
 import {
   annotationsSupported,
@@ -147,6 +148,7 @@ interface ViewElements {
   /** Scroll container holding the layout-matched translation. */
   targetBody: HTMLElement;
   targetCanvas: HTMLCanvasElement;
+  targetRichLayer: HTMLElement;
   /** Positioning context for the translated canvas and the edit overlay. */
   targetPage: HTMLElement;
   targetTextLayer: HTMLElement;
@@ -576,6 +578,13 @@ export function createWorkspaceView(
     elements.targetPage.style.transform = "";
     buildTranslatedTextLayer(doc, elements.targetTextLayer, result.textItems);
     renderMathLayer(doc, elements.targetMathLayer, result.mathItems);
+    renderRichTranslationLayer(
+      doc,
+      elements.targetRichLayer,
+      page,
+      hiddenSegments,
+      scale,
+    );
     /**
      * The canvas changed height with this render (translations stretch or push
      * blocks), so the pane's pixel offset now points somewhere else. Keep the
@@ -2079,6 +2088,14 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     margin: "0 auto",
     background: "#ffffff",
   });
+  const targetRichLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-rich-layer",
+  });
+  applyLayout(targetRichLayer, {
+    position: "absolute",
+    inset: "0",
+    zIndex: "2",
+  });
   /**
    * The translated page is wrapped so the edit overlay has a positioning context
    * that is exactly the canvas: the wrapper shrinks to the canvas (`fit-content`)
@@ -2125,6 +2142,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
   });
   targetPage.append(
     targetCanvas,
+    targetRichLayer,
     targetMathLayer,
     targetTextLayer,
     targetEditLayer,
@@ -2171,6 +2189,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     noteSaveButton,
     targetBody,
     targetCanvas,
+    targetRichLayer,
     targetPage,
     targetTextLayer,
     targetMathLayer,
@@ -2272,6 +2291,104 @@ function renderMathLayer(
       wrapper.style.transformOrigin = "left center";
     }
   }
+}
+
+/**
+ * Formula-aware translations are complete rich-text paragraphs, not canvas
+ * strings. They are laid out by the browser with KaTeX handling inline math,
+ * then block positions advance by measured height so following paragraphs do
+ * not paint over them.
+ */
+function renderRichTranslationLayer(
+  doc: Document,
+  layer: HTMLElement,
+  page: PageRecord,
+  hiddenSegments: ReadonlySet<string>,
+  scale: number,
+): void {
+  layer.replaceChildren();
+  const cursors = new Map<number, number>();
+  for (const segment of page.segments) {
+    const richText = segment.renderText;
+    if (
+      segment.kind !== "paragraph" ||
+      hiddenSegments.has(segment.segmentID) ||
+      !richText ||
+      (!richText.includes("$") &&
+        !richText.includes("\\(") &&
+        !richText.includes("\\["))
+    ) {
+      continue;
+    }
+    const block = createHtmlElement(doc, "div", {
+      className: "dsat-ws-rich-block",
+    });
+    const top = Math.max(
+      segment.rect.y * scale,
+      cursors.get(segment.column) ?? 0,
+    );
+    applyLayout(block, {
+      position: "absolute",
+      left: `${segment.rect.x * scale}px`,
+      top: `${top}px`,
+      width: `${Math.max(24, segment.rect.width * scale)}px`,
+      minHeight: `${Math.max(8, segment.rect.height * scale)}px`,
+      padding: "1px 2px",
+      boxSizing: "border-box",
+      background: "#ffffff",
+      color: "#1a1a1a",
+      fontFamily:
+        '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif',
+      fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
+      lineHeight: "1.45",
+      overflowWrap: "anywhere",
+      whiteSpace: "normal",
+    });
+    appendRichText(doc, block, richText);
+    layer.append(block);
+    const height = Math.max(
+      segment.rect.height * scale,
+      block.getBoundingClientRect().height,
+    );
+    cursors.set(segment.column, top + height + 2);
+  }
+}
+
+function appendRichText(doc: Document, root: HTMLElement, text: string): void {
+  const pattern =
+    /(\$\$[\s\S]*?\$\$|\$[^$\n]*?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) {
+    root.append(doc.createTextNode(text.slice(cursor, match.index)));
+    const token = match[0];
+    const display =
+      (token.startsWith("$$") && token.endsWith("$$")) ||
+      (token.startsWith("\\[") && token.endsWith("\\]"));
+    const formula = display
+      ? token.slice(2, -2)
+      : token.slice(
+          token.startsWith("\\(") ? 2 : 1,
+          -(token.endsWith("\\)") ? 2 : 1),
+        );
+    const wrapper = createHtmlElement(doc, "span", {
+      className: "dsat-ws-katex",
+    });
+    try {
+      katex.render(formula, wrapper, {
+        displayMode: display,
+        throwOnError: true,
+        strict: "ignore",
+        trust: false,
+        output: "htmlAndMathml",
+      });
+      root.append(wrapper);
+    } catch {
+      root.append(doc.createTextNode(token));
+    }
+    cursor = match.index + token.length;
+  }
+  root.append(doc.createTextNode(text.slice(cursor)));
 }
 
 function sanitizeMathML(doc: Document, source: string): Element | null {

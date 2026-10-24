@@ -573,13 +573,22 @@ function requestForProvider(
   signal = request.signal,
 ): TranslationRequest {
   const { formulaMap, ...providerRequest } = request;
+  const richFormulaMode =
+    provider.kind === "llm" &&
+    !!request.richSourceText &&
+    !!request.richUserPrompt;
   return {
     ...providerRequest,
     model,
     signal,
-    expectsStructured: provider.kind === "llm" && !!formulaMap,
-    userPrompt:
-      provider.kind === "llm" && formulaMap
+    sourceText: richFormulaMode ? request.richSourceText! : request.sourceText,
+    systemPrompt: richFormulaMode
+      ? (request.richSystemPrompt ?? request.systemPrompt)
+      : request.systemPrompt,
+    expectsStructured: richFormulaMode,
+    userPrompt: richFormulaMode
+      ? request.richUserPrompt!
+      : provider.kind === "llm" && formulaMap
         ? withFormulaMap(request.userPrompt, formulaMap)
         : request.userPrompt,
   };

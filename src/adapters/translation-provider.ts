@@ -21,10 +21,16 @@ export type ProviderKind = "llm" | "mt";
 export interface TranslationRequest {
   /** The text that must be translated. */
   sourceText: string;
+  /** Unmasked paragraph for prompt-driven formula-aware translation. */
+  richSourceText?: string;
   /** Prompt for `llm` backends; ignored by `mt` backends. */
   systemPrompt: string;
   /** Prompt for `llm` backends; ignored by `mt` backends. */
   userPrompt: string;
+  /** Formula-aware prompt used instead of the placeholder-only prompt by LLMs. */
+  richUserPrompt?: string;
+  /** System prompt variant that permits `$...$` math markup. */
+  richSystemPrompt?: string;
   /**
    * Placeholder-to-formula map. The dispatcher adds it to `userPrompt` only for
    * prompt-driven backends; `mt` backends never receive it.

@@ -639,11 +639,48 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     continuation:
       args.neighbors.previousContinues || args.neighbors.nextContinues,
   });
+  const richUserPrompt =
+    buildUserPrompt({
+      sourceText: segment.sourceText,
+      previous:
+        settings.contextMaxChars > 0 && continuationPrevious
+          ? {
+              sourceText: continuationPrevious.sourceText,
+              targetText: continuationPrevious.targetText,
+            }
+          : previous?.targetText && settings.contextMaxChars > 0
+            ? {
+                sourceText: previous.sourceText,
+                targetText: previous.targetText,
+              }
+            : undefined,
+      nextSourceText:
+        settings.contextMaxChars > 0
+          ? (continuationNext?.sourceText ?? next?.sourceText)
+          : undefined,
+      continuation:
+        args.neighbors.previousContinues || args.neighbors.nextContinues,
+    }) +
+    [
+      "",
+      "<rich_formula_format>",
+      "Translate the complete paragraph. Identify mathematical expressions yourself and output them inline as KaTeX-compatible LaTeX between $...$ delimiters. Keep variable names, italic math, superscripts, subscripts, operators, letters and citation markers faithful to the source. Do not solve or rewrite the mathematics.",
+      'Return one JSON object only: {"translation":"中文正文，其中公式写成 $\\\\sum_j |\\\\sigma_j(B_3)|_1$"}',
+      "</rich_formula_format>",
+    ].join("\n");
+  const richSystemPrompt = [
+    systemPrompt,
+    "",
+    "When <rich_formula_format> is present, its formula markup instruction overrides earlier instructions that forbid markup. Output only the requested JSON object.",
+  ].join("\n");
 
   const response = await dispatcher.translate({
     sourceText: maskedSource,
+    richSourceText: segment.sourceText,
     systemPrompt,
+    richSystemPrompt,
     userPrompt,
+    richUserPrompt,
     formulaMap,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
@@ -657,24 +694,29 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   });
 
   args.cancellation.throwIfCancelled();
+  const rich = response.structuredExpected
+    ? parseRichTranslationResponse(response.targetText)
+    : null;
+  if (response.structuredExpected && !rich) {
+    throw new TranslationError(
+      "invalid_response",
+      "The model did not return the requested rich-text translation JSON",
+    );
+  }
   /**
    * Clean the model's own markup first, then restore the shielded symbols - in
    * that order so the cleanup can never touch text that came from the PDF.
    */
   const structured =
-    spans.length && response.structuredExpected
+    spans.length && !rich && response.structuredExpected
       ? parseStructuredFormulaResponse(response.targetText, spans.length)
       : null;
-  if (response.structuredExpected && !structured) {
-    throw new TranslationError(
-      "invalid_response",
-      "The model did not return the requested translation and formula JSON",
-    );
-  }
-  const renderText = stripLatexMarkup(
-    structured?.translation ?? response.targetText,
-  );
-  const restored = restoreSymbolSpans(renderText, spans);
+  const renderText = rich
+    ? rich.translation
+    : stripLatexMarkup(structured?.translation ?? response.targetText);
+  const restored = rich
+    ? stripLatexMarkup(rich.translation.replace(/\$/g, ""))
+    : restoreSymbolSpans(renderText, spans);
   if (spans.length && hasUnrestoredSpans(restored)) {
     // The backend dropped or mangled a marker, so a formula came back missing.
     // Keep the translation (it is still readable) but leave a trace to explain
@@ -723,6 +765,29 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
 interface StructuredFormulaResponse {
   translation: string;
   formulas: Record<string, string>;
+}
+
+export function parseRichTranslationResponse(
+  text: string,
+): { translation: string } | null {
+  const candidate = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  try {
+    const parsed = JSON.parse(candidate) as { translation?: unknown };
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.translation === "string" &&
+      parsed.translation.trim()
+    ) {
+      return { translation: parsed.translation };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function parseStructuredFormulaResponse(
