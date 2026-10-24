@@ -1555,6 +1555,14 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
     runs.push({
       text,
       baseline: base.baseline,
+      glyphs: runChars.map((char) => ({
+        text: char.str,
+        font: char.fontName,
+        size: Math.round(char.fontSize * 100) / 100,
+        x: Math.round((char.x - left) * 100) / 100,
+        y: Math.round((char.baseline - top) * 100) / 100,
+        width: Math.round((char.x1 - char.x) * 100) / 100,
+      })),
       rect: {
         x: Math.max(0, left - 1),
         y: Math.max(0, top - 1),

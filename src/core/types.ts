@@ -79,6 +79,19 @@ export interface InlineFormulaRun {
   rect: BlockRect;
   /** Source baseline in PDF points, used to align the patch with translated text. */
   baseline: number;
+  /** Compact per-run typography supplied to prompt-driven models. */
+  glyphs?: InlineFormulaGlyph[];
+  /** Structured formula returned by the model; rendered over the source patch. */
+  mathml?: string;
+}
+
+export interface InlineFormulaGlyph {
+  text: string;
+  font: string;
+  size: number;
+  x: number;
+  y: number;
+  width: number;
 }
 
 /**

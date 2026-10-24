@@ -47,6 +47,7 @@ import {
   selectionRects,
 } from "./text-layer";
 import { renderTranslatedPage } from "./translated-page";
+import type { TranslatedMathItem } from "./translated-page";
 
 /**
  * Dual-pane translation workspace.
@@ -149,6 +150,8 @@ interface ViewElements {
   /** Positioning context for the translated canvas and the edit overlay. */
   targetPage: HTMLElement;
   targetTextLayer: HTMLElement;
+  /** MathML formulas returned by the model, positioned over the canvas. */
+  targetMathLayer: HTMLElement;
   /** Dashed block rectangles, drawn in edit mode only. */
   targetEditLayer: HTMLElement;
 }
@@ -572,6 +575,7 @@ export function createWorkspaceView(
     lastTranslatedScale = scale;
     elements.targetPage.style.transform = "";
     buildTranslatedTextLayer(doc, elements.targetTextLayer, result.textItems);
+    renderMathLayer(doc, elements.targetMathLayer, result.mathItems);
     /**
      * The canvas changed height with this render (translations stretch or push
      * blocks), so the pane's pixel offset now points somewhere else. Keep the
@@ -2101,6 +2105,15 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     lineHeight: "1",
     userSelect: "text",
   });
+  const targetMathLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-math-layer",
+  });
+  applyLayout(targetMathLayer, {
+    position: "absolute",
+    inset: "0",
+    overflow: "hidden",
+    pointerEvents: "none",
+  });
   const targetEditLayer = createHtmlElement(doc, "div", {
     className: "dsat-ws-edit-layer",
   });
@@ -2110,7 +2123,12 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     overflow: "hidden",
     display: "none",
   });
-  targetPage.append(targetCanvas, targetTextLayer, targetEditLayer);
+  targetPage.append(
+    targetCanvas,
+    targetMathLayer,
+    targetTextLayer,
+    targetEditLayer,
+  );
   targetBody.append(targetPage);
 
   const sourcePane = buildPane(doc, "source", sourceBody);
@@ -2155,8 +2173,144 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     targetCanvas,
     targetPage,
     targetTextLayer,
+    targetMathLayer,
     targetEditLayer,
   };
+}
+
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+const MATHML_ELEMENTS = new Set([
+  "math",
+  "mrow",
+  "mi",
+  "mo",
+  "mn",
+  "mtext",
+  "msup",
+  "msub",
+  "msubsup",
+  "mmultiscripts",
+  "mprescripts",
+  "none",
+  "mfrac",
+  "msqrt",
+  "mroot",
+  "munder",
+  "mover",
+  "munderover",
+  "mtable",
+  "mtr",
+  "mtd",
+  "mstyle",
+  "semantics",
+  "annotation",
+]);
+const MATHML_ATTRIBUTES = new Set([
+  "display",
+  "displaystyle",
+  "scriptlevel",
+  "mathvariant",
+  "stretchy",
+  "fence",
+  "separator",
+  "lspace",
+  "rspace",
+  "columnalign",
+  "rowalign",
+  "columnspan",
+  "rowspan",
+  "linethickness",
+  "accent",
+  "accentunder",
+  "maxsize",
+  "minsize",
+  "movablelimits",
+  "largeop",
+  "symmetric",
+  "form",
+  "notation",
+  "encoding",
+]);
+
+function renderMathLayer(
+  doc: Document,
+  layer: HTMLElement,
+  items: readonly TranslatedMathItem[],
+): void {
+  layer.replaceChildren();
+  for (const item of items) {
+    const math = sanitizeMathML(doc, item.mathml);
+    if (!math) {
+      continue;
+    }
+    const wrapper = createHtmlElement(doc, "span", {
+      className: "dsat-ws-math",
+    });
+    wrapper.style.position = "absolute";
+    wrapper.style.left = `${item.left}px`;
+    wrapper.style.top = `${item.top}px`;
+    wrapper.style.width = `${item.width}px`;
+    wrapper.style.height = `${item.height}px`;
+    wrapper.style.display = "flex";
+    wrapper.style.alignItems = "center";
+    wrapper.style.overflow = "hidden";
+    wrapper.style.background = "#ffffff";
+    wrapper.style.pointerEvents = "none";
+    wrapper.style.transformOrigin = "left top";
+    wrapper.style.fontSize = `${item.fontSize}px`;
+    wrapper.append(math);
+    layer.append(wrapper);
+    const naturalWidth = wrapper.scrollWidth;
+    const naturalHeight = wrapper.scrollHeight;
+    if (naturalWidth > item.width || naturalHeight > item.height) {
+      const scale = Math.min(
+        1,
+        item.width / Math.max(1, naturalWidth),
+        item.height / Math.max(1, naturalHeight),
+      );
+      wrapper.style.transform = `scale(${scale})`;
+      wrapper.style.transformOrigin = "left center";
+    }
+  }
+}
+
+function sanitizeMathML(doc: Document, source: string): Element | null {
+  const Parser = doc.defaultView?.DOMParser;
+  if (!Parser) {
+    return null;
+  }
+  const parsed = new Parser().parseFromString(source, "application/xml");
+  if (parsed.querySelector("parsererror")) {
+    return null;
+  }
+  return copyMathNode(doc, parsed.documentElement);
+}
+
+function copyMathNode(doc: Document, source: Element): Element | null {
+  const localName = source.localName.toLowerCase();
+  if (!MATHML_ELEMENTS.has(localName)) {
+    return null;
+  }
+  const result = doc.createElementNS(MATHML_NS, localName);
+  for (const attribute of Array.from(source.attributes)) {
+    if (MATHML_ATTRIBUTES.has(attribute.localName.toLowerCase())) {
+      result.setAttribute(attribute.localName, attribute.value);
+    }
+  }
+  for (const child of Array.from(source.childNodes)) {
+    if (!child) {
+      continue;
+    }
+    if (child.nodeType === 3) {
+      result.append(doc.createTextNode(child.textContent ?? ""));
+    } else if (child.nodeType === 1) {
+      const copy = copyMathNode(doc, child as Element);
+      if (copy) {
+        result.append(copy);
+      }
+    }
+  }
+  return result;
 }
 
 function buildPane(

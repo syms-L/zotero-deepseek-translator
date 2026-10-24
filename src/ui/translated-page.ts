@@ -70,12 +70,23 @@ export interface TranslatedPageResult {
   overflowed: boolean;
   /** Rendered lines, used by the transparent selectable text layer. */
   textItems: TranslatedTextItem[];
+  /** Structured formulas that must be rendered by the browser's MathML engine. */
+  mathItems: TranslatedMathItem[];
 }
 
 export interface TranslatedTextItem {
   text: string;
   left: number;
   top: number;
+  fontSize: number;
+}
+
+export interface TranslatedMathItem {
+  mathml: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
   fontSize: number;
 }
 
@@ -123,6 +134,7 @@ export function renderTranslatedPage(
       pendingBlocks: 0,
       overflowed: false,
       textItems: [],
+      mathItems: [],
     };
   }
   const scale = options.scale > 0 ? options.scale : 1;
@@ -203,6 +215,7 @@ export function renderTranslatedPage(
   }
 
   // 3. Draw the translations.
+  const mathItems: TranslatedMathItem[] = [];
   for (const block of blocks) {
     context.font = fontFor(block.fontSize);
     context.textBaseline = "top";
@@ -224,6 +237,16 @@ export function renderTranslatedPage(
           lineTop +
           block.fontSize * 0.8 -
           (token.formula.baseline - token.formula.rect.y) * scale;
+        if (token.formula.mathml) {
+          mathItems.push({
+            mathml: token.formula.mathml,
+            left: x,
+            top: formulaTop,
+            width: token.width,
+            height: token.height,
+            fontSize: block.fontSize,
+          });
+        }
         drawFormulaPatch(
           context,
           sourceCanvas,
@@ -276,6 +299,7 @@ export function renderTranslatedPage(
     pendingBlocks: page.segments.length - blocks.length,
     overflowed,
     textItems,
+    mathItems,
   };
 }
 

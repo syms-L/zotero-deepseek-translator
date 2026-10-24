@@ -577,6 +577,7 @@ function requestForProvider(
     ...providerRequest,
     model,
     signal,
+    expectsStructured: provider.kind === "llm" && !!formulaMap,
     userPrompt:
       provider.kind === "llm" && formulaMap
         ? withFormulaMap(request.userPrompt, formulaMap)

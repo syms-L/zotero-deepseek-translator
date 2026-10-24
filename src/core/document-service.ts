@@ -153,6 +153,11 @@ async function buildDocument(
           continue;
         }
         segment.targetText = entry.targetText;
+        if (entry.formulaMathML) {
+          for (const formula of segment.inlineFormulas ?? []) {
+            formula.mathml = entry.formulaMathML[formula.text];
+          }
+        }
         segment.status = "done";
         segment.errorCode = null;
         segment.updatedAt = entry.createdAt;

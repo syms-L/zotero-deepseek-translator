@@ -20,6 +20,7 @@ import { getString } from "../utils/locale";
 import { appendViewLog } from "./view-log";
 import type {
   AttachmentDocument,
+  InlineFormulaRun,
   PageRecord,
   SegmentRecord,
   TranslationErrorCode,
@@ -614,7 +615,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * unmasked: it is only background for the model and is never rewritten here.
    */
   const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
-  const formulaMap = buildFormulaMap(spans);
+  const formulaMap = buildFormulaMap(spans, segment.inlineFormulas ?? []);
   const userPrompt = buildUserPrompt({
     sourceText: maskedSource,
     previous:
@@ -649,7 +650,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     // cap still catches runaway output without truncating normal paragraphs.
     maxOutputTokens: Math.min(
       8000,
-      Math.max(512, Math.round(maskedSource.length * 1.2)),
+      Math.max(512, Math.round(maskedSource.length * (formulaMap ? 3 : 1.2))),
     ),
   });
 
@@ -658,8 +659,18 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * Clean the model's own markup first, then restore the shielded symbols - in
    * that order so the cleanup can never touch text that came from the PDF.
    */
+  const structured =
+    spans.length && response.structuredExpected
+      ? parseStructuredFormulaResponse(response.targetText, spans.length)
+      : null;
+  if (response.structuredExpected && !structured) {
+    throw new TranslationError(
+      "invalid_response",
+      "The model did not return the requested translation and formula JSON",
+    );
+  }
   const restored = restoreSymbolSpans(
-    stripLatexMarkup(response.targetText),
+    stripLatexMarkup(structured?.translation ?? response.targetText),
     spans,
   );
   if (spans.length && hasUnrestoredSpans(restored)) {
@@ -672,6 +683,13 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     );
   }
   segment.targetText = restored;
+  if (structured) {
+    applyFormulaMathML(
+      segment.inlineFormulas ?? [],
+      spans,
+      structured.formulas,
+    );
+  }
   segment.status = "done";
   segment.errorCode = null;
   segment.updatedAt = Date.now();
@@ -687,9 +705,81 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
       provider: args.provider,
       model: response.model,
       createdAt: Date.now(),
+      formulaMathML: segment.inlineFormulas
+        ?.filter((formula) => formula.mathml)
+        .reduce<Record<string, string>>((result, formula) => {
+          result[formula.text] = formula.mathml ?? "";
+          return result;
+        }, {}),
     });
   }
   args.callbacks.onSegmentUpdated?.(segment);
+}
+
+interface StructuredFormulaResponse {
+  translation: string;
+  formulas: Record<string, string>;
+}
+
+export function parseStructuredFormulaResponse(
+  text: string,
+  placeholderCount: number,
+): StructuredFormulaResponse | null {
+  const candidate = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const object = parsed as Record<string, unknown>;
+  if (typeof object.translation !== "string" || !object.formulas) {
+    return null;
+  }
+  if (
+    !object.formulas ||
+    typeof object.formulas !== "object" ||
+    Array.isArray(object.formulas)
+  ) {
+    return null;
+  }
+  const formulas: Record<string, string> = {};
+  for (let index = 0; index < placeholderCount; index++) {
+    const mathml = (object.formulas as Record<string, unknown>)[String(index)];
+    if (
+      typeof mathml !== "string" ||
+      !/<math(?:\s|>)/i.test(mathml) ||
+      !/<\/math>/i.test(mathml) ||
+      !object.translation.includes(`\u27e6${index}\u27e7`)
+    ) {
+      return null;
+    }
+    formulas[String(index)] = mathml;
+  }
+  return { translation: object.translation, formulas };
+}
+
+function applyFormulaMathML(
+  formulas: readonly InlineFormulaRun[],
+  spans: readonly string[],
+  mathml: Record<string, string>,
+): void {
+  for (let index = 0; index < spans.length; index++) {
+    const normalized = spans[index].replace(/\s+/g, "");
+    const formula =
+      formulas.find(
+        (candidate) => candidate.text.replace(/\s+/g, "") === normalized,
+      ) ?? formulas[index];
+    if (formula) {
+      formula.mathml = mathml[String(index)];
+    }
+  }
 }
 
 export function summarize(document_: AttachmentDocument): string {

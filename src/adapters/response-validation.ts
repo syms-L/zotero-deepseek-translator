@@ -35,6 +35,8 @@ export interface ValidationInput {
   providerKind: "llm" | "mt";
   /** Target language code, e.g. `zh-CN`. */
   targetLang: string;
+  /** Structured JSON is expected when formula metadata was supplied. */
+  allowStructured?: boolean;
 }
 
 export type ValidationResult =
@@ -98,7 +100,11 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
     }
   }
 
-  if (target.trim().startsWith("{") && target.trim().endsWith("}")) {
+  if (
+    !input.allowStructured &&
+    target.trim().startsWith("{") &&
+    target.trim().endsWith("}")
+  ) {
     return { valid: false, reason: "the response is a JSON object" };
   }
 

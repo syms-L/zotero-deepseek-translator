@@ -6,7 +6,9 @@
  * and figures the user asked for.
  */
 
-export const PROMPT_VERSION = 4;
+import type { InlineFormulaRun } from "./types";
+
+export const PROMPT_VERSION = 5;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",
@@ -65,10 +67,31 @@ export function buildSystemPrompt(options: PromptOptions): string {
 }
 
 /** Formula values keyed by the placeholder ids already present in the text. */
-export function buildFormulaMap(spans: readonly string[]): string {
+export function buildFormulaMap(
+  spans: readonly string[],
+  runs: readonly InlineFormulaRun[] = [],
+): string {
   return spans
-    .map((span, index) => `${formulaPlaceholder(index)} = ${span}`)
-    .join("\n");
+    .map((span, index) => {
+      const normalized = span.replace(/\s+/g, "");
+      const run =
+        runs.find(
+          (candidate) => candidate.text.replace(/\s+/g, "") === normalized,
+        ) ?? runs[index];
+      const glyphs = run?.glyphs?.map((glyph) => ({
+        t: glyph.text,
+        f: glyph.font,
+        s: glyph.size,
+        x: glyph.x,
+        y: glyph.y,
+        w: glyph.width,
+      }));
+      return [
+        `${formulaPlaceholder(index)} = ${span}`,
+        ...(glyphs?.length ? [`glyphs = ${JSON.stringify(glyphs)}`] : []),
+      ].join("\n");
+    })
+    .join("\n\n");
 }
 
 /**
@@ -84,7 +107,9 @@ export function withFormulaMap(userPrompt: string, formulaMap: string): string {
     formulaMap,
     "</formula_map>",
     "",
-    "Use this map only to understand the mathematical meaning. Output only the original placeholder identifiers, never the mapped formulas or this map.",
+    "Use this map only to understand the mathematical meaning. The glyphs array contains compact typography: t=text, f=font resource, s=font size, x=horizontal offset, y=baseline offset, w=width.",
+    'Return one JSON object only, with the shape {"translation":"...⟦0⟧...","formulas":{"0":"<math>...</math>"}}.',
+    "The translation must contain every original placeholder identifier and no formula text. Each formulas value must be valid MathML using only math, mrow, mi, mo, mn, msup, msub, msubsup, mfrac, msqrt, mroot, munder, mover, munderover, mtable, mtr, and mtd elements. Never output scripts, styles, links or attributes beginning with on.",
     "",
     userPrompt,
   ].join("\n");

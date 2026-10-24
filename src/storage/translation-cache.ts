@@ -48,6 +48,8 @@ export interface CacheKeyParts {
 
 export interface CacheEntry {
   targetText: string;
+  /** Structured MathML keyed by the restored formula text. */
+  formulaMathML?: Record<string, string>;
   /** Which backend produced it, for diagnostics only (not part of the key). */
   provider: string;
   model: string;

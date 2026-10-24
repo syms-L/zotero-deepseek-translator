@@ -266,6 +266,7 @@ export class DeepSeekProvider implements TranslationProvider {
       provider: this.id,
       providerKind: "llm",
       targetLang: request.targetLang,
+      allowStructured: !!request.expectsStructured,
     });
     if (!verdict.valid) {
       logger.warn(MODULE, `rejected a response (${verdict.reason})`);
@@ -276,6 +277,7 @@ export class DeepSeekProvider implements TranslationProvider {
       targetText: text.trim(),
       model: payload.model ?? request.model ?? this.defaultModel,
       finishReason,
+      structuredExpected: request.expectsStructured,
       usage: {
         promptTokens: payload.usage?.prompt_tokens,
         completionTokens: payload.usage?.completion_tokens,

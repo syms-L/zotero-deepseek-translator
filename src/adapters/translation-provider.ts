@@ -30,6 +30,8 @@ export interface TranslationRequest {
    * prompt-driven backends; `mt` backends never receive it.
    */
   formulaMap?: string;
+  /** True when the prompt requests the structured translation+MathML response. */
+  expectsStructured?: boolean;
   /** Source language code, e.g. "en" or "auto". Used by `mt` backends. */
   sourceLang: string;
   /** Target language code, e.g. "zh-CN". Used by `mt` backends. */
@@ -48,6 +50,7 @@ export interface TranslationResponse {
   targetText: string;
   model: string;
   finishReason: string | null;
+  structuredExpected?: boolean;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
