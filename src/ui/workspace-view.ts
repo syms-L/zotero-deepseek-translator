@@ -2310,7 +2310,7 @@ function renderMathLayer(
  * then block positions advance by measured height so following paragraphs do
  * not paint over them.
  */
-function renderRichTranslationLayer(
+export function renderRichTranslationLayer(
   doc: Document,
   layer: HTMLElement,
   page: PageRecord,
@@ -2371,7 +2371,7 @@ function renderRichTranslationLayer(
   }
 }
 
-function appendRichText(
+export function appendRichText(
   doc: Document,
   root: HTMLElement,
   text: string,
@@ -2401,7 +2401,7 @@ function appendRichText(
       className: "dsat-ws-katex",
     });
     try {
-      katex.render(formula, wrapper, {
+      wrapper.innerHTML = katex.renderToString(formula, {
         displayMode: display,
         throwOnError: true,
         strict: "ignore",
