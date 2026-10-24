@@ -2324,10 +2324,7 @@ export function renderRichTranslationLayer(
     if (
       segment.kind !== "paragraph" ||
       hiddenSegments.has(segment.segmentID) ||
-      !richText ||
-      (!richText.includes("$") &&
-        !richText.includes("\\(") &&
-        !richText.includes("\\["))
+      !richText
     ) {
       continue;
     }
@@ -2343,7 +2340,6 @@ export function renderRichTranslationLayer(
       left: `${segment.rect.x * scale}px`,
       top: `${top}px`,
       width: `${Math.max(24, segment.rect.width * scale)}px`,
-      minHeight: `${Math.max(8, segment.rect.height * scale)}px`,
       padding: "1px 2px",
       boxSizing: "border-box",
       background: "#ffffff",
@@ -2351,11 +2347,13 @@ export function renderRichTranslationLayer(
       fontFamily:
         '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif',
       fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
-      lineHeight: "1.45",
+      lineHeight: "1.4",
       overflowWrap: "anywhere",
       whiteSpace: "normal",
+      textIndent: `${Math.max(0, segment.indent * scale)}px`,
     });
     appendRichText(doc, block, richText, segment.attachmentID);
+    fitRichBlock(block, segment, scale);
     if (richText.includes("$") && !block.querySelector(".katex")) {
       const message =
         "公式分隔符未能形成完整的 KaTeX 表达式，请检查模型返回的 $...$ 是否闭合";
@@ -2369,6 +2367,44 @@ export function renderRichTranslationLayer(
     );
     cursors.set(segment.column, top + height + 2);
   }
+}
+
+/** Fits a rich paragraph back into the source block without changing columns. */
+function fitRichBlock(
+  block: HTMLElement,
+  segment: SegmentRecord,
+  scale: number,
+): void {
+  const targetHeight = Math.max(8, segment.rect.height * scale);
+  const baseFont = Math.max(6, segment.fontSize * scale);
+  let fontSize = baseFont;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const height = block.getBoundingClientRect().height;
+    if (height <= targetHeight * 1.02) {
+      break;
+    }
+    const next = Math.max(baseFont * 0.65, fontSize * 0.94);
+    if (next >= fontSize) {
+      break;
+    }
+    fontSize = next;
+    block.style.fontSize = `${fontSize}px`;
+  }
+
+  const naturalHeight = block.getBoundingClientRect().height;
+  if (naturalHeight > 0 && naturalHeight < targetHeight * 0.94) {
+    const currentLineHeight = 1.4 * fontSize;
+    const lineCount = Math.max(
+      1,
+      Math.round(naturalHeight / currentLineHeight),
+    );
+    const fillLineHeight = Math.min(
+      1.75,
+      Math.max(1.25, targetHeight / Math.max(1, lineCount * fontSize)),
+    );
+    block.style.lineHeight = String(fillLineHeight);
+  }
+  block.style.minHeight = `${targetHeight}px`;
 }
 
 export function appendRichText(

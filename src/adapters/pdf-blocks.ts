@@ -1992,6 +1992,11 @@ function groupBlocks(
       const sameStart =
         Math.abs(line.x0 - previous.x0) <= startTolerance ||
         Math.abs(line.x0 - pending[0].x0) <= startTolerance;
+      const fontContinuation =
+        !sameFont &&
+        !SENTENCE_END.test(previous.text.trim()) &&
+        sameStart &&
+        regularLeading;
       /**
        * A paragraph also ends in the two ways a printed page marks one.
        *
@@ -2024,7 +2029,10 @@ function groupBlocks(
           NUMBERED_ITEM_START.test(pending[0].text)) &&
         !SENTENCE_END.test(previous.text);
       const endsParagraph =
-        ((indented && !hangingIndent) ||
+        ((indented &&
+          !hangingIndent &&
+          (SENTENCE_END.test(previous.text) ||
+            isJustified(pending, columnRange))) ||
           (isJustified(pending, columnRange) &&
             columnRange !== undefined &&
             SENTENCE_END.test(previous.text) &&
@@ -2033,7 +2041,7 @@ function groupBlocks(
         previous.fontSize === line.fontSize;
       if (
         sameTypeSize &&
-        sameFont &&
+        (sameFont || fontContinuation) &&
         regularLeading &&
         sameStart &&
         !endsParagraph

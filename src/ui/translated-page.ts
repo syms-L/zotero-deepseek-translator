@@ -309,10 +309,8 @@ export function renderTranslatedPage(
 }
 
 function usesRichRenderer(segment: SegmentRecord): boolean {
-  const text = segment.renderText;
-  return !!(
-    text &&
-    (text.includes("$") || text.includes("\\(") || text.includes("\\["))
+  return (
+    segment.kind === "paragraph" && !!(segment.renderText ?? segment.targetText)
   );
 }
 

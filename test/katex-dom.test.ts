@@ -73,7 +73,7 @@ describe("KaTeX in Zotero DOM", function () {
             kind: "paragraph",
             rect: { x: 10, y: 10, width: 400, height: 60 },
             fontSize: 12,
-            indent: 0,
+            indent: 12,
             column: 0,
             sourceText: "tensor",
             sourceHash: "",
@@ -92,5 +92,10 @@ describe("KaTeX in Zotero DOM", function () {
     );
 
     assert.isNotNull(host.querySelector(".dsat-ws-rich-block .katex"));
+    assert.equal(
+      (host.querySelector(".dsat-ws-rich-block") as HTMLElement).style
+        .textIndent,
+      "12px",
+    );
   });
 });
