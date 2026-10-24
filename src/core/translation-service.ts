@@ -665,6 +665,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
       "",
       "<rich_formula_format>",
       "Translate the complete paragraph. Identify mathematical expressions yourself and output them inline as KaTeX-compatible LaTeX between $...$ delimiters. Keep variable names, italic math, superscripts, subscripts, operators, letters and citation markers faithful to the source. Do not solve or rewrite the mathematics.",
+      "Every opening $ must have a closing $ on the same formula. Use only standard KaTeX commands, never Unicode math characters inside a formula, and never leave a backslash-escaped delimiter.",
       'Return one JSON object only: {"translation":"中文正文，其中公式写成 $\\\\sum_j |\\\\sigma_j(B_3)|_1$"}',
       "</rich_formula_format>",
     ].join("\n");
