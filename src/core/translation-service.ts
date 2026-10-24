@@ -7,7 +7,7 @@ import { findSegmentNeighbors, type SegmentNeighbors } from "./continuation";
 import { TranslationError } from "./errors";
 import { fingerprint } from "./hash";
 import { logger } from "./logger";
-import { buildSystemPrompt, buildUserPrompt } from "./prompt";
+import { buildFormulaMap, buildSystemPrompt, buildUserPrompt } from "./prompt";
 import { TranslationQueue, type TaskPriority } from "./task-queue";
 import {
   hasUnrestoredSpans,
@@ -614,6 +614,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * unmasked: it is only background for the model and is never rewritten here.
    */
   const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
+  const formulaMap = buildFormulaMap(spans);
   const userPrompt = buildUserPrompt({
     sourceText: maskedSource,
     previous:
@@ -640,6 +641,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     sourceText: maskedSource,
     systemPrompt,
     userPrompt,
+    formulaMap,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
     signal: args.cancellation,

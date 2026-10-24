@@ -27,10 +27,10 @@
 
 /**
  * Bumped whenever the block model changes shape, so cached translations made
- * from the previous segmentation are not reused. 3: the page model stopped
- * admitting narrow corridors its own rows contradict (pdf-blocks).
+ * from the previous segmentation are not reused. 7: inline formula regions
+ * exclude following prose and preserve complete function/set notation.
  */
-export const SEGMENTER_VERSION = 3;
+export const SEGMENTER_VERSION = 7;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -343,9 +343,43 @@ const PDF_GLYPH_CODE =
  * symbol the text layer did map correctly.
  */
 export function stripPdfGlyphArtefacts(text: string): string {
+  const normalized = text
+    // The symbol font used by some PDFs reports parentheses in either order.
+    .replace(/\u00de\u00f0/g, "()")
+    .replace(/\u00f0\u00de/g, "()")
+    .replace(/\u00f0\s*([A-Za-z0-9]+)\s*\u00de/g, "($1)")
+    // The same symbol font uses f/g for the braces in membership notation.
+    .replace(/([∈∉])\s*f\s*([0-9,\s]+)\s*g/g, "$1{$2}")
+    // Script glyphs are separate text runs in this PDF, so pdf.js inserts a
+    // layout space between rank/σ and their argument until we repair it here.
+    .replace(/\brank\s+([A-Z])\s*\(\s*(\d+)\s*\)/g, "rank($1$2)")
+    .replace(/\bσ\s+([A-Za-z])\s*\(/g, "σ$1(")
+    // This symbol-font run encodes the two absolute-value bars as "j".
+    .replace(/∑([A-Za-z0-9])j(σ[^()\s]*\([^()]*\))j([0-9])/g, "∑$1|$2|$3")
+    // A common symbol-font encoding for "=" and the multiplication sign.
+    .replace(/1\u20444/g, "=");
+  const chars = Array.from(normalized);
   let result = "";
-  for (const char of text) {
+  for (let index = 0; index < chars.length; index++) {
+    const char = chars[index];
     const code = char.codePointAt(0) ?? 0;
+    if (
+      code === 0x02 &&
+      /[A-Za-z0-9]/.test(chars[index - 1] ?? "") &&
+      /[A-Za-z0-9]/.test(chars[index + 1] ?? "")
+    ) {
+      result += "×";
+      continue;
+    }
+    if (char === "\u00bc") {
+      const next = chars
+        .slice(index + 1)
+        .find((candidate) => !/\s/.test(candidate));
+      if (next && /[A-Za-z0-9\u0391-\u03c9(\u2211\u222b\u221a]/.test(next)) {
+        result += "=";
+        continue;
+      }
+    }
     // Control codes; tab, newline and carriage return are ordinary spacing.
     const control =
       (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
@@ -359,7 +393,8 @@ export function stripPdfGlyphArtefacts(text: string): string {
 }
 
 /** A single character that suggests mathematics rather than prose. */
-const MATH_INDICATOR = /[=+×÷∑∏∫√∞≤≥≠≈±→←↔⇒∈∉∂∇^_{}]|[\u0391-\u03c9]/;
+const MATH_INDICATOR =
+  /[=+×÷∑∏∫√∞≤≥≠≈±→←↔⇒∈∉∂∇^_{}]|[\u0391-\u03c9\u2102\u210d\u2115\u2119-\u211d\u2124]/;
 
 export function hasMathSymbol(text: string): boolean {
   return MATH_INDICATOR.test(text);
@@ -375,7 +410,7 @@ export function hasMathSymbol(text: string): boolean {
  * often than as notation, and masking them would take whole clauses with them.
  */
 const SYMBOL_CORE =
-  /[\u00b0\u00b1\u00b7\u00d7\u00f7\u0391-\u03c9\u2016\u2020\u2021\u2032\u2033\u2070-\u209f\u2113\u2135\u2190-\u21ff\u2200-\u22ff\u2308-\u230b\u27c0-\u27ef\u2a00-\u2aff]/;
+  /[\u00b0\u00b1\u00b7\u00d7\u00f7\u0391-\u03c9\u2016\u2020\u2021\u2032\u2033\u2070-\u209f\u2102\u210d\u2113\u2115\u2119-\u211d\u2124\u2135\u2190-\u21ff\u2200-\u22ff\u2308-\u230b\u27c0-\u27ef\u2a00-\u2aff]/;
 
 /** Placeholder delimiters; see `protectSymbolSpans`. */
 const MASK_OPEN = "\u27e6";
@@ -405,41 +440,105 @@ export function protectSymbolSpans(text: string): {
   spans: string[];
 } {
   const spans: string[] = [];
-  if (!text || !SYMBOL_CORE.test(text)) {
+  if (!text) {
     return { text, spans };
   }
-  // `split` with a capture keeps the whitespace, so even indexes are words.
-  const parts = text.split(/(\s+)/);
-  const isSymbol = parts.map(
-    (part, index) => index % 2 === 0 && isSymbolToken(part),
-  );
+  const parts: Array<{ text: string; math: boolean; space: boolean }> = [];
+  for (const part of text.split(/(\s+)/)) {
+    if (!part) {
+      continue;
+    }
+    if (/^\s+$/.test(part)) {
+      parts.push({ text: part, math: false, space: true });
+      continue;
+    }
+    const punctuation = part.match(/[,.;:!?]+$/)?.[0] ?? "";
+    const body = punctuation ? part.slice(0, -punctuation.length) : part;
+    if (isSymbolToken(body)) {
+      parts.push({ text: body, math: true, space: false });
+      if (punctuation) {
+        parts.push({ text: punctuation, math: false, space: false });
+      }
+      continue;
+    }
+    const attached = splitAttachedMath(body);
+    if (attached) {
+      if (attached.prefix) {
+        parts.push({ text: attached.prefix, math: false, space: false });
+      }
+      parts.push({ text: attached.math, math: true, space: false });
+      if (punctuation) {
+        parts.push({ text: punctuation, math: false, space: false });
+      }
+    } else {
+      parts.push({ text: part, math: false, space: false });
+    }
+  }
   const out: string[] = [];
   let index = 0;
   while (index < parts.length) {
-    if (!isSymbol[index]) {
-      out.push(parts[index]);
+    if (!parts[index].math) {
+      out.push(parts[index].text);
       index += 1;
       continue;
     }
     let end = index;
-    let length = parts[index].length;
+    let length = parts[index].text.length;
     while (
       end + 2 < parts.length &&
-      parts[end + 1] === " " &&
-      isSymbol[end + 2] &&
+      parts[end + 1].space &&
+      parts[end + 1].text === " " &&
+      parts[end + 2].math &&
       // Never merge across a sentence boundary: the punctuation is the
       // translator's cue that one sentence ended and the next began.
-      !/[.!?]/.test(parts[end]) &&
-      length + 1 + parts[end + 2].length <= MAX_SPAN_CHARS
+      !/[.!?]/.test(parts[end].text) &&
+      length + 1 + parts[end + 2].text.length <= MAX_SPAN_CHARS
     ) {
       end += 2;
-      length += 1 + parts[end].length;
+      length += 1 + parts[end].text.length;
     }
-    spans.push(parts.slice(index, end + 1).join(""));
+    spans.push(
+      parts
+        .slice(index, end + 1)
+        .map((part) => part.text)
+        .join(""),
+    );
     out.push(`${MASK_OPEN}${spans.length - 1}${MASK_CLOSE}`);
     index = end + 1;
   }
   return { text: out.join(""), spans };
+}
+
+/**
+ * Splits a formula that is glued to the preceding word by a PDF text layer,
+ * while leaving the word itself available for translation.
+ *
+ * `tensorB∈ℝHWT` is the common shape: the formula starts at the variable's
+ * capital letter. Function notation such as `rank3(B)=...` is handled as a
+ * whole token by `isSymbolToken` instead.
+ */
+function splitAttachedMath(
+  token: string,
+): { prefix: string; math: string } | null {
+  const firstSymbol = token.search(SYMBOL_CORE);
+  if (firstSymbol < 0) {
+    return null;
+  }
+  if (/[()[\]{}]/.test(token)) {
+    return null;
+  }
+  const head = token.slice(0, firstSymbol);
+  const variable = [
+    ...head.matchAll(/[A-Z][A-Za-z0-9_]*$/g),
+    ...head.matchAll(
+      /[\u0391-\u03c9\u2102\u210d\u2115\u2119-\u211d\u2124][A-Za-z0-9_]*$/g,
+    ),
+  ].sort((a, b) => (b.index ?? 0) - (a.index ?? 0))[0];
+  const start = variable?.index ?? firstSymbol;
+  return {
+    prefix: token.slice(0, start),
+    math: token.slice(start),
+  };
 }
 
 /** Puts the spans `protectSymbolSpans` removed back into the translation. */
@@ -605,7 +704,7 @@ function latexCommandToSymbol(name: string): string | null {
 }
 
 function isSymbolToken(token: string): boolean {
-  if (!token || !SYMBOL_CORE.test(token)) {
+  if (!token) {
     return false;
   }
   if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(token)) {
@@ -613,6 +712,13 @@ function isSymbolToken(token: string): boolean {
   }
   const compact = token.replace(/\s+/g, "");
   if (!compact) {
+    return false;
+  }
+  const functionCall =
+    /^(?:[A-Z][A-Za-z0-9]{0,7}\([^()]{0,24}\)|[a-z][A-Za-z]{0,7}\d+\([^()]{0,24}\)|[a-z]\d*[A-Z][A-Za-z0-9]{0,7}\([^()]{0,24}\)|[a-z][A-Za-z]{0,7}\([A-Z][A-Za-z0-9]{0,5}\))$/.test(
+      compact,
+    );
+  if (!functionCall && !SYMBOL_CORE.test(token)) {
     return false;
   }
   /**
@@ -624,7 +730,12 @@ function isSymbolToken(token: string): boolean {
    * ordinary words never reach this line (they carry no core symbol at all).
    */
   const letters = (compact.match(/[A-Za-z]/g) ?? []).length;
-  return letters <= 6;
+  const structured =
+    /[()[\]{}]/.test(compact) &&
+    /[=+\-\u2212\u00d7\u00f7<=>\u2190-\u21ff\u2200-\u22ff\u2a00-\u2aff]/.test(
+      compact,
+    );
+  return letters <= 6 || functionCall || structured;
 }
 
 export function looksLikeSymbolText(text: string): boolean {

@@ -219,6 +219,7 @@ function buildPage(
       fontSize: block.fontSize,
       indent: block.indent,
       column: block.column,
+      inlineFormulas: block.inlineFormulas ?? [],
       sourceText: block.text,
       sourceHash,
       targetText: null,

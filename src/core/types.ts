@@ -73,6 +73,14 @@ export interface BlockRect {
   height: number;
 }
 
+/** An inline formula and the exact source-page region that renders it. */
+export interface InlineFormulaRun {
+  text: string;
+  rect: BlockRect;
+  /** Source baseline in PDF points, used to align the patch with translated text. */
+  baseline: number;
+}
+
 /**
  * What a segment is made of. Formulas and other non-prose blocks are kept
  * verbatim: translating them would corrupt meaning, and a model asked to
@@ -156,6 +164,8 @@ export interface SegmentRecord {
   indent: number;
   /** 0 = left column, 1 = right column, -1 = full width. */
   column: number;
+  /** Inline formulas whose original glyphs should be reused when drawing. */
+  inlineFormulas?: InlineFormulaRun[];
   sourceText: string;
   sourceHash: string;
   targetText: string | null;

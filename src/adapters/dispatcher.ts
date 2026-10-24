@@ -2,6 +2,7 @@ import { TranslationError } from "../core/errors";
 import { logger } from "../core/logger";
 import { getTranslationSettings } from "../core/settings";
 import type { TranslationSettings } from "../core/settings";
+import { withFormulaMap } from "../core/prompt";
 import { getString } from "../utils/locale";
 import { getAutoOrder } from "./provider-config";
 import { recordUsage, recordUsageFailure } from "../storage/usage-stats";
@@ -247,7 +248,7 @@ export class SingleProviderDispatcher implements Dispatcher {
 
   translate(request: TranslationRequest): Promise<TranslationResponse> {
     return this.provider
-      .translate({ ...request, model: this.model })
+      .translate(requestForProvider(this.provider, request, this.model))
       .then((response) => {
         recordUsage(this.provider.id, request.sourceText.length);
         markProviderSuccess(this.provider.id);
@@ -357,11 +358,14 @@ export class AutoDispatcher implements Dispatcher {
         Math.min(remaining, ATTEMPT_BUDGET_MS),
       );
       try {
-        const response = await entry.provider.translate({
-          ...request,
-          model: entry.model,
-          signal: attempt.signal,
-        });
+        const response = await entry.provider.translate(
+          requestForProvider(
+            entry.provider,
+            request,
+            entry.model,
+            attempt.signal,
+          ),
+        );
         recordUsage(entry.provider.id, request.sourceText.length);
         markProviderSuccess(entry.provider.id);
         this.currentId = entry.provider.id;
@@ -557,6 +561,28 @@ export async function probeAllProviders(): Promise<ProbeResult[]> {
 }
 
 // --- helpers ----------------------------------------------------------------
+
+/**
+ * Formula meanings are useful only to models that can follow prompt context.
+ * Machine-translation providers keep the original placeholder-only request.
+ */
+function requestForProvider(
+  provider: TranslationProvider,
+  request: TranslationRequest,
+  model: string,
+  signal = request.signal,
+): TranslationRequest {
+  const { formulaMap, ...providerRequest } = request;
+  return {
+    ...providerRequest,
+    model,
+    signal,
+    userPrompt:
+      provider.kind === "llm" && formulaMap
+        ? withFormulaMap(request.userPrompt, formulaMap)
+        : request.userPrompt,
+  };
+}
 
 /** Fatal for a single backend: retrying it inside the pool is pointless. */
 function isProviderFatal(error: TranslationError): boolean {

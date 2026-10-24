@@ -1,5 +1,9 @@
 import { logger } from "../core/logger";
-import type { PageRecord, SegmentRecord } from "../core/types";
+import type {
+  InlineFormulaRun,
+  PageRecord,
+  SegmentRecord,
+} from "../core/types";
 
 /**
  * Draws the translated page.
@@ -12,6 +16,8 @@ import type { PageRecord, SegmentRecord } from "../core/types";
  *      were typeset, in exactly their original relative position;
  *   2. each block that has a translation is erased (the original English leaves
  *      the page) and the Chinese is drawn into the same rectangle;
+ *      inline formulas are copied back as source-page raster patches while the
+ *      surrounding sentence is reflowed;
  *   3. blocks without a translation are left untouched, so the page shows at a
  *      glance what is translated and what is not.
  *
@@ -75,7 +81,7 @@ export interface TranslatedTextItem {
 
 interface LaidOutBlock {
   segment: SegmentRecord;
-  lines: string[];
+  lines: RichLine[];
   fontSize: number;
   left: number;
   top: number;
@@ -86,6 +92,23 @@ interface LaidOutBlock {
   /** Distance between the baselines of two lines of this block. */
   lineHeight: number;
 }
+
+interface RichLine {
+  tokens: RichToken[];
+}
+
+type RichToken =
+  | {
+      kind: "text";
+      text: string;
+      width: number;
+    }
+  | {
+      kind: "formula";
+      formula: InlineFormulaRun;
+      width: number;
+      height: number;
+    };
 
 export function renderTranslatedPage(
   options: TranslatedPageOptions,
@@ -184,13 +207,39 @@ export function renderTranslatedPage(
     context.font = fontFor(block.fontSize);
     context.textBaseline = "top";
     context.fillStyle = "#1a1a1a";
-    block.lines.forEach((line, index) => {
-      const x = index === 0 ? block.left + block.indent : block.left;
-      context.fillText(
-        line,
-        snapToGrid(x, dpr),
-        snapToGrid(block.top + index * block.lineHeight, dpr),
-      );
+    block.lines.forEach((line, lineIndex) => {
+      let x = lineIndex === 0 ? block.left + block.indent : block.left;
+      const lineTop = block.top + lineIndex * block.lineHeight;
+      for (const token of line.tokens) {
+        if (token.kind === "text") {
+          context.fillText(
+            token.text,
+            snapToGrid(x, dpr),
+            snapToGrid(lineTop, dpr),
+          );
+          x += token.width;
+          continue;
+        }
+        const formulaTop =
+          lineTop +
+          block.fontSize * 0.8 -
+          (token.formula.baseline - token.formula.rect.y) * scale;
+        drawFormulaPatch(
+          context,
+          sourceCanvas,
+          page,
+          token.formula.rect,
+          token.formula.text,
+          {
+            x,
+            y: formulaTop,
+            width: token.width,
+            height: token.height,
+          },
+          dpr,
+        );
+        x += token.width;
+      }
     });
   }
 
@@ -201,12 +250,26 @@ export function renderTranslatedPage(
       (overflowed ? " (a block needed more room)" : ""),
   );
   const textItems = blocks.flatMap((block) =>
-    block.lines.map((line, index) => ({
-      text: line,
-      left: index === 0 ? block.left + block.indent : block.left,
-      top: block.top + index * block.lineHeight,
-      fontSize: block.fontSize,
-    })),
+    block.lines.flatMap((line, lineIndex) => {
+      let x = lineIndex === 0 ? block.left + block.indent : block.left;
+      const top = block.top + lineIndex * block.lineHeight;
+      return line.tokens.map((token) => {
+        const item = {
+          text: token.kind === "text" ? token.text : token.formula.text,
+          left: x,
+          top:
+            token.kind === "text"
+              ? top
+              : top +
+                block.fontSize * 0.8 -
+                (token.formula.baseline - token.formula.rect.y) * scale,
+          fontSize:
+            token.kind === "text" ? block.fontSize : Math.max(6, token.height),
+        };
+        x += token.width;
+        return item;
+      });
+    }),
   );
   return {
     translatedBlocks: blocks.length,
@@ -265,9 +328,11 @@ function layoutBlocks(
      * badly measured indent can never eat a whole line.
      */
     const indent = Math.min(width * 0.25, Math.max(0, segment.indent * scale));
-    let lines = wrapText(
+    let lines = wrapRichText(
       context,
       segment.targetText,
+      segment.inlineFormulas ?? [],
+      scale,
       width,
       fontFor(fontSize),
       indent,
@@ -282,9 +347,11 @@ function layoutBlocks(
         break;
       }
       fontSize = next;
-      lines = wrapText(
+      lines = wrapRichText(
         context,
         segment.targetText,
+        segment.inlineFormulas ?? [],
+        scale,
         width,
         fontFor(fontSize),
         indent,
@@ -300,9 +367,20 @@ function layoutBlocks(
      * early, leaves a white gap, and the paragraphs below no longer line up.
      */
     const lineHeightThatFills = boxHeight / Math.max(1, lines.length);
-    let lineHeight = Math.min(
-      Math.max(lineHeightThatFills, fontSize * MIN_LEADING),
-      fontSize * MAX_LEADING,
+    const tallestToken = Math.max(
+      fontSize * MIN_LEADING,
+      ...lines.flatMap((line) =>
+        line.tokens.map((token) =>
+          token.kind === "formula" ? token.height : 0,
+        ),
+      ),
+    );
+    let lineHeight = Math.max(
+      tallestToken,
+      Math.min(
+        Math.max(lineHeightThatFills, fontSize * MIN_LEADING),
+        fontSize * MAX_LEADING,
+      ),
     );
     let height = lines.length * lineHeight;
     if (height > boxHeight + 1) {
@@ -348,6 +426,43 @@ function erase(
   );
 }
 
+/**
+ * Copies a formula's original raster glyphs from the source canvas. This keeps
+ * font metrics, scripts, operators and malformed-but-visible PDF glyphs intact
+ * without requiring a formula OCR or a TeX reconstruction step.
+ */
+function drawFormulaPatch(
+  context: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement | null,
+  page: PageRecord,
+  rect: InlineFormulaRun["rect"],
+  fallbackText: string,
+  destination: { x: number; y: number; width: number; height: number },
+  dpr: number,
+): void {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || page.width <= 0) {
+    context.fillText(
+      fallbackText,
+      snapToGrid(destination.x, dpr),
+      snapToGrid(destination.y, dpr),
+    );
+    return;
+  }
+  const sourceScale = sourceCanvas.width / page.width;
+  const sourceHeightScale = sourceCanvas.height / page.height;
+  context.drawImage(
+    sourceCanvas,
+    rect.x * sourceScale,
+    rect.y * sourceHeightScale,
+    rect.width * sourceScale,
+    rect.height * sourceHeightScale,
+    snapToGrid(destination.x, dpr),
+    snapToGrid(destination.y, dpr),
+    destination.width,
+    destination.height,
+  );
+}
+
 function fontFor(fontSize: number): string {
   return `${fontSize.toFixed(2)}px ${FONT_STACK}`;
 }
@@ -363,65 +478,128 @@ function normalize(text: string): string {
 }
 
 /**
- * Greedy wrap that also breaks between CJK characters and inside long tokens.
+ * Greedy wrap for mixed translated text and original formula patches.
  *
- * `firstIndent` narrows the first line only - the same thing a paragraph's
- * first-line indent does to the text that follows it.
+ * Formula tokens are atomic: a line may move around them, but never split or
+ * redraw their interior. `firstIndent` narrows the first line only.
  */
-function wrapText(
+function wrapRichText(
   context: CanvasRenderingContext2D,
   text: string,
+  formulas: readonly InlineFormulaRun[],
+  scale: number,
   maxWidth: number,
   font: string,
   firstIndent = 0,
-): string[] {
+): RichLine[] {
   context.font = font;
-  const lines: string[] = [];
+  const lines: RichLine[] = [];
   const widthFor = (index: number) =>
     index === 0 ? Math.max(8, maxWidth - firstIndent) : maxWidth;
   for (const paragraph of text.split(/\n+/)) {
     if (!paragraph.trim()) {
       continue;
     }
-    let current = "";
+    const tokens = buildRichTokens(context, paragraph, formulas, scale);
+    let current: RichToken[] = [];
+    let currentWidth = 0;
     const pushCurrent = () => {
-      if (current.trim()) {
-        lines.push(current.trimEnd());
+      while (current.length && isBlankTextToken(current[current.length - 1])) {
+        current.pop();
       }
-      current = "";
+      while (current.length && isBlankTextToken(current[0])) {
+        current.shift();
+      }
+      if (current.length) {
+        lines.push({ tokens: current });
+      }
+      current = [];
+      currentWidth = 0;
     };
-    for (const token of tokenize(paragraph)) {
+    for (const token of tokens) {
+      const available = widthFor(lines.length);
       // A token wider than the box (a DOI, a long identifier) has to be broken
-      // by character, or it would be drawn outside its column.
+      // by character. Formula patches stay whole and may overflow if necessary.
       if (
-        !/\s/.test(token) &&
-        context.measureText(token).width > widthFor(lines.length)
+        token.kind === "text" &&
+        !/\s/.test(token.text) &&
+        token.width > available
       ) {
-        for (const character of token) {
-          if (
-            current &&
-            context.measureText(current + character).width >
-              widthFor(lines.length)
-          ) {
+        for (const character of token.text) {
+          const width = context.measureText(character).width;
+          if (current.length && currentWidth + width > available) {
             pushCurrent();
           }
-          current += character;
+          current.push({ kind: "text", text: character, width });
+          currentWidth += width;
         }
         continue;
       }
-      if (
-        current &&
-        context.measureText(current + token).width > widthFor(lines.length)
-      ) {
+      if (current.length && currentWidth + token.width > available) {
         pushCurrent();
-        current = token.trimStart();
+        if (token.kind === "text" && !token.text.trim()) {
+          continue;
+        }
+        current.push(token);
+        currentWidth = token.width;
       } else {
-        current += token;
+        if (!current.length && token.kind === "text" && !token.text.trim()) {
+          continue;
+        }
+        current.push(token);
+        currentWidth += token.width;
       }
     }
     pushCurrent();
   }
-  return lines.length ? lines : [text];
+  return lines.length
+    ? lines
+    : [
+        {
+          tokens: [
+            { kind: "text", text, width: context.measureText(text).width },
+          ],
+        },
+      ];
+}
+
+export function buildRichTokens(
+  context: CanvasRenderingContext2D,
+  text: string,
+  formulas: readonly InlineFormulaRun[],
+  scale: number,
+): RichToken[] {
+  const tokens: RichToken[] = [];
+  let cursor = 0;
+  const appendText = (value: string): void => {
+    for (const part of tokenize(value)) {
+      tokens.push({
+        kind: "text",
+        text: part,
+        width: context.measureText(part).width,
+      });
+    }
+  };
+  for (const formula of formulas) {
+    const index = text.indexOf(formula.text, cursor);
+    if (index < 0) {
+      continue;
+    }
+    appendText(text.slice(cursor, index));
+    tokens.push({
+      kind: "formula",
+      formula,
+      width: Math.max(4, formula.rect.width * scale),
+      height: Math.max(4, formula.rect.height * scale),
+    });
+    cursor = index + formula.text.length;
+  }
+  appendText(text.slice(cursor));
+  return tokens;
+}
+
+function isBlankTextToken(token: RichToken): boolean {
+  return token.kind === "text" && !token.text.trim();
 }
 
 /**

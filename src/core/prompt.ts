@@ -6,7 +6,7 @@
  * and figures the user asked for.
  */
 
-export const PROMPT_VERSION = 3;
+export const PROMPT_VERSION = 4;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",
@@ -21,7 +21,8 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "7. The user message may contain reference context (previous or neighbouring paragraphs). Use it only to resolve terminology and pronouns; never translate it and never include it in the output.",
   "8. If the text you are given is not prose but a formula, an equation list, a table of numbers or a reference entry, return it unchanged.",
   "9. The source may contain placeholders of the form \u27e60\u27e7, \u27e61\u27e7 and so on, each standing for a formula or symbol that must not be translated. Copy every placeholder into the translation exactly as written, in the same position, and never translate, space out, renumber, drop or explain it.",
-  "10. Never add markup of your own. Do not wrap anything in \\(...\\), \\[...\\], \\text{...} or any other command, and never spell a symbol as a command name. Write what you see - write t, not \\(t\\) or \\tau.",
+  "10. The user message may also contain a <formula_map> explaining what each placeholder represents. Use it only to understand the mathematical meaning. In the output, reproduce only the placeholder identifier, never the mapped formula, and never include the formula map itself.",
+  "11. Never add markup of your own. Do not wrap anything in \\(...\\), \\[...\\], \\text{...} or any other command, and never spell a symbol as a command name. Write what you see - write t, not \\(t\\) or \\tau.",
   "",
   "Output the translation only. No preamble, no notes, no quotes.",
 ].join("\n");
@@ -61,6 +62,36 @@ export function buildSystemPrompt(options: PromptOptions): string {
     );
   }
   return lines.join("\n");
+}
+
+/** Formula values keyed by the placeholder ids already present in the text. */
+export function buildFormulaMap(spans: readonly string[]): string {
+  return spans
+    .map((span, index) => `${formulaPlaceholder(index)} = ${span}`)
+    .join("\n");
+}
+
+/**
+ * Adds formula meaning as context for prompt-driven models. The placeholder
+ * remains in `sourceText`, so restoration still works exactly as before.
+ */
+export function withFormulaMap(userPrompt: string, formulaMap: string): string {
+  if (!formulaMap) {
+    return userPrompt;
+  }
+  return [
+    "<formula_map>",
+    formulaMap,
+    "</formula_map>",
+    "",
+    "Use this map only to understand the mathematical meaning. Output only the original placeholder identifiers, never the mapped formulas or this map.",
+    "",
+    userPrompt,
+  ].join("\n");
+}
+
+function formulaPlaceholder(index: number): string {
+  return `\u27e6${index}\u27e7`;
 }
 
 export interface SegmentPromptInput {

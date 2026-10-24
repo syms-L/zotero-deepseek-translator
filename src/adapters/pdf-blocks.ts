@@ -5,6 +5,7 @@ import {
   stripPdfGlyphArtefacts,
 } from "../core/text-segmenter";
 import { hasMathSymbol, looksLikeProseLine } from "../core/text-segmenter";
+import type { InlineFormulaRun } from "../core/types";
 import { getOps, getPageHandle } from "./pdf-renderer";
 
 /**
@@ -50,6 +51,7 @@ export interface PageBlock {
   indent: number;
   /** 0 = left column, 1 = right column, -1 = spans the page. */
   column: number;
+  inlineFormulas?: InlineFormulaRun[];
 }
 
 export interface PageLayout {
@@ -109,6 +111,7 @@ interface Line {
    * reliable formula signal the text alone cannot give.
    */
   mixedSizes: boolean;
+  inlineFormulas: InlineFormulaRun[];
 }
 
 /** Character with its position in page space, used while building lines. */
@@ -116,6 +119,7 @@ interface TextChar {
   str: string;
   x: number;
   x1: number;
+  baseline: number;
   top: number;
   bottom: number;
   fontSize: number;
@@ -394,6 +398,7 @@ function buildLines(
       str: item.str,
       x,
       x1: x + (item.width || 0),
+      baseline,
       top: baseline - fontSize * 0.85,
       bottom: baseline + fontSize * 0.3,
       fontSize,
@@ -459,9 +464,25 @@ function buildLines(
   // matches every other coordinate in this code base.
   chars.sort((a, b) => a.top - b.top || a.x - b.x);
 
-  // 1. Group characters into visual rows, ignoring columns for now.
+  /**
+   * 1. Group characters into visual rows, ignoring columns for now.
+   *
+   * Inline superscripts and subscripts run at a smaller size and often sit a
+   * few points off the body baseline. Grouping them with the preceding body
+   * character by vertical position alone attached the exponent in `ℝH×W×T`
+   * to the neighbouring column, so the formula was split before it could be
+   * recognised. Keep body characters and script characters separate, then
+   * attach each script to the body row it horizontally belongs to.
+   */
+  const bodyFontSize = dominantFontSize(chars);
+  const bodyChars = chars.filter(
+    (char) => char.fontSize >= bodyFontSize * 0.72,
+  );
+  const scriptChars = chars.filter(
+    (char) => char.fontSize < bodyFontSize * 0.72,
+  );
   const rows: TextChar[][] = [];
-  for (const char of chars) {
+  for (const char of bodyChars) {
     const row = rows[rows.length - 1];
     if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.5) {
       row.push(char);
@@ -469,6 +490,45 @@ function buildLines(
       rows.push([char]);
     }
   }
+  const unmatchedScripts: TextChar[] = [];
+  for (const script of scriptChars) {
+    const center = (script.x + script.x1) / 2;
+    let bestRow: TextChar[] | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const row of rows) {
+      const baselineGap = Math.abs(script.baseline - row[0].baseline);
+      if (baselineGap > Math.max(script.fontSize, row[0].fontSize) * 0.75) {
+        continue;
+      }
+      const left = Math.min(...row.map((char) => char.x));
+      const right = Math.max(...row.map((char) => char.x1));
+      const horizontalGap =
+        center < left ? left - center : center > right ? center - right : 0;
+      const score = horizontalGap * 10 + baselineGap;
+      if (score < bestScore) {
+        bestScore = score;
+        bestRow = row;
+      }
+    }
+    if (bestRow) {
+      bestRow.push(script);
+    } else {
+      unmatchedScripts.push(script);
+    }
+  }
+  for (const char of unmatchedScripts) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.5) {
+      row.push(char);
+    } else {
+      rows.push([char]);
+    }
+  }
+  rows.sort(
+    (a, b) =>
+      Math.min(...a.map((char) => char.top)) -
+      Math.min(...b.map((char) => char.top)),
+  );
 
   /**
    * 2. Find the page's gutters, then split every row at the one it crosses.
@@ -1230,6 +1290,7 @@ function makeLine(
     str: string;
     x: number;
     x1: number;
+    baseline: number;
     top: number;
     bottom: number;
     fontSize: number;
@@ -1317,7 +1378,195 @@ function makeLine(
     // mixed prose (e.g. a footnote marker) does not cluster enough small
     // glyphs to trip this.
     mixedSizes: maxSize > 0 && minSize < maxSize * 0.72,
+    inlineFormulas: findInlineFormulaRuns(chars),
   };
+}
+
+/**
+ * Locates inline formula glyph runs inside a prose line.
+ *
+ * A formula is not "any Latin character": variables use the same alphabet as
+ * prose. The reliable signals here are symbol glyphs/operators, math-font runs,
+ * and script-sized glyphs attached to them. A function word immediately before
+ * such a script (`rank` + subscript `3`) is included as part of the formula.
+ */
+export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
+  if (chars.length < 2) {
+    return [];
+  }
+  const sorted = [...chars].sort((a, b) => a.x - b.x);
+  const bodySize = dominantFontSize(sorted);
+  const hasArtifact = (text: string): boolean => {
+    for (const char of text) {
+      const code = char.codePointAt(0) ?? 0;
+      if (
+        code <= 0x1f ||
+        (code >= 0x7f && code <= 0x9f) ||
+        (code >= 0xbc && code <= 0xbe) ||
+        [0xd0, 0xde, 0xf0, 0xfe, 0xff, 0x2044].includes(code)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const fontWeights = new Map<string, number>();
+  for (const char of sorted) {
+    fontWeights.set(
+      char.fontName,
+      (fontWeights.get(char.fontName) ?? 0) + char.str.length,
+    );
+  }
+  const dominantFont = [...fontWeights].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const mathFonts = new Set(
+    sorted
+      .filter(
+        (char) =>
+          MATH_FONT.test(char.fontName) ||
+          hasArtifact(char.str) ||
+          (hasMathSymbol(char.str) && char.fontName !== dominantFont),
+      )
+      .map((char) => char.fontName),
+  );
+  const isSmall = (char: TextChar) => char.fontSize < bodySize * 0.72;
+  const isMath = (char: TextChar) =>
+    mathFonts.has(char.fontName) ||
+    hasMathSymbol(char.str) ||
+    hasArtifact(char.str);
+  const isKnownFunction = (char: TextChar): boolean =>
+    /^(?:rank|det|trace|argmin|argmax)$/i.test(char.str.trim());
+  const isFormulaAtom = (from: TextChar, char: TextChar): boolean => {
+    const compact = char.str.replace(/\s+/g, "");
+    return (
+      isMath(char) ||
+      isSmall(char) ||
+      /^[0-9,.]+$/.test(compact) ||
+      (compact.length === 1 &&
+        (/[()[\]{}|,.;:+\-\u2212=<>]/.test(compact) ||
+          /[A-Z0-9]/.test(compact) ||
+          (char.fontName === from.fontName && /[A-Za-z0-9]/u.test(compact))))
+    );
+  };
+  const canBridge = (
+    from: TextChar,
+    to: TextChar,
+    direction: "left" | "right",
+  ): boolean => {
+    const gap = direction === "left" ? from.x - to.x1 : to.x - from.x1;
+    if (gap > Math.max(from.fontSize, to.fontSize) * 0.8) {
+      return false;
+    }
+    if (isFormulaAtom(from, to)) {
+      return true;
+    }
+    if (
+      direction === "left" &&
+      (isSmall(from) ||
+        (isKnownFunction(to) && /[()[\]{}]/.test(from.str.trim()))) &&
+      /^[A-Za-z]{2,10}$/.test(to.str.trim())
+    ) {
+      return true;
+    }
+    if (
+      direction === "left" &&
+      isMath(from) &&
+      /^(?:rank|det|trace|argmin|argmax)\s+[A-Z]$/i.test(to.str.trim())
+    ) {
+      return true;
+    }
+    if (from.fontName !== to.fontName && !isMath(to) && !isSmall(to)) {
+      return false;
+    }
+    return false;
+  };
+
+  const runs: InlineFormulaRun[] = [];
+  const used = new Set<TextChar>();
+  for (let seed = 0; seed < sorted.length; seed++) {
+    const startChar = sorted[seed];
+    const next = sorted[seed + 1];
+    const nextAfterScript = sorted[seed + 2];
+    const functionSeed =
+      isKnownFunction(startChar) &&
+      ((next?.str.trim() === "(" &&
+        next.x - startChar.x1 <= startChar.fontSize * 0.8) ||
+        (next &&
+          isSmall(next) &&
+          nextAfterScript?.str.trim() === "(" &&
+          nextAfterScript.x - next.x1 <= startChar.fontSize * 0.8));
+    if (used.has(startChar) || (!isMath(startChar) && !functionSeed)) {
+      continue;
+    }
+    let start = seed;
+    let end = seed;
+    while (
+      start > 0 &&
+      !used.has(sorted[start - 1]) &&
+      canBridge(sorted[start], sorted[start - 1], "left")
+    ) {
+      start--;
+    }
+    while (
+      end + 1 < sorted.length &&
+      !used.has(sorted[end + 1]) &&
+      canBridge(sorted[end], sorted[end + 1], "right")
+    ) {
+      end++;
+    }
+    while (start < end && /^[,.;:]$/.test(sorted[start].str.trim())) {
+      start++;
+    }
+    while (end > start && /^[,.;:]$/.test(sorted[end].str.trim())) {
+      end--;
+    }
+    const runChars = sorted.slice(start, end + 1);
+    if (runChars.length < 2) {
+      continue;
+    }
+    let text = "";
+    let previousEnd: number | null = null;
+    for (let index = 0; index < runChars.length; index++) {
+      const char = runChars[index];
+      const previous = runChars[index - 1];
+      if (
+        previousEnd !== null &&
+        char.x - previousEnd > char.fontSize * 0.25 &&
+        !text.endsWith(" ") &&
+        !isMath(char) &&
+        !isSmall(char) &&
+        !(previous && (isMath(previous) || isSmall(previous)))
+      ) {
+        text += " ";
+      }
+      text += char.str;
+      previousEnd = char.x1;
+    }
+    text = stripPdfGlyphArtefacts(text).replace(/\s+/g, " ").trim();
+    if (!text) {
+      continue;
+    }
+    const left = Math.min(...runChars.map((char) => char.x));
+    const top = Math.min(...runChars.map((char) => char.top));
+    const right = Math.max(...runChars.map((char) => char.x1));
+    const bottom = Math.max(...runChars.map((char) => char.bottom));
+    const base = runChars.reduce((best, char) =>
+      char.fontSize > best.fontSize ? char : best,
+    );
+    runs.push({
+      text,
+      baseline: base.baseline,
+      rect: {
+        x: Math.max(0, left - 1),
+        y: Math.max(0, top - 1),
+        width: right - left + 2,
+        height: bottom - top + 2,
+      },
+    });
+    for (const char of runChars) {
+      used.add(char);
+    }
+  }
+  return runs;
 }
 
 function assignColumn(
@@ -1558,6 +1807,7 @@ function groupBlocks(
           fontSize: Math.max(...region.map((line) => line.fontSize)),
           indent: 0,
           column,
+          inlineFormulas: [],
         });
       }
       index = end;
@@ -1611,6 +1861,7 @@ function groupBlocks(
          */
         indent: Math.max(0, pending[0].x0 - rect.x),
         column,
+        inlineFormulas: pending.flatMap((line) => line.inlineFormulas),
       });
       pending = [];
     };

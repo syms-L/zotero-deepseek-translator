@@ -25,6 +25,11 @@ export interface TranslationRequest {
   systemPrompt: string;
   /** Prompt for `llm` backends; ignored by `mt` backends. */
   userPrompt: string;
+  /**
+   * Placeholder-to-formula map. The dispatcher adds it to `userPrompt` only for
+   * prompt-driven backends; `mt` backends never receive it.
+   */
+  formulaMap?: string;
   /** Source language code, e.g. "en" or "auto". Used by `mt` backends. */
   sourceLang: string;
   /** Target language code, e.g. "zh-CN". Used by `mt` backends. */
