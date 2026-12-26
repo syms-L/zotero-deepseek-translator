@@ -14,6 +14,10 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT%20%2B%20Anti--Claude-16a34a?style=flat-square">
 </p>
 
+<p align="center">
+  <strong>简体中文</strong> | <a href="README.en.md">English</a>
+</p>
+
 ---
 
 ## 项目简介
