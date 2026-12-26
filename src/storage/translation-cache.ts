@@ -1,6 +1,7 @@
 import { config } from "../../package.json";
 import { fingerprint } from "../core/hash";
 import { logger } from "../core/logger";
+import { SerialExecutor } from "../utils/serial-executor";
 
 /**
  * Persistent translation cache.
@@ -115,7 +116,10 @@ export function cacheKey(parts: CacheKeyParts): string {
 interface LoadedFile {
   entries: Map<string, CacheEntry>;
   dirty: boolean;
+  /** Monotonic counter bumped on every mutation to avoid stale dirty clears. */
+  revision: number;
   saveTimer: ReturnType<typeof setTimeout> | null;
+  writer: SerialExecutor;
 }
 
 /** Files are kept open per attachment so a page flip does not re-read them. */
@@ -193,7 +197,9 @@ export async function loadCache(
   const loaded: LoadedFile = {
     entries: new Map(),
     dirty: false,
+    revision: 0,
     saveTimer: null,
+    writer: new SerialExecutor(),
   };
   open.set(attachmentKey, loaded);
 
@@ -273,6 +279,7 @@ export function putCached(
   }
   file.entries.set(key, entry);
   file.dirty = true;
+  file.revision++;
   logger.debug(
     MODULE,
     `cache: stored ${key.slice(0, 8)}… (${entry.targetText.length} chars)`,
@@ -309,6 +316,7 @@ export function dropCached(
     return;
   }
   file.dirty = true;
+  file.revision++;
   logger.debug(MODULE, `cache: dropped ${removed} segment(s) by request`);
   if (file.saveTimer === null) {
     file.saveTimer = setTimeout(() => {
@@ -318,50 +326,65 @@ export function dropCached(
   }
 }
 
-/** Writes one attachment's cache. Atomic: a full write to `<file>.tmp` first. */
+/**
+ * Writes one attachment's cache atomically via `<file>.tmp`.
+ *
+ * Serialized per attachment via `SerialExecutor` so concurrent saves never
+ * race on the shared `.tmp` path or overwrite newer entries with an older
+ * snapshot; the snapshot is taken when the serialized write actually begins.
+ */
 export async function saveCache(attachmentKey: string): Promise<void> {
   const file = open.get(attachmentKey);
   if (!file || !file.dirty) {
     return;
   }
-  const path = cachePath(attachmentKey);
-  if (!path) {
-    return;
-  }
-  const payload: CacheFile = {
-    version: CACHE_VERSION,
-    attachmentKey,
-    attachmentHash: hashByAttachment.get(attachmentKey) ?? "",
-    savedAt: Date.now(),
-    entries: Object.fromEntries(file.entries),
-  };
-  try {
-    const bytes = new TextEncoder().encode(JSON.stringify(payload));
-    /**
-     * `Zotero.DataDirectory.getSubdirectory()` returns the path without creating
-     * it in 10.0.6, so the first write has to make the directory itself.
-     */
-    await IOUtils.makeDirectory(
-      cacheDirectory() ?? path.replace(/[/\\][^/\\]+$/, ""),
-      {
-        ignoreExisting: true,
-      },
-    );
-    await IOUtils.write(`${path}.tmp`, bytes);
-    await IOUtils.move(`${path}.tmp`, path);
-    file.dirty = false;
-    logger.debug(
-      MODULE,
-      `cache for ${attachmentKey} saved: ${file.entries.size} segment(s), ${bytes.length} bytes`,
-    );
-  } catch (error) {
-    logger.warn(
-      MODULE,
-      `could not write the cache for ${attachmentKey}: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
-  }
+  await file.writer.run(async () => {
+    const current = open.get(attachmentKey);
+    if (!current || !current.dirty) {
+      return;
+    }
+    const path = cachePath(attachmentKey);
+    if (!path) {
+      return;
+    }
+    const snapshotRevision = current.revision;
+    const payload: CacheFile = {
+      version: CACHE_VERSION,
+      attachmentKey,
+      attachmentHash: hashByAttachment.get(attachmentKey) ?? "",
+      savedAt: Date.now(),
+      entries: Object.fromEntries(current.entries),
+    };
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      /**
+       * `Zotero.DataDirectory.getSubdirectory()` returns the path without creating
+       * it in 10.0.6, so the first write has to make the directory itself.
+       */
+      await IOUtils.makeDirectory(
+        cacheDirectory() ?? path.replace(/[/\\][^/\\]+$/, ""),
+        {
+          ignoreExisting: true,
+        },
+      );
+      await IOUtils.write(`${path}.tmp`, bytes);
+      await IOUtils.move(`${path}.tmp`, path);
+      if (current.revision === snapshotRevision) {
+        current.dirty = false;
+      }
+      logger.debug(
+        MODULE,
+        `cache for ${attachmentKey} saved: ${current.entries.size} segment(s), ${bytes.length} bytes`,
+      );
+    } catch (error) {
+      logger.warn(
+        MODULE,
+        `could not write the cache for ${attachmentKey}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  });
 }
 
 /** Flushes every open cache (called on shutdown and after a page completes). */

@@ -130,6 +130,11 @@ export const DEFAULT_AUTO_ORDER = [
   "mtranserver",
   "libretranslate",
   "deepseek",
+  "deeplapi",
+  "microsoft",
+  "googleapi",
+  "baidu",
+  "youdaoapi",
 ];
 
 export function getAutoOrder(): string[] {
@@ -140,13 +145,25 @@ export function getAutoOrder(): string[] {
     .filter((part) => part.length > 0);
   const order = parsed.length ? parsed : [...DEFAULT_AUTO_ORDER];
   /**
-   * The user's own selection (the checkboxes in the settings pane) narrows the
-   * pool. An empty preference means "every source", so a fresh install behaves
-   * as before and only an explicit choice restricts it.
+   * When the user explicitly checks sources in the settings pane
+   * (`provider.auto.enabled`), honour every checked source: preserve their
+   * relative order from `order` and append any checked source not listed in
+   * `order` so newly checked / paid APIs are never silently dropped.
    */
-  const enabled = readString("provider.auto.enabled", "")
-    .split(",")
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-  return enabled.length ? order.filter((id) => enabled.includes(id)) : order;
+  const enabled = [
+    ...new Set(
+      readString("provider.auto.enabled", "")
+        .split(",")
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0),
+    ),
+  ];
+  if (!enabled.length) {
+    return order;
+  }
+  const enabledSet = new Set(enabled);
+  const ordered = order.filter((id) => enabledSet.has(id));
+  const orderedSet = new Set(ordered);
+  const extras = enabled.filter((id) => !orderedSet.has(id));
+  return [...ordered, ...extras];
 }

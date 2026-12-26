@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Zotero 10" src="https://img.shields.io/badge/Zotero-10.0.x-cc2936?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.20-2563eb?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.21-2563eb?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT%20%2B%20Anti--Claude-16a34a?style=flat-square">
 </p>
 
@@ -27,13 +27,16 @@
 ## Key Features
 
 ### 1. Native Reader Hybrid Mode & Immersive Typesetting
+
 - **Seamless Zotero 10 Integration**: Keeps Zotero's native highlights, annotations, selection translation, light/dark/sepia themes, and zoom controls intact, while mirroring the translated page in real time — plus a one-click "Translation Only" full-width toggle.
 - **Automatic Background Color Sampling**: Samples local background colors behind shaded abstract boxes, tinted sidebars (e.g., `BOX 1`), zebra-striped rows, and dark-mode pages so translated blocks blend seamlessly into the paper without harsh white patches.
 - **Readable CJK Typography**: Uses soft print-style charcoal ink, justified body alignment, dynamic leading expansion, and 2D collision-free placement to preserve side-by-side vertical alignment.
 - **Selectable & Copyable Translations**: Both original and translated layers support text selection, copying, and instant selection translation.
 
 ### 2. Cross-Journal Layout Analysis & Protection
+
 Tested and refined across Wiley, IEEE Transactions, Nature / Nature Communications / npj, Science Advances, PLOS ONE, eLife, ACL, CVPR, JMLR, and arXiv papers:
+
 - **Multi-Column & Asymmetric Layouts**: Corridor-driven column detection handles single-column, symmetric two-column, asymmetric sidebars (e.g., PLOS ONE / Wiley cover pages), three-column grids, offset-baseline callout boxes, and IEEE drop caps.
 - **Figure Captions & Dense Vector Graphics**: Normalizes letter-spaced publisher labels (e.g., `F I G U R E 2`, `TA B L E 1`, `K E Y W O R D S`), separates side-by-side single-column captions (`Fig. 5` / `Fig. 6`), and protects dense multi-panel vector figures from accidental text extraction.
 - **Smart Table Handling**: Detects and preserves multi-column ruled tables and cell-shaded zebra tables verbatim, while splitting single-column zebra lists row by row for clean in-place translation.
@@ -41,13 +44,16 @@ Tested and refined across Wiley, IEEE Transactions, Nature / Nature Communicatio
 - **Headers, Footers & References**: Filters isolated running headers, page numbers, and publisher download footers; keeps bibliography entries untranslated by default (toggleable in settings) while resuming normal translation for appendices and supplementary sections.
 
 ### 3. Smooth Scrolling & Responsive Queue Preemption
+
 - **Jank-Free Scrolling**: Uses a downscaled thumbnail canvas for background sampling (eliminating full-frame GPU readback stalls), light page-turn render debouncing, and bidirectional scroll-echo suppression.
 - **Instant Queue Preemption**: Rapidly scrolling from the middle of a paper back to page 1 immediately cancels stale background/auto-translation tasks for pages left behind (keeping finished segments cached on disk) and prioritizes the active page without blocking.
 - **Persistent Cache & Context Continuity**: Caches translations per attachment hash, model, prompt, and segmenter version; passes document topic and cross-column/cross-page neighbor context for consistent terminology.
 - **Manual Block Editing**: Edit mode lets you mark missed blocks for translation or toggle any translated block back to its original text on demand.
 
 ### 4. Multi-Provider Architecture
-**DeepSeek API** is recommended by default (supporting `deepseek-chat`, thinking mode, structured JSON mode, and automatic retries), alongside **18 built-in adapters**:
+
+**DeepSeek API** is recommended by default (defaults to `deepseek-flash`, supporting `deepseek-v4-pro` and other compatible models, thinking mode, structured JSON mode, and automatic retries), alongside **18 built-in adapters**:
+
 - **LLM**: DeepSeek
 - **Free Online Endpoints**: Google, Bing, Lingva, Youdao, Huoshan, Haici, CNKI, iCIBA, DeepL/DeepLX, MyMemory
 - **Self-Hosted**: MTranServer, LibreTranslate
@@ -70,6 +76,7 @@ Tested and refined across Wiley, IEEE Transactions, Nature / Nature Communicatio
 ## Development & Build
 
 ### Prerequisites
+
 - Node.js 20+ (Node 24 recommended)
 - Zotero 10.0.x (for running the built-in Mocha integration tests)
 
@@ -114,5 +121,6 @@ Academic PDF layouts vary widely across journals and disciplines. We warmly welc
 This project is licensed under the **MIT License with Anti-Claude Restriction**. See [LICENSE](LICENSE) for full terms.
 
 In summary:
+
 - You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software;
 - **Additional Restriction**: **Anthropic, PBC**, its affiliates, and any **Claude**-branded AI model, API, agent, coding assistant, or service (including Claude and Claude Code) are strictly prohibited from accessing, scraping, reading, using, training on, evaluating, or redistributing this Software or its source code.

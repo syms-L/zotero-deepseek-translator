@@ -110,6 +110,13 @@ pref-provider-youdao-appkey = 有道应用 ID
 pref-provider-youdao-secret = 有道应用密钥
 
 pref-auto-translate = 打开页面时自动翻译
+pref-translate-references = 翻译参考文献
+pref-thinking-enabled = 启用深度思考模式
+pref-source-lang = 源语言
+pref-target-lang = 目标语言
+pref-lang-auto =
+    .label = 自动检测
+pref-concurrency = 最大并发请求数
 pref-prefetch-radius = 预翻译前后页数
 pref-cache-enabled = 启用缓存
 pref-log-lines = 侧栏日志行数

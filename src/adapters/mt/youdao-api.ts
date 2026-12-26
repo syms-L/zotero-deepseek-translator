@@ -75,7 +75,7 @@ export class YoudaoApiProvider extends MtProvider {
     const payload = parseJson<YoudaoApiResponse>(xhr, this.label);
     if (payload.errorCode && payload.errorCode !== "0") {
       throw new TranslationError(
-        "bad_request",
+        classifyYoudaoApiError(payload.errorCode),
         `有道智云 error ${payload.errorCode}`,
       );
     }
@@ -87,6 +87,27 @@ export class YoudaoApiProvider extends MtProvider {
       );
     }
     return translated;
+  }
+}
+
+/** Maps Youdao Cloud API errorCode values to typed TranslationError codes. */
+function classifyYoudaoApiError(
+  code: string,
+): "auth_failed" | "insufficient_balance" | "rate_limited" | "bad_request" {
+  switch (code) {
+    case "108":
+    case "110":
+    case "111":
+    case "202":
+    case "203":
+      return "auth_failed";
+    case "401":
+      return "insufficient_balance";
+    case "411":
+    case "412":
+      return "rate_limited";
+    default:
+      return "bad_request";
   }
 }
 

@@ -137,9 +137,12 @@ async function buildDocument(
    * the model, the prompt and the segmenter version (see storage/
    * translation-cache.ts), so anything that would change the answer misses.
    */
-  const cached = await loadCache(document.attachmentKey, attachmentHash);
+  const settings = getTranslationSettings();
+  const cached = settings.cacheEnabled
+    ? await loadCache(document.attachmentKey, attachmentHash)
+    : new Map();
   if (cached.size) {
-    const translateReferences = getTranslationSettings().translateReferences;
+    const translateReferences = settings.translateReferences;
     const isTranslatable = (segment: SegmentRecord): boolean =>
       segment.kind === "paragraph" ||
       (segment.kind === "reference" && translateReferences);

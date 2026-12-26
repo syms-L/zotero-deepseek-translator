@@ -36,7 +36,12 @@ export class MyMemoryProvider extends MtProvider {
     text: string,
     request: TranslationRequest,
   ): Promise<string> {
-    const langpair = `${bingLang(request.sourceLang)}|${bingLang(request.targetLang)}`;
+    const rawSource = (request.sourceLang ?? "").trim().toLowerCase();
+    const from =
+      !rawSource || rawSource === "auto"
+        ? "Autodetect"
+        : bingLang(request.sourceLang);
+    const langpair = `${from}|${bingLang(request.targetLang)}`;
     const email = this.myMemory.email.trim();
     const de = email ? `&de=${encodeURIComponent(email)}` : "";
     const url =
@@ -67,6 +72,12 @@ export class MyMemoryProvider extends MtProvider {
         payload.responseDetails
           ? `MyMemory: ${payload.responseDetails}`
           : "MyMemory returned an empty translation",
+      );
+    }
+    if (/invalid\s+(?:source|target)\s+language/i.test(translated)) {
+      throw new TranslationError(
+        "bad_request",
+        `MyMemory: ${translated.slice(0, 120)}`,
       );
     }
     return translated;

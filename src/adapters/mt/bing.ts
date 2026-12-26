@@ -28,12 +28,16 @@ export class BingProvider extends MtProvider {
     text: string,
     request: TranslationRequest,
   ): Promise<string> {
-    const from = bingLang(request.sourceLang);
+    const rawSource = (request.sourceLang ?? "").trim().toLowerCase();
     const to = bingLang(request.targetLang);
-    const url =
-      "https://edge.microsoft.com/translate/translatetext" +
-      `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` +
-      "&isEnterpriseClient=false";
+    const params = new URLSearchParams({
+      to,
+      isEnterpriseClient: "false",
+    });
+    if (rawSource && rawSource !== "auto") {
+      params.set("from", bingLang(request.sourceLang));
+    }
+    const url = `https://edge.microsoft.com/translate/translatetext?${params.toString()}`;
 
     const xhr = await httpRequest({
       method: "POST",

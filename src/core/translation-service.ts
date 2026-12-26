@@ -22,7 +22,11 @@ import {
   restoreSymbolSpans,
   stripLatexMarkup,
 } from "./text-segmenter";
-import { getTranslationSettings, targetLanguageName } from "./settings";
+import {
+  getTranslationSettings,
+  isPluginEnabled,
+  targetLanguageName,
+} from "./settings";
 import { getString } from "../utils/locale";
 import { appendViewLog } from "./view-log";
 import type {
@@ -61,6 +65,61 @@ export const translationQueue = new TranslationQueue(
 const cancellations = new Map<string, Cancellation>();
 /** Completion promises by task id, so a second caller joins instead of forking. */
 const pending = new Map<string, Promise<PageProgress>>();
+
+/**
+ * Global semaphore enforcing `perf.concurrency` across all running page tasks.
+ *
+ * Without this, `TranslationQueue` (up to N pages) multiplied by each page's
+ * worker pool (up to N workers) launched up to N*N concurrent API requests.
+ */
+class GlobalConcurrencyGate {
+  private inFlight = 0;
+  private waiters: Array<{
+    resolve: () => void;
+    reject: (err: unknown) => void;
+    settled: boolean;
+  }> = [];
+
+  async acquire(signal: Cancellation): Promise<void> {
+    signal.throwIfCancelled();
+    const limit = Math.max(1, getTranslationSettings().concurrency);
+    if (this.inFlight < limit) {
+      this.inFlight++;
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter = { resolve, reject, settled: false };
+      signal.onCancel(() => {
+        if (waiter.settled) {
+          return;
+        }
+        waiter.settled = true;
+        const idx = this.waiters.indexOf(waiter);
+        if (idx >= 0) {
+          this.waiters.splice(idx, 1);
+        }
+        reject(new TranslationError("cancelled", "Translation was cancelled"));
+      });
+      this.waiters.push(waiter);
+    });
+  }
+
+  release(): void {
+    this.inFlight = Math.max(0, this.inFlight - 1);
+    const limit = Math.max(1, getTranslationSettings().concurrency);
+    while (this.inFlight < limit && this.waiters.length > 0) {
+      const next = this.waiters.shift()!;
+      if (next.settled) {
+        continue;
+      }
+      next.settled = true;
+      this.inFlight++;
+      next.resolve();
+    }
+  }
+}
+
+const concurrencyGate = new GlobalConcurrencyGate();
 
 /**
  * Notifies views that a page's translation state changed.
@@ -134,11 +193,12 @@ export function cancelPageTranslation(
 }
 
 export function cancelAllTranslations(): void {
-  for (const cancellation of cancellations.values()) {
+  translationQueue.cancelAll();
+  for (const cancellation of [...cancellations.values()]) {
     cancellation.cancel();
   }
-  translationQueue.cancelAll();
   cancellations.clear();
+  pending.clear();
 }
 
 /** Stops stale automatic `current`-page tasks once the reader leaves them. */
@@ -200,6 +260,9 @@ export function enqueuePageTranslation(
   pageIndex: number,
   options: EnqueueOptions = {},
 ): Promise<PageProgress> {
+  if (!isPluginEnabled()) {
+    return Promise.resolve(currentProgress(attachmentID, pageIndex));
+  }
   const id = key(attachmentID, pageIndex);
   const priority = options.priority ?? "user";
   const existing = pending.get(id);
@@ -211,18 +274,58 @@ export function enqueuePageTranslation(
   cancellations.set(id, cancellation);
   let settle!: (progress: PageProgress) => void;
   let fail!: (error: unknown) => void;
+  let settled = false;
+  let started = false;
   const completion = new Promise<PageProgress>((resolve, reject) => {
-    settle = resolve;
-    fail = reject;
+    settle = (progress) => {
+      if (!settled) {
+        settled = true;
+        resolve(progress);
+      }
+    };
+    fail = (error) => {
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    };
   });
   pending.set(id, completion);
+
+  const resetTranslatingSegments = (): void => {
+    const page = getDocument(attachmentID)?.pages[pageIndex];
+    if (!page) {
+      return;
+    }
+    let changed = false;
+    for (const segment of page.segments) {
+      if (segment.status === "translating") {
+        segment.status = "pending";
+        changed = true;
+      }
+    }
+    if (changed) {
+      notifyPageUpdated(attachmentID, pageIndex);
+    }
+  };
+
+  const cleanup = (): void => {
+    if (cancellations.get(id) === cancellation) {
+      cancellations.delete(id);
+    }
+    if (pending.get(id) === completion) {
+      pending.delete(id);
+    }
+    resetTranslatingSegments();
+  };
 
   const accepted = translationQueue.enqueue({
     id,
     attachmentID,
     pageIndex,
-    priority: options.priority ?? "user",
+    priority,
     run: async () => {
+      started = true;
       try {
         const progress = await runPageTranslation(
           attachmentID,
@@ -235,17 +338,25 @@ export function enqueuePageTranslation(
         fail(error);
         throw error;
       } finally {
-        cancellations.delete(id);
-        pending.delete(id);
+        cleanup();
       }
     },
-    cancel: () => cancellation.cancel(),
+    cancel: () => {
+      cancellation.cancel();
+      // If the task was still waiting in the queue and will never enter `run()`,
+      // clean up maps and settle immediately so the page never stays stuck as
+      // "translating" forever.
+      if (!started) {
+        cleanup();
+        settle(currentProgress(attachmentID, pageIndex));
+      }
+    },
   });
   if (!accepted) {
     // Something already holds the id (a running task that is not in `pending`,
     // e.g. a burst of calls before the map was set): report the current state
     // rather than starting a second request for the same page.
-    pending.delete(id);
+    cleanup();
     return Promise.resolve(currentProgress(attachmentID, pageIndex));
   }
   return completion;
@@ -419,15 +530,13 @@ async function runPageTranslation(
       if (!translatable(segment)) {
         continue;
       }
-      if (cachingEnabled) {
-        const neighbors = findSegmentNeighbors(document_, segment);
-        droppedKeys.push(
-          segmentCacheKey(document_, page, segment, {
-            systemPrompt,
-            contextKey: neighbors.cacheDiscriminator,
-          }),
-        );
-      }
+      const neighbors = findSegmentNeighbors(document_, segment);
+      droppedKeys.push(
+        segmentCacheKey(document_, page, segment, {
+          systemPrompt,
+          contextKey: neighbors.cacheDiscriminator,
+        }),
+      );
       segment.status = "pending";
       segment.targetText = null;
       segment.renderText = null;
@@ -529,12 +638,13 @@ async function runPageTranslation(
               `${translationError.code} - ${translationError.message}`,
           );
           // A bad key or an empty balance will fail every remaining request, so
-          // stop the page instead of burning quota on certain failures.
+          // stop the page instead of burning quota on certain failures. Single-
+          // segment `bad_request` stays local so one awkward paragraph does not
+          // abort the rest of the page.
           if (
             translationError.code === "provider_unavailable" ||
             translationError.code === "auth_failed" ||
             translationError.code === "insufficient_balance" ||
-            translationError.code === "bad_request" ||
             translationError.code === "config_missing"
           ) {
             fatal = translationError;
@@ -749,21 +859,27 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     settings.thinkingEnabled ? 4096 : 1024,
     Math.round(Math.max(maskedSource.length, repairedRichSource.length) * 2.5),
   );
-  const response = await dispatcher.translate({
-    sourceText: maskedSource,
-    richSourceText: segment.sourceText,
-    systemPrompt,
-    richSystemPrompt,
-    userPrompt,
-    richUserPrompt,
-    formulaMap,
-    sourceLang: settings.sourceLang,
-    targetLang: settings.targetLang,
-    signal: args.cancellation,
-    // Generous budget so JSON + KaTeX LaTeX expansion (or thinking mode) does
-    // not prematurely hit finish_reason="length".
-    maxOutputTokens: Math.min(8192, baseMaxTokens),
-  });
+  await concurrencyGate.acquire(args.cancellation);
+  let response;
+  try {
+    response = await dispatcher.translate({
+      sourceText: maskedSource,
+      richSourceText: segment.sourceText,
+      systemPrompt,
+      richSystemPrompt,
+      userPrompt,
+      richUserPrompt,
+      formulaMap,
+      sourceLang: settings.sourceLang,
+      targetLang: settings.targetLang,
+      signal: args.cancellation,
+      // Generous budget so JSON + KaTeX LaTeX expansion (or thinking mode) does
+      // not prematurely hit finish_reason="length".
+      maxOutputTokens: Math.min(8192, baseMaxTokens),
+    });
+  } finally {
+    concurrencyGate.release();
+  }
 
   args.cancellation.throwIfCancelled();
   const rich = response.structuredExpected

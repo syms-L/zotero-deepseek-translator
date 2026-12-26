@@ -274,8 +274,48 @@
       preference="translate.auto"
       data-l10n-id="pref-auto-translate"
     />
+    <checkbox
+      id="zotero-prefpane-__addonRef__-translaterefs"
+      preference="translate.translateReferences"
+      data-l10n-id="pref-translate-references"
+    />
+    <checkbox
+      id="zotero-prefpane-__addonRef__-thinking"
+      preference="translate.thinkingEnabled"
+      data-l10n-id="pref-thinking-enabled"
+    />
   </hbox>
   <hbox align="center">
+    <html:label data-l10n-id="pref-source-lang"></html:label>
+    <menulist preference="translate.sourceLang">
+      <menupopup>
+        <menuitem value="auto" data-l10n-id="pref-lang-auto" />
+        <menuitem value="en" label="English" />
+        <menuitem value="zh-CN" label="简体中文" />
+        <menuitem value="ja" label="日本語" />
+        <menuitem value="de" label="Deutsch" />
+        <menuitem value="fr" label="Français" />
+      </menupopup>
+    </menulist>
+    <html:label data-l10n-id="pref-target-lang"></html:label>
+    <menulist preference="translate.targetLang">
+      <menupopup>
+        <menuitem value="zh-CN" label="简体中文 (zh-CN)" />
+        <menuitem value="zh-TW" label="繁體中文 (zh-TW)" />
+        <menuitem value="en-US" label="English (en-US)" />
+        <menuitem value="ja-JP" label="日本語 (ja-JP)" />
+      </menupopup>
+    </menulist>
+  </hbox>
+  <hbox align="center">
+    <html:label data-l10n-id="pref-concurrency"></html:label>
+    <html:input
+      type="number"
+      preference="perf.concurrency"
+      min="1"
+      max="10"
+      style="max-width: 5em"
+    ></html:input>
     <html:label data-l10n-id="pref-prefetch-radius"></html:label>
     <html:input
       type="number"

@@ -110,6 +110,13 @@ pref-provider-youdao-appkey = Youdao app key
 pref-provider-youdao-secret = Youdao app secret
 
 pref-auto-translate = Translate the page when it is opened
+pref-translate-references = Translate references
+pref-thinking-enabled = Enable thinking mode
+pref-source-lang = Source language
+pref-target-lang = Target language
+pref-lang-auto =
+    .label = Auto-detect
+pref-concurrency = Max concurrent requests
 pref-prefetch-radius = Pre-translate pages each side
 pref-cache-enabled = Use the cache
 pref-log-lines = Sidebar log lines

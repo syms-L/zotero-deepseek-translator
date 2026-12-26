@@ -21,6 +21,7 @@ export interface MtProviderOptions {
   /** Minimum spacing between two request starts, in ms (rate limiting). */
   minIntervalMs: number;
   /** Language used by the connection test (a tiny "hello" translation). */
+  probeSourceLang?: string;
   probeTargetLang?: string;
 }
 
@@ -45,6 +46,8 @@ export abstract class MtProvider implements TranslationProvider {
   abstract readonly id: string;
   abstract readonly label: string;
   abstract readonly requiresExternalConfig: boolean;
+  /** Optional hard per-request character cap enforced by the backend. */
+  protected readonly maxChunkChars?: number;
 
   /** Promise chain used to space request starts out (see `acquire`). */
   private gate: Promise<void> = Promise.resolve();
@@ -53,7 +56,10 @@ export abstract class MtProvider implements TranslationProvider {
   constructor(protected readonly options: MtProviderOptions) {}
 
   async translate(request: TranslationRequest): Promise<TranslationResponse> {
-    const chunks = splitIntoChunks(request.sourceText, this.options.chunkChars);
+    const effectiveChunkChars = this.maxChunkChars
+      ? Math.min(this.options.chunkChars, this.maxChunkChars)
+      : this.options.chunkChars;
+    const chunks = splitIntoChunks(request.sourceText, effectiveChunkChars);
     const parts: string[] = [];
     for (const chunk of chunks) {
       request.signal.throwIfCancelled();
@@ -91,7 +97,7 @@ export abstract class MtProvider implements TranslationProvider {
       sourceText: "Hello world",
       systemPrompt: "",
       userPrompt: "",
-      sourceLang: "en",
+      sourceLang: this.options.probeSourceLang ?? "auto",
       targetLang: this.options.probeTargetLang ?? "zh-CN",
       signal: new Cancellation(),
     });

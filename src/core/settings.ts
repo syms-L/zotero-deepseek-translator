@@ -69,6 +69,10 @@ function getBoolean(key: string, fallback: boolean): boolean {
   }
 }
 
+export function isPluginEnabled(): boolean {
+  return getBoolean("enable", true);
+}
+
 export function getTranslationSettings(): TranslationSettings {
   const custom = getString("translate.systemPrompt", "").trim();
   return {

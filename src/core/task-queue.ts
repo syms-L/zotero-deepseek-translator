@@ -135,23 +135,25 @@ export class TranslationQueue {
     predicate: (task: QueueTask) => boolean,
     cancelTasks = true,
   ): number {
-    let cancelled = 0;
+    const removed: QueueTask[] = [];
     const kept: QueueTask[] = [];
     for (const task of this.tasks) {
       if (predicate(task)) {
-        if (cancelTasks) {
-          task.cancel();
-        }
-        cancelled++;
+        removed.push(task);
       } else {
         kept.push(task);
       }
     }
     this.tasks = kept;
-    if (cancelled) {
+    if (cancelTasks) {
+      for (const task of removed) {
+        task.cancel();
+      }
+    }
+    if (removed.length) {
       this.emit();
     }
-    return cancelled;
+    return removed.length;
   }
 
   /**

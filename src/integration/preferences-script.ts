@@ -384,8 +384,48 @@ function buildProviderChecklist(doc: Document, panel: HTMLElement): void {
  * control reflects the new state. Translation caches are intentionally not
  * touched here - they are removed from the cache section in stage 6.
  */
+const RESETTABLE_PREFS = [
+  "enable",
+  "api.baseUrl",
+  "api.model",
+  "translate.provider",
+  "translate.targetLang",
+  "translate.sourceLang",
+  "translate.systemPrompt",
+  "translate.translateReferences",
+  "translate.thinkingEnabled",
+  "translate.reasoningEffort",
+  "translate.auto",
+  "provider.auto.order",
+  "provider.auto.enabled",
+  "provider.google.endpoint",
+  "provider.libretranslate.endpoint",
+  "provider.mtranserver.endpoint",
+  "provider.deeplx.endpoint",
+  "provider.lingva.endpoint",
+  "provider.mymemory.email",
+  "mt.chunkChars",
+  "mt.minIntervalMs",
+  "mt.probeTimeoutMs",
+  "perf.concurrency",
+  "perf.timeoutMs",
+  "perf.maxRetries",
+  "perf.segmentMaxChars",
+  "perf.contextMaxChars",
+  "prefetch.enabled",
+  "prefetch.radius",
+  "cache.enabled",
+  "stats.metric",
+  "stats.target",
+  "ui.logLines",
+  "ui.readerMode",
+  "ui.readerSplit",
+] as const;
+
 function resetToDefaults(win: Window): void {
-  clearPref("enable");
+  for (const key of RESETTABLE_PREFS) {
+    clearPref(key);
+  }
   logger.info(MODULE, "preferences restored to defaults");
 
   new ztoolkit.ProgressWindow(getString("prefs-title"), {

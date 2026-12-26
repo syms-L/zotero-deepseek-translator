@@ -44,6 +44,7 @@ export class CnkiProvider extends MtProvider {
   readonly id = "cnki";
   readonly label = "知网翻译（免费）";
   readonly requiresExternalConfig = false;
+  protected override readonly maxChunkChars = MAX_CHARS;
 
   private token = "";
   private tokenAt = 0;
@@ -56,11 +57,14 @@ export class CnkiProvider extends MtProvider {
     text: string,
     request: TranslationRequest,
   ): Promise<string> {
-    // The service silently truncates longer text; cutting it here keeps the
-    // caller's offsets honest and shows up as a shorter translation.
-    const trimmed = text.slice(0, MAX_CHARS);
+    if (text.length > MAX_CHARS) {
+      throw new TranslationError(
+        "bad_request",
+        `CNKI single chunk exceeds ${MAX_CHARS} characters (${text.length})`,
+      );
+    }
     const token = await this.resolveToken(request);
-    const encrypted = base64UrlEncode(await aesEcbEncrypt(trimmed, TEXT_KEY));
+    const encrypted = base64UrlEncode(await aesEcbEncrypt(text, TEXT_KEY));
     const xhr = await httpRequest({
       method: "POST",
       url: this.cnki.translateEndpoint,

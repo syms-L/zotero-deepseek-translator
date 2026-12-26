@@ -4,7 +4,7 @@ import {
   translateSelection,
   validateSelection,
 } from "../core/selection-translation";
-import { getTranslationSettings } from "../core/settings";
+import { getTranslationSettings, isPluginEnabled } from "../core/settings";
 import { logger } from "../core/logger";
 import { getString } from "../utils/locale";
 import {
@@ -99,6 +99,10 @@ export function refreshReaderToolbarButtons(): void {
 function renderSelectionTranslation(
   event: _ZoteroTypes.Reader.EventParams<"renderTextSelectionPopup">,
 ): void {
+  if (!isPluginEnabled()) {
+    selectionSession.cancel();
+    return;
+  }
   const sourceText = String(event.params.annotation?.text ?? "").trim();
   const maxChars = getTranslationSettings().segmentMaxChars;
   const validation = validateSelection(sourceText, maxChars);
@@ -152,6 +156,9 @@ function renderSelectionTranslation(
 function renderTranslationToolbarButton(
   event: _ZoteroTypes.Reader.EventParams<"renderToolbar">,
 ): void {
+  if (!isPluginEnabled()) {
+    return;
+  }
   const reader = event.reader;
   if (!reader.tabID) {
     return;

@@ -58,9 +58,9 @@ export class BaiduProvider extends MtProvider {
     });
     ensureOk(xhr, this.label);
     const payload = parseJson<BaiduResponse>(xhr, this.label);
-    if (payload.error_code) {
+    if (payload.error_code && payload.error_code !== "52000") {
       throw new TranslationError(
-        "bad_request",
+        classifyBaiduError(payload.error_code),
         `百度翻译 ${payload.error_code}: ${payload.error_msg ?? ""}`,
       );
     }
@@ -75,6 +75,27 @@ export class BaiduProvider extends MtProvider {
       );
     }
     return translated;
+  }
+}
+
+/** Maps Baidu Translate business error codes to typed TranslationError codes. */
+function classifyBaiduError(
+  code: string,
+): "auth_failed" | "insufficient_balance" | "rate_limited" | "bad_request" {
+  switch (code) {
+    case "52001":
+    case "52002":
+    case "52003":
+    case "54001":
+    case "90107":
+      return "auth_failed";
+    case "54004":
+      return "insufficient_balance";
+    case "54003":
+    case "54005":
+      return "rate_limited";
+    default:
+      return "bad_request";
   }
 }
 

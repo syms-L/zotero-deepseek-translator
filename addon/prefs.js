@@ -25,7 +25,7 @@ pref("translate.reasoningEffort", "high");
 // cheapest one.
 pref(
   "provider.auto.order",
-  "google,bing,deeplx,mymemory,mtranserver,libretranslate,deepseek",
+  "google,bing,lingva,youdao,huoshan,haici,cnki,iciba,deeplx,mymemory,mtranserver,libretranslate,deepseek,deeplapi,microsoft,googleapi,baidu,youdaoapi",
 );
 pref("provider.google.endpoint", "https://translate.googleapis.com");
 pref("provider.libretranslate.endpoint", "http://localhost:5000");

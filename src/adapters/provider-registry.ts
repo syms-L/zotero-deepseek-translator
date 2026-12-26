@@ -277,6 +277,7 @@ async function buildProviderById(
     maxRetries: settings.maxRetries,
     chunkChars: settings.mtChunkChars,
     minIntervalMs: settings.mtMinIntervalMs,
+    probeSourceLang: settings.sourceLang,
     probeTargetLang: settings.targetLang,
   };
 
@@ -339,6 +340,7 @@ async function buildProviderById(
         ...base,
         tokenEndpoint: endpoints.cnkiToken,
         translateEndpoint: endpoints.cnkiTranslate,
+        chunkChars: Math.min(800, settings.mtChunkChars),
         minIntervalMs: Math.max(settings.mtMinIntervalMs, CN_MT_FLOOR_MS),
       });
     case "iciba":

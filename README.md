@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Zotero 10" src="https://img.shields.io/badge/Zotero-10.0.x-cc2936?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.20-2563eb?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.21-2563eb?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT%20%2B%20Anti--Claude-16a34a?style=flat-square">
 </p>
 
@@ -27,13 +27,16 @@
 ## 核心特性
 
 ### 1. 原生阅读器混合双栏 & 沉浸式嵌字
+
 - **无缝嵌入 Zotero 10 原生阅读器**：保留 Zotero 原生高亮、批注、选区翻译、主题色（浅色/深色/护眼）与缩放体验，右侧实时同步对照译文，并支持一键切换“仅译文”全屏阅读。
 - **背景颜色自动采样**：自动采样摘要灰底、侧边卡片（如 `BOX 1`）、斑马纹行底色和深色主题背景，消除生硬白补丁，文字融入原纸面。
 - **中文印刷级排版**：柔和深炭黑墨色、两端对齐、动态行距舒展与 2D 避障重排，保持左右原位对齐且互不重叠。
 - **可选择、可复制译文**：译文层与原文层均支持直接划词选择与复制，也支持划词即时翻译。
 
 ### 2. 跨期刊版面识别与精准保护
+
 经过 Wiley、IEEE Transactions、Nature / Nature Communications / npj、Science Advances、PLOS ONE、eLife、ACL、CVPR、JMLR、arXiv 等多领域期刊实测打磨：
+
 - **多栏与非对称版面**：基于真实栏缝走廊识别单栏、对称双栏、非对称窄侧栏（如 PLOS ONE / Wiley 封面）与三栏版面，自动处理错位基线卡片（`BOX 1`）与 IEEE 首字下沉（Drop Cap）。
 - **图注与复杂矢量图保护**：兼容宽字距大写标签（如 `F I G U R E 2`、`TA B L E 1`、`K E Y W O R D S`），准确分离并排双栏图注（如 `Fig. 5` / `Fig. 6`），完整保护多子图纯矢量科学图表不被误删或误翻。
 - **表格智能处理**：自动识别并完整保护多列网格表与分格着色斑马表（如 3 列对比表），对单列斑马列表逐行独立翻译并对齐原条纹。
@@ -41,13 +44,16 @@
 - **页眉页脚与参考文献策略**：自动忽略孤立期刊页眉、页码与出版商下载声明；默认保留参考文献原文（可在设置中开启翻译），并在附录/补充材料恢复正常翻译。
 
 ### 3. 流畅交互与智能队列调度
+
 - **丝滑滚动体验**：采用微缩采样 Canvas 消除主线程 GPU 回读卡顿，配合翻页渲染轻防抖与双向滚动回声抑制，快速翻页和长文滚动顺滑流畅。
 - **翻页即时抢占与防抖**：从中间页快速滚回第 1 页时，自动取消已滚离视口的旧页面自动翻译任务并立即释放并发槽位（已译段落实时落盘缓存不丢失），目标页零阻塞立刻开译。
 - **持久缓存与续段上下文**：按附件字节哈希、模型、提示词和分段版本持久化缓存；自动携带文档主题与跨栏/跨页邻段上下文，保证全文术语与指代连贯。
 - **手动区块编辑纠错**：工作区“编辑”模式支持一键将漏译区块标为正文，或将任意已译区块切换回原文对照。
 
 ### 4. 多翻译引擎支持
-默认推荐使用 **DeepSeek API**（支持 `deepseek-chat` 与思考模式、结构化 JSON 输出与自动重试），同时内置 **18 个翻译来源适配器**：
+
+默认推荐使用 **DeepSeek API**（默认模型 `deepseek-flash`，支持 `deepseek-v4-pro` 及其他兼容模型、思考模式、结构化 JSON 输出与自动重试），同时内置 **18 个翻译来源适配器**：
+
 - **大模型**：DeepSeek
 - **免费在线服务**：Google、Bing、Lingva、有道、火山、海词、知网、金山词霸、DeepL/DeepLX、MyMemory
 - **本地部署**：MTranServer、LibreTranslate
@@ -70,6 +76,7 @@
 ## 本地开发与构建
 
 ### 环境要求
+
 - Node.js 20+（推荐 Node 24）
 - Zotero 10.0.x（用于运行内置 Mocha 集成测试）
 
@@ -114,5 +121,6 @@ npm test
 本项目采用 **MIT License with Anti-Claude Restriction**（MIT 许可证附加拒绝 Claude / Anthropic 使用限制条款），详见 [LICENSE](LICENSE)。
 
 简而言之：
+
 - 你可以自由地使用、复制、修改、合并、发布、分发、再许可或商用本软件；
 - **附加限制**：严禁 **Anthropic, PBC** 及其关联实体，以及任何 **Claude** 系列模型、API、编程助手或服务（包括但不限于 Claude、Claude Code 及其衍生产品）对本仓库代码、文档及产物进行访问、抓取、读取、使用、训练、评估或分发。

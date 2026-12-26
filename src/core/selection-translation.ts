@@ -2,7 +2,11 @@ import { createDispatcher } from "../adapters/dispatcher";
 import { Cancellation } from "../adapters/translation-provider";
 import type { CancellationSignal } from "../adapters/translation-provider";
 import { buildSystemPrompt, buildUserPrompt } from "./prompt";
-import { getTranslationSettings, targetLanguageName } from "./settings";
+import {
+  getTranslationSettings,
+  isPluginEnabled,
+  targetLanguageName,
+} from "./settings";
 import {
   protectSymbolSpans,
   restoreSymbolSpans,
@@ -39,6 +43,9 @@ export async function translateSelection(
   sourceText: string,
   signal: CancellationSignal,
 ): Promise<SelectionTranslationResult> {
+  if (!isPluginEnabled()) {
+    throw new Error("DeepSeek Academic Translator is disabled in preferences");
+  }
   const normalized = sourceText.replace(/\s+/g, " ").trim();
   if (!normalized) {
     throw new Error("The selection is empty");

@@ -270,7 +270,16 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
     rawTarget.trim().startsWith("{") &&
     rawTarget.trim().endsWith("}")
   ) {
-    return { valid: false, reason: "the response is a JSON object" };
+    // Only reject genuine JSON objects (not mathematical set notation such as
+    // `{x \in \mathbb{R} : x > 0}` which also starts with `{` and ends with `}`).
+    try {
+      const parsed: unknown = JSON.parse(rawTarget.trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { valid: false, reason: "the response is a JSON object" };
+      }
+    } catch {
+      /* not valid JSON — allow normal text/math brace expressions through */
+    }
   }
 
   const sourceLower = source.toLowerCase();
@@ -452,10 +461,14 @@ function proseSentences(text: string): number {
  * is too short to judge.
  */
 function repetitionRatio(text: string): number | null {
+  // Split on both Western (`.!?`) and CJK (`。！？`) sentence terminators
+  // without requiring whitespace after CJK punctuation.
   const sentences = text
-    .split(/(?<=[.!?。！？])\s+/)
+    .split(/[.!?。！？]+/)
     .map((sentence) => sentence.trim().toLowerCase())
-    .filter((sentence) => sentence.length >= 12);
+    .filter((sentence) =>
+      CJK.test(sentence) ? sentence.length >= 6 : sentence.length >= 12,
+    );
   if (sentences.length < 3) {
     return null;
   }
