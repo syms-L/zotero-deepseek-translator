@@ -306,6 +306,34 @@ export function createWorkspaceView(
   });
   const continuousSlots: ContinuousPageSlot[] = [];
   let continuousLayoutGeneration = 0;
+  let cachedSlotTops: number[] = [];
+  let cachedLastStride = 852;
+  let continuousWindowTimer: ReturnType<typeof setTimeout> | null = null;
+  let targetScrollSyncFrame: number | null = null;
+  let pendingTargetScrollPos: WorkspaceScrollPosition | null = null;
+
+  function refreshContinuousGeometryCache(): void {
+    if (!continuousSlots.length) {
+      cachedSlotTops = [];
+      cachedLastStride = 852;
+      return;
+    }
+    cachedSlotTops = continuousSlots.map((slot) => slot.host.offsetTop);
+    const last = continuousSlots[continuousSlots.length - 1];
+    cachedLastStride = Math.max(1, last.host.offsetHeight + CONTINUOUS_GAP_PX);
+  }
+
+  function scheduleContinuousWindowSync(centerIndex: number): void {
+    if (continuousWindowTimer !== null) {
+      clearTimeout(continuousWindowTimer);
+    }
+    continuousWindowTimer = setTimeout(() => {
+      continuousWindowTimer = null;
+      if (!destroyed) {
+        syncContinuousWindow(centerIndex);
+      }
+    }, 110);
+  }
   let sourceZoom = 1;
   let targetZoom = 1;
   let lastTranslatedScale = 0;
@@ -405,6 +433,7 @@ export function createWorkspaceView(
           flex: "0 0 auto",
           boxShadow: "0 1px 4px rgba(0, 0, 0, 0.12)",
         });
+        host.style.setProperty("contain", "layout style");
         continuousSlots.push({
           index: i,
           host,
@@ -442,6 +471,7 @@ export function createWorkspaceView(
     if (!elements.targetBody.contains(targetStack)) {
       elements.targetBody.replaceChildren(targetStack);
     }
+    refreshContinuousGeometryCache();
     return true;
   }
 
@@ -582,10 +612,14 @@ export function createWorkspaceView(
       canvasCssHeight,
       Math.round(page.height * scale),
     );
+    const prevMinHeight = slot.host.style.minHeight;
     if (richBottom > baseHeight + 4) {
       slot.host.style.minHeight = `${Math.ceil(richBottom + 8)}px`;
     } else {
       slot.host.style.minHeight = `${Math.round(baseHeight)}px`;
+    }
+    if (slot.host.style.minHeight !== prevMinHeight) {
+      refreshContinuousGeometryCache();
     }
     if (slot.index === pageIndex) {
       lastTranslatedScale = scale;
@@ -693,13 +727,13 @@ export function createWorkspaceView(
     if (!continuousSlots.length) {
       return readScrollPosition(elements.targetBody);
     }
-    const pageTops = continuousSlots.map((slot) => slot.host.offsetTop);
-    const last = continuousSlots[continuousSlots.length - 1];
-    const lastStride = Math.max(1, last.host.offsetHeight + CONTINUOUS_GAP_PX);
+    if (cachedSlotTops.length !== continuousSlots.length) {
+      refreshContinuousGeometryCache();
+    }
     const coord = computeContinuousPageCoordinate(
       elements.targetBody.scrollTop,
-      pageTops,
-      lastStride,
+      cachedSlotTops,
+      cachedLastStride,
     );
     return {
       pageIndex: coord.pageIndex,
@@ -724,14 +758,17 @@ export function createWorkspaceView(
       0,
       Math.min(continuousSlots.length - 1, Math.floor(targetPage)),
     );
-    const slot = continuousSlots[clampedPage];
-    const nextSlot = continuousSlots[clampedPage + 1];
+    if (cachedSlotTops.length !== continuousSlots.length) {
+      refreshContinuousGeometryCache();
+    }
+    const slotTop = cachedSlotTops[clampedPage] ?? 0;
+    const nextTop = cachedSlotTops[clampedPage + 1];
     const stride =
-      nextSlot && nextSlot.host.offsetTop > slot.host.offsetTop
-        ? nextSlot.host.offsetTop - slot.host.offsetTop
-        : Math.max(1, slot.host.offsetHeight + CONTINUOUS_GAP_PX);
+      typeof nextTop === "number" && nextTop > slotTop
+        ? nextTop - slotTop
+        : cachedLastStride;
     const clampedOffset = Math.min(0.999, Math.max(0, pageOffsetRatio));
-    const targetTop = slot.host.offsetTop + clampedOffset * stride;
+    const targetTop = slotTop + clampedOffset * stride;
     const maxLeft = Math.max(
       0,
       elements.targetBody.scrollWidth - elements.targetBody.clientWidth,
@@ -746,7 +783,7 @@ export function createWorkspaceView(
       updateToolbar();
       updateTranslateButton();
       updateProgress();
-      syncContinuousWindow(pageIndex);
+      scheduleContinuousWindowSync(pageIndex);
       scheduleBackgroundTranslation();
     }
   }
@@ -2616,10 +2653,28 @@ export function createWorkspaceView(
         updateToolbar();
         updateTranslateButton();
         updateProgress();
-        syncContinuousWindow(pageIndex);
+        // Debounce heavy pdf.js rasterization while scrolling so the main
+        // thread stays completely free for silky 60fps compositor scrolling.
+        scheduleContinuousWindowSync(pageIndex);
         scheduleBackgroundTranslation();
       }
-      options.onTranslationScroll?.(pos);
+      pendingTargetScrollPos = pos;
+      if (targetScrollSyncFrame === null) {
+        const win = doc.defaultView;
+        if (win?.requestAnimationFrame) {
+          targetScrollSyncFrame = win.requestAnimationFrame(() => {
+            targetScrollSyncFrame = null;
+            const latest = pendingTargetScrollPos;
+            pendingTargetScrollPos = null;
+            if (!destroyed && latest) {
+              options.onTranslationScroll?.(latest);
+            }
+          });
+        } else {
+          pendingTargetScrollPos = null;
+          options.onTranslationScroll?.(pos);
+        }
+      }
       return;
     }
     options.onTranslationScroll?.(readScrollPosition(elements.targetBody));
@@ -2838,6 +2893,14 @@ export function createWorkspaceView(
       if (translatedPageTimer !== null) {
         clearTimeout(translatedPageTimer);
         translatedPageTimer = null;
+      }
+      if (continuousWindowTimer !== null) {
+        clearTimeout(continuousWindowTimer);
+        continuousWindowTimer = null;
+      }
+      if (targetScrollSyncFrame !== null) {
+        doc.defaultView?.cancelAnimationFrame(targetScrollSyncFrame);
+        targetScrollSyncFrame = null;
       }
       for (const slot of continuousSlots) {
         unmountContinuousSlot(slot);
@@ -3488,7 +3551,7 @@ export function renderRichTranslationLayer(
         '"PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif',
       fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
       fontWeight: segment.bold ? "700" : "400",
-      lineHeight: "1.44",
+      lineHeight: "1.48",
       textAlign: isMultiLineBody ? "justify" : "left",
       overflowWrap: "break-word",
       wordBreak: "normal",
@@ -3543,7 +3606,7 @@ function fitRichBlock(
 ): void {
   const targetHeight = Math.max(8, segment.rect.height * scale);
   const baseFont = Math.max(6, segment.fontSize * scale);
-  const oneLineHeight = baseFont * 1.44 + 2;
+  const oneLineHeight = baseFont * 1.48 + 2;
   const fitHeight =
     availableHeight === undefined
       ? Math.max(targetHeight, oneLineHeight)
@@ -3551,54 +3614,35 @@ function fitRichBlock(
   const fitTolerance = availableHeight === undefined ? 1.02 : 1;
 
   let measuredHeight = block.getBoundingClientRect().height;
-  // Chinese is ~30% denser than English. When a multi-line body or boxed
-  // paragraph leaves noticeable vertical emptiness inside its original frame
-  // (e.g. BOX 1 or tall columns), gently expand leading (and optionally nudge
-  // font size slightly) while strictly staying inside `fitHeight`.
+  // Keep line-height uniform across paragraphs on the same page (1.48–1.58)
+  // rather than stretching sparse blocks to 1.72 or nudging font sizes unevenly.
   if (
     !segment.bold &&
     measuredHeight > oneLineHeight * 1.8 &&
-    measuredHeight < fitHeight * 0.88 &&
-    targetHeight >= baseFont * 4
+    measuredHeight < fitHeight * 0.84 &&
+    targetHeight >= baseFont * 4.5
   ) {
     const ratio = fitHeight / Math.max(1, measuredHeight);
     const expandedLeading = Math.min(
-      1.72,
-      Math.max(1.44, 1.44 * Math.min(ratio, 1.2)),
+      1.58,
+      Math.max(1.48, 1.48 * Math.min(ratio, 1.07)),
     );
     block.style.lineHeight = expandedLeading.toFixed(2);
     measuredHeight = block.getBoundingClientRect().height;
     if (measuredHeight > fitHeight * fitTolerance) {
-      block.style.lineHeight = "1.52";
+      block.style.lineHeight = "1.48";
       measuredHeight = block.getBoundingClientRect().height;
-      if (measuredHeight > fitHeight * fitTolerance) {
-        block.style.lineHeight = "1.44";
-        measuredHeight = block.getBoundingClientRect().height;
-      }
-    } else if (measuredHeight < fitHeight * 0.82) {
-      // Still plenty of room in the box: a subtle 6% font nudge improves
-      // visual balance without looking oversized relative to neighbours.
-      const nudgedFont = baseFont * 1.06;
-      block.style.fontSize = `${nudgedFont.toFixed(2)}px`;
-      measuredHeight = block.getBoundingClientRect().height;
-      if (measuredHeight > fitHeight * fitTolerance) {
-        block.style.fontSize = `${baseFont.toFixed(2)}px`;
-        measuredHeight = block.getBoundingClientRect().height;
-      }
     }
   }
 
-  // Tighten line-height gently before shrinking font size so CJK prose stays
-  // legible in dense academic layouts. For compact single-line labels sitting
-  // directly above a fixed untranslated region (e.g. "Correspondence" above an
-  // email address), tighten down to 1.05 so the label stays above its target
-  // instead of being pushed below it.
+  // Tighten line-height gently before shrinking font size so CJK prose and
+  // inline KaTeX formulas keep breathing room without lines colliding.
   if (measuredHeight > fitHeight * fitTolerance) {
-    block.style.lineHeight = "1.30";
+    block.style.lineHeight = "1.40";
     measuredHeight = block.getBoundingClientRect().height;
   }
   if (measuredHeight > fitHeight * fitTolerance) {
-    block.style.lineHeight = "1.20";
+    block.style.lineHeight = "1.32";
     measuredHeight = block.getBoundingClientRect().height;
   }
   if (
@@ -3606,7 +3650,7 @@ function fitRichBlock(
     targetHeight <= baseFont * 1.8 &&
     measuredHeight > fitHeight * fitTolerance
   ) {
-    block.style.lineHeight = "1.05";
+    block.style.lineHeight = "1.10";
     measuredHeight = block.getBoundingClientRect().height;
   }
 
@@ -3813,6 +3857,7 @@ export function appendRichText(
       const wrapper = createHtmlElement(doc, "span", {
         className: "dsat-ws-katex",
       });
+      wrapper.style.lineHeight = "1";
       wrapper.innerHTML = html;
       root.append(wrapper);
     } else {

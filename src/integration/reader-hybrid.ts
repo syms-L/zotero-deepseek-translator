@@ -332,44 +332,58 @@ async function attachHybridPane(
     let lastNativeScale = readNativeScale(reader);
     let translationView: WorkspaceView | null = null;
     let suppressReaderEcho = false;
+    let suppressReaderEchoTimer: ReturnType<typeof setTimeout> | null = null;
     let nativeSyncSerial = 0;
-    let nativeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let nativeSyncFrame: number | null = null;
+    let nativeSyncUsesRAF = false;
     let pendingNativePosition: {
       pageIndex: number;
       position: WorkspaceScrollPosition;
     } | null = null;
-    const scheduleNativeSync = (): void => {
-      if (nativeSyncTimer !== null) {
+    const armSuppressReaderEcho = (ms: number): void => {
+      suppressReaderEcho = true;
+      if (suppressReaderEchoTimer !== null) {
+        clearTimeout(suppressReaderEchoTimer);
+      }
+      suppressReaderEchoTimer = setTimeout(() => {
+        suppressReaderEchoTimer = null;
+        suppressReaderEcho = false;
+      }, ms);
+    };
+    const flushNativeSync = (): void => {
+      nativeSyncFrame = null;
+      const pending = pendingNativePosition;
+      pendingNativePosition = null;
+      if (!pending || onlyTranslation) {
         return;
       }
-      nativeSyncTimer = setTimeout(() => {
-        nativeSyncTimer = null;
-        const pending = pendingNativePosition;
-        pendingNativePosition = null;
-        if (!pending || onlyTranslation) {
-          return;
-        }
-        const serial = ++nativeSyncSerial;
-        suppressReaderEcho = true;
-        void setNativeReaderPosition(
-          reader,
-          pending.pageIndex,
-          pending.position,
-        )
-          .catch((error: unknown) => {
-            logger.debug(
-              MODULE,
-              `could not follow translated scroll position: ${errorMessage(error)}`,
-            );
-          })
-          .finally(() => {
-            setTimeout(() => {
-              if (nativeSyncSerial === serial) {
-                suppressReaderEcho = false;
-              }
-            }, 90);
-          });
-      }, 16);
+      const serial = ++nativeSyncSerial;
+      armSuppressReaderEcho(160);
+      void setNativeReaderPosition(reader, pending.pageIndex, pending.position)
+        .catch((error: unknown) => {
+          logger.debug(
+            MODULE,
+            `could not follow translated scroll position: ${errorMessage(error)}`,
+          );
+        })
+        .finally(() => {
+          if (nativeSyncSerial === serial) {
+            armSuppressReaderEcho(140);
+          }
+        });
+    };
+    const scheduleNativeSync = (): void => {
+      if (nativeSyncFrame !== null) {
+        return;
+      }
+      const win = paneDocument.defaultView;
+      if (win?.requestAnimationFrame) {
+        nativeSyncUsesRAF = true;
+        nativeSyncFrame = win.requestAnimationFrame(flushNativeSync);
+      } else {
+        nativeSyncUsesRAF = false;
+        nativeSyncFrame = setTimeout(flushNativeSync, 16) as unknown as number;
+      }
     };
     const toggleNativeReader = (): boolean => {
       onlyTranslation = !onlyTranslation;
@@ -540,8 +554,17 @@ async function attachHybridPane(
     const rollbackView = rollback;
     rollback = (): void => {
       pageObserver.destroy();
-      if (nativeSyncTimer !== null) {
-        clearTimeout(nativeSyncTimer);
+      if (nativeSyncFrame !== null) {
+        if (nativeSyncUsesRAF) {
+          paneDocument.defaultView?.cancelAnimationFrame(nativeSyncFrame);
+        } else {
+          clearTimeout(nativeSyncFrame);
+        }
+        nativeSyncFrame = null;
+      }
+      if (suppressReaderEchoTimer !== null) {
+        clearTimeout(suppressReaderEchoTimer);
+        suppressReaderEchoTimer = null;
       }
       rollbackView();
     };

@@ -109,7 +109,9 @@ pref-provider-baidu-key = 百度密钥
 pref-provider-youdao-appkey = 有道应用 ID
 pref-provider-youdao-secret = 有道应用密钥
 
+pref-provider-advanced-summary = 第三方 / 自托管翻译服务配置（可选）
 pref-auto-translate = 打开页面时自动翻译
+pref-prefetch-enabled = 自动预翻译相邻页面
 pref-translate-references = 翻译参考文献
 pref-thinking-enabled = 启用深度思考模式
 pref-source-lang = 源语言

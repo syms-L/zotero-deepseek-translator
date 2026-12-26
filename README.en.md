@@ -10,7 +10,7 @@
 
 <p align="center">
   <img alt="Zotero 10" src="https://img.shields.io/badge/Zotero-10.0.x-cc2936?style=flat-square">
-  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.23-2563eb?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.24-2563eb?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/License-MIT%20%2B%20Anti--Claude-16a34a?style=flat-square">
 </p>
 

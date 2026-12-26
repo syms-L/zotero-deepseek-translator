@@ -75,7 +75,10 @@ reader-selection-too-long = The selection is too long. Shorten it to { $count } 
 reader-selection-failed = Selection translation failed:
 
 # Item pane (common actions and statistics)
-item-prefetch-toggle = Pre-translate
+item-open-preferences = Plugin settings
+item-auto-translate-toggle = Auto-translate page
+item-prefetch-toggle = Pre-translate neighbors
+item-translate-references-toggle = Translate references
 item-test-sources = Test sources
 item-test-summary = { $ok } available, { $fail } unavailable:
 item-test-status-ok = OK

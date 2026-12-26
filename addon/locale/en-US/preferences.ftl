@@ -109,7 +109,9 @@ pref-provider-baidu-key = Baidu key
 pref-provider-youdao-appkey = Youdao app key
 pref-provider-youdao-secret = Youdao app secret
 
+pref-provider-advanced-summary = Third-party & self-hosted provider credentials (optional)
 pref-auto-translate = Translate the page when it is opened
+pref-prefetch-enabled = Pre-translate neighboring pages
 pref-translate-references = Translate references
 pref-thinking-enabled = Enable thinking mode
 pref-source-lang = Source language

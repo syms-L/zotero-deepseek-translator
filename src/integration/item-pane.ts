@@ -593,37 +593,91 @@ function renderSection(props: SectionHookArgs): void {
     });
     actions.append(openButton);
   }
-  /**
-   * Pre-translation switch (the environment report stays in the preferences
-   * pane). A checkbox binds straight to the preference, so the workspace and
-   * this toggle always agree.
-   */
-  const prefetchToggle = createHtmlElement(doc, "input", {
-    attrs: { type: "checkbox" },
+  const prefsButton = createHtmlElement(doc, "button", {
+    id: `${PANE_ID}-prefs`,
+    text: getString("item-open-preferences"),
+    attrs: { type: "button" },
   });
-  prefetchToggle.checked = getTranslationSettings().prefetchEnabled;
-  prefetchToggle.addEventListener("change", () => {
-    Zotero.Prefs.set(
-      `${config.prefsPrefix}.prefetch.enabled`,
-      prefetchToggle.checked,
-      true,
-    );
-    logger.info(
-      MODULE,
-      `auto prefetch ${prefetchToggle.checked ? "enabled" : "disabled"}`,
-    );
+  prefsButton.addEventListener("click", () => {
+    const win = doc.defaultView as unknown as {
+      Zotero?: {
+        Utilities?: {
+          Internal?: { openPreferences?: (paneID?: string) => void };
+        };
+      };
+      openPreferences?: (paneID?: string) => void;
+    } | null;
+    try {
+      if (win?.Zotero?.Utilities?.Internal?.openPreferences) {
+        win.Zotero.Utilities.Internal.openPreferences(config.addonID);
+      } else if (win?.openPreferences) {
+        win.openPreferences(config.addonID);
+      } else {
+        (
+          Zotero as unknown as {
+            Utilities?: {
+              Internal?: { openPreferences?: (paneID?: string) => void };
+            };
+          }
+        ).Utilities?.Internal?.openPreferences?.(config.addonID);
+      }
+    } catch (error) {
+      logger.warn(
+        MODULE,
+        `could not open plugin preferences: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   });
-  const prefetchLabel = createHtmlElement(doc, "label", {
-    className: "dsat-prefetch-toggle",
-  });
-  prefetchLabel.append(
-    prefetchToggle,
-    createHtmlElement(doc, "span", {
-      text: getString("item-prefetch-toggle"),
-    }),
-  );
-  actions.append(prefetchLabel);
+  actions.append(prefsButton);
   root.append(actions);
+
+  /**
+   * Everyday reading switches kept in sync with the plugin's Preferences pane.
+   */
+  const toggles = createHtmlElement(doc, "div", {
+    className: "dsat-quick-toggles",
+  });
+  const settings = getTranslationSettings();
+  const addQuickToggle = (
+    prefKey: string,
+    checked: boolean,
+    labelText: string,
+  ): void => {
+    const input = createHtmlElement(doc, "input", {
+      attrs: { type: "checkbox" },
+    });
+    input.checked = checked;
+    input.addEventListener("change", () => {
+      Zotero.Prefs.set(`${config.prefsPrefix}.${prefKey}`, input.checked, true);
+      logger.info(
+        MODULE,
+        `${prefKey} ${input.checked ? "enabled" : "disabled"}`,
+      );
+    });
+    const label = createHtmlElement(doc, "label", {
+      className: "dsat-toggle-row",
+    });
+    label.append(input, createHtmlElement(doc, "span", { text: labelText }));
+    toggles.append(label);
+  };
+  addQuickToggle(
+    "translate.auto",
+    settings.autoTranslatePage,
+    getString("item-auto-translate-toggle"),
+  );
+  addQuickToggle(
+    "prefetch.enabled",
+    settings.prefetchEnabled,
+    getString("item-prefetch-toggle"),
+  );
+  addQuickToggle(
+    "translate.translateReferences",
+    settings.translateReferences,
+    getString("item-translate-references-toggle"),
+  );
+  root.append(toggles);
 
   renderCommonActions(doc, root, context.attachment?.id);
   renderLogStrip(doc, root, context.attachment?.id);

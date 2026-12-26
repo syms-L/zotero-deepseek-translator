@@ -98,6 +98,45 @@ html.dsat-reader-theme-root[data-color-scheme="dark"] {
   margin-top: 2px;
 }
 
+.dsat-section .dsat-quick-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0 2px;
+}
+
+.dsat-section .dsat-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.dsat-ws-rich-block .dsat-ws-katex {
+  display: inline-block;
+  line-height: 1;
+  vertical-align: baseline;
+}
+
+.dsat-ws-rich-block .dsat-ws-katex .katex {
+  font-size: 1.02em;
+  line-height: 1;
+}
+
+.dsat-pref-details {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--fill-quinary, rgba(128, 128, 128, 0.25));
+  border-radius: 6px;
+}
+
+.dsat-pref-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+  margin-bottom: 4px;
+}
+
 /*
  * Common actions row (stage 4): source choice, source test, usage and cache.
  * The rows are laid out horizontally and wrap, because the item pane's width is

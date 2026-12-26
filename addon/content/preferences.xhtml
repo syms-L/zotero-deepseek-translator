@@ -161,110 +161,115 @@
     id="zotero-prefpane-__addonRef__-providerstatus"
     class="pref-description"
   ></description>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-libre-endpoint"></html:label>
-    <html:input
-      type="text"
-      preference="provider.libretranslate.endpoint"
-      style="min-width: 20em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-mtranserver-endpoint"></html:label>
-    <html:input
-      type="text"
-      preference="provider.mtranserver.endpoint"
-      style="min-width: 20em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-deeplx-endpoint"></html:label>
-    <html:input
-      type="text"
-      preference="provider.deeplx.endpoint"
-      style="min-width: 20em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-deepl-key"></html:label>
-    <html:input
-      type="password"
-      preference="provider.deepl.key"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-microsoft-key"></html:label>
-    <html:input
-      type="password"
-      preference="provider.microsoft.key"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-microsoft-region"></html:label>
-    <html:input
-      type="password"
-      preference="provider.microsoft.region"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-google-key"></html:label>
-    <html:input
-      type="password"
-      preference="provider.google.key"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-baidu-appid"></html:label>
-    <html:input
-      type="password"
-      preference="provider.baidu.appid"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-baidu-key"></html:label>
-    <html:input
-      type="password"
-      preference="provider.baidu.key"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-youdao-appkey"></html:label>
-    <html:input
-      type="password"
-      preference="provider.youdaoapi.appkey"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-youdao-secret"></html:label>
-    <html:input
-      type="password"
-      preference="provider.youdaoapi.secret"
-      style="min-width: 18em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-lingva-endpoint"></html:label>
-    <html:input
-      type="text"
-      preference="provider.lingva.endpoint"
-      style="min-width: 20em"
-    ></html:input>
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-mymemory-email"></html:label>
-    <html:input
-      type="text"
-      preference="provider.mymemory.email"
-      style="min-width: 20em"
-    ></html:input>
-  </hbox>
+  <html:details class="dsat-pref-details">
+    <html:summary data-l10n-id="pref-provider-advanced-summary"></html:summary>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-libre-endpoint"></html:label>
+      <html:input
+        type="text"
+        preference="provider.libretranslate.endpoint"
+        style="min-width: 20em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label
+        data-l10n-id="pref-provider-mtranserver-endpoint"
+      ></html:label>
+      <html:input
+        type="text"
+        preference="provider.mtranserver.endpoint"
+        style="min-width: 20em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-deeplx-endpoint"></html:label>
+      <html:input
+        type="text"
+        preference="provider.deeplx.endpoint"
+        style="min-width: 20em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-deepl-key"></html:label>
+      <html:input
+        type="password"
+        preference="provider.deepl.key"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-microsoft-key"></html:label>
+      <html:input
+        type="password"
+        preference="provider.microsoft.key"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-microsoft-region"></html:label>
+      <html:input
+        type="password"
+        preference="provider.microsoft.region"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-google-key"></html:label>
+      <html:input
+        type="password"
+        preference="provider.google.key"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-baidu-appid"></html:label>
+      <html:input
+        type="password"
+        preference="provider.baidu.appid"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-baidu-key"></html:label>
+      <html:input
+        type="password"
+        preference="provider.baidu.key"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-youdao-appkey"></html:label>
+      <html:input
+        type="password"
+        preference="provider.youdaoapi.appkey"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-youdao-secret"></html:label>
+      <html:input
+        type="password"
+        preference="provider.youdaoapi.secret"
+        style="min-width: 18em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-lingva-endpoint"></html:label>
+      <html:input
+        type="text"
+        preference="provider.lingva.endpoint"
+        style="min-width: 20em"
+      ></html:input>
+    </hbox>
+    <hbox align="center">
+      <html:label data-l10n-id="pref-provider-mymemory-email"></html:label>
+      <html:input
+        type="text"
+        preference="provider.mymemory.email"
+        style="min-width: 20em"
+      ></html:input>
+    </hbox>
+  </html:details>
 </groupbox>
 <groupbox>
   <label><html:h2 data-l10n-id="pref-maintenance-header"></html:h2></label>
@@ -273,6 +278,11 @@
       id="zotero-prefpane-__addonRef__-autotranslate"
       preference="translate.auto"
       data-l10n-id="pref-auto-translate"
+    />
+    <checkbox
+      id="zotero-prefpane-__addonRef__-prefetchenabled"
+      preference="prefetch.enabled"
+      data-l10n-id="pref-prefetch-enabled"
     />
     <checkbox
       id="zotero-prefpane-__addonRef__-translaterefs"

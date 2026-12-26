@@ -75,7 +75,10 @@ reader-selection-too-long = 所选文本过长，请缩短到 { $count } 个字�
 reader-selection-failed = 划词翻译失败：
 
 # 条目侧栏（常用功能与统计）
-item-prefetch-toggle = 自动预翻译
+item-open-preferences = 插件设置
+item-auto-translate-toggle = 自动翻译当前页
+item-prefetch-toggle = 自动预翻译相邻页
+item-translate-references-toggle = 翻译参考文献
 item-test-sources = 测试来源
 item-test-summary = { $ok } 个可用，{ $fail } 个不可用：
 item-test-status-ok = 可用
