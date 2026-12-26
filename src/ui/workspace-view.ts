@@ -3207,7 +3207,7 @@ function buildSkeleton(
   );
   exportButton.addEventListener("click", () => {
     const currentDoc = getDocument(attachmentID);
-    const win = doc.defaultView ?? Zotero.getMainWindow();
+    const win = Zotero.getMainWindow() ?? doc.defaultView;
     if (!currentDoc || !win) {
       status.textContent = "请先等待文档加载完成后再导出 PDF。";
       return;

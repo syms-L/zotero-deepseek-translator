@@ -112,9 +112,13 @@ export async function exportDocumentToPdfFile(
   const suffix = mode === "dual" ? "_双语对照" : "_中文译文";
   const defaultName = `${baseName}${suffix}.pdf`;
 
+  const chromeWin = Zotero.getMainWindow() ?? win;
+  const fpParent =
+    (chromeWin as unknown as { browsingContext?: unknown }).browsingContext ??
+    chromeWin;
   const fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);
   fp.init(
-    win as unknown as Parameters<typeof fp.init>[0],
+    fpParent as Parameters<typeof fp.init>[0],
     mode === "dual" ? "导出双语对照矢量 PDF" : "导出纯中文矢量 PDF",
     Ci.nsIFilePicker.modeSave,
   );
@@ -145,7 +149,7 @@ export async function exportDocumentToPdfFile(
     onProgress,
   });
 
-  await IOUtils.write(destPath, result.bytes);
+  await IOUtils.write(destPath, new Uint8Array(result.bytes));
   logger.info(
     MODULE,
     `exported ${mode} vector PDF (${result.exportedPages} pages, ` +
