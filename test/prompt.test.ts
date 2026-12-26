@@ -1,5 +1,10 @@
 import { assert } from "chai";
-import { buildFormulaMap, withFormulaMap } from "../src/core/prompt";
+import {
+  buildFormulaMap,
+  buildRichSystemPrompt,
+  buildUserPrompt,
+  withFormulaMap,
+} from "../src/core/prompt";
 
 describe("formula prompt context", function () {
   it("maps placeholders to the protected formula text", function () {
@@ -52,5 +57,36 @@ describe("formula prompt context", function () {
 
   it("leaves the prompt unchanged when there are no formulas", function () {
     assert.equal(withFormulaMap("plain", ""), "plain");
+  });
+
+  it("builds a non-contradictory rich system prompt for KaTeX JSON output", function () {
+    const prompt = buildRichSystemPrompt({
+      targetLanguage: "Simplified Chinese",
+      sourceLanguage: "en",
+      translateReferences: false,
+      customPrompt: "Use concise robotics terminology.",
+    });
+
+    assert.include(prompt, "$...$");
+    assert.include(prompt, '{"translation": "..."}');
+    assert.include(prompt, "Use concise robotics terminology.");
+    assert.notInclude(prompt, "Never add markup of your own");
+    assert.notInclude(prompt, "⟦0⟧");
+  });
+
+  it("includes document topic and respects context budget in user prompts", function () {
+    const prompt = buildUserPrompt({
+      sourceText: "The model converges quickly.",
+      documentTopic: "Attention Is All You Need",
+      previous: {
+        sourceText: "A".repeat(800),
+        targetText: "甲".repeat(800),
+      },
+      maxContextChars: 400,
+    });
+
+    assert.include(prompt, "<document_topic>");
+    assert.include(prompt, "Attention Is All You Need");
+    assert.isBelow(prompt.length, 700);
   });
 });

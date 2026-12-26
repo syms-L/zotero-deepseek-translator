@@ -367,9 +367,9 @@ async function attachHybridPane(
               if (nativeSyncSerial === serial) {
                 suppressReaderEcho = false;
               }
-            }, 80);
+            }, 120);
           });
-      }, 16);
+      }, 32);
     };
     const toggleNativeReader = (): boolean => {
       onlyTranslation = !onlyTranslation;

@@ -74,26 +74,78 @@ export class DeepSeekProvider implements TranslationProvider {
     if (request.maxOutputTokens) {
       body.max_tokens = request.maxOutputTokens;
     }
+    if (request.expectsStructured) {
+      body.response_format = { type: "json_object" };
+    }
     // Thinking mode doubles latency and output cost for a task that does not
-    // benefit from it; it is opt-in in the settings.
+    // benefit from it; it is opt-in in the settings. Standard chat mode uses a
+    // low temperature for stable academic terminology and reliable JSON output.
     body.thinking = {
       type: this.options.thinkingEnabled ? "enabled" : "disabled",
     };
     if (this.options.thinkingEnabled) {
       body.reasoning_effort = this.options.reasoningEffort;
+    } else {
+      body.temperature = 0.2;
     }
 
-    return withRetry(() => this.callOnce(body, request), {
-      maxRetries: this.options.maxRetries,
-      signal: request.signal,
-      onRetry: (attempt, error, delay) =>
-        logger.warn(
-          MODULE,
-          `attempt ${attempt + 1}/${this.options.maxRetries + 1} failed (${
-            error.code
-          }), retrying in ${delay} ms`,
-        ),
-    });
+    let responseFormatFallbackUsed = false;
+    let truncationExpanded = false;
+    return withRetry(
+      async () => {
+        try {
+          return await this.callOnce(body, request);
+        } catch (error) {
+          // Some third-party OpenAI-compatible gateways reject response_format
+          // with HTTP 400; drop it once and retry seamlessly.
+          if (
+            !responseFormatFallbackUsed &&
+            body.response_format &&
+            error instanceof TranslationError &&
+            error.code === "bad_request"
+          ) {
+            responseFormatFallbackUsed = true;
+            delete body.response_format;
+            logger.warn(
+              MODULE,
+              "gateway rejected response_format=json_object, retrying without it",
+            );
+            return await this.callOnce(body, request);
+          }
+          // If a dense math paragraph hit max_tokens, expand once up to 8192
+          // instead of failing the segment outright.
+          if (
+            !truncationExpanded &&
+            error instanceof TranslationError &&
+            error.code === "truncated_response"
+          ) {
+            const currentCap =
+              typeof body.max_tokens === "number" ? body.max_tokens : 2048;
+            if (currentCap < 8192) {
+              truncationExpanded = true;
+              body.max_tokens = Math.min(8192, Math.max(2048, currentCap * 2));
+              logger.warn(
+                MODULE,
+                `response truncated at ${currentCap} tokens, retrying with max_tokens=${body.max_tokens}`,
+              );
+              return await this.callOnce(body, request);
+            }
+          }
+          throw error;
+        }
+      },
+      {
+        maxRetries: this.options.maxRetries,
+        signal: request.signal,
+        onRetry: (attempt, error, delay) =>
+          logger.warn(
+            MODULE,
+            `attempt ${attempt + 1}/${this.options.maxRetries + 1} failed (${
+              error.code
+            }), retrying in ${delay} ms`,
+          ),
+      },
+    );
   }
 
   async testConnection(

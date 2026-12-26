@@ -1,6 +1,11 @@
 import { assert } from "chai";
 import type { BlockRect, SegmentRecord } from "../src/core/types";
-import { resolveTranslationTop } from "../src/ui/translated-page";
+import {
+  finalizeBlockTop,
+  proposeBlockTop,
+  resolveTranslationTop,
+  type PlacedBlockBox,
+} from "../src/ui/translated-page";
 
 describe("translated paragraph reflow", function () {
   const segment: SegmentRecord = {
@@ -42,5 +47,44 @@ describe("translated paragraph reflow", function () {
     const top = resolveTranslationTop(30, 25, segment, [otherColumn], 1);
 
     assert.equal(top, 30);
+  });
+
+  it("prevents overlap between horizontally overlapping blocks from different column tracks", function () {
+    const placed: PlacedBlockBox[] = [
+      {
+        left: 180,
+        right: 250,
+        top: 100,
+        bottom: 130,
+        sourceTop: 95,
+        sourceBottom: 110,
+      },
+    ];
+    const wideSegment: SegmentRecord = {
+      ...segment,
+      segmentID: "wide",
+      column: -1,
+      rect: { x: 180, y: 112, width: 350, height: 40 },
+    };
+    const proposed = proposeBlockTop(180, 530, 112, placed);
+    const finalTop = finalizeBlockTop(proposed, 40, wideSegment, [], placed, 1);
+
+    assert.isAtLeast(finalTop, 132);
+  });
+
+  it("keeps a block anchored at its original sourceTop when the block above becomes shorter", function () {
+    const placed: PlacedBlockBox[] = [
+      {
+        left: 46,
+        right: 511,
+        top: 162,
+        bottom: 201,
+        sourceTop: 162,
+        sourceBottom: 228,
+      },
+    ];
+    const proposed = proposeBlockTop(208, 248, 328, placed);
+
+    assert.equal(proposed, 328);
   });
 });

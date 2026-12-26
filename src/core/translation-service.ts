@@ -1,13 +1,18 @@
 import { createDispatcher, type Dispatcher } from "../adapters/dispatcher";
+import { parseRichTranslationResponse } from "../adapters/response-validation";
 import { Cancellation } from "../adapters/translation-provider";
 import { segmentCacheKey } from "./cache-keys";
 import { dropCached, putCached } from "../storage/translation-cache";
 import { getDocument } from "./document-service";
 import { findSegmentNeighbors, type SegmentNeighbors } from "./continuation";
 import { TranslationError } from "./errors";
-import { fingerprint } from "./hash";
 import { logger } from "./logger";
-import { buildFormulaMap, buildSystemPrompt, buildUserPrompt } from "./prompt";
+import {
+  buildFormulaMap,
+  buildRichSystemPrompt,
+  buildSystemPrompt,
+  buildUserPrompt,
+} from "./prompt";
 import { TranslationQueue, type TaskPriority } from "./task-queue";
 import {
   hasUnrestoredSpans,
@@ -27,6 +32,8 @@ import type {
   SegmentRecord,
   TranslationErrorCode,
 } from "./types";
+
+export { parseRichTranslationResponse };
 
 /**
  * Translates pages of an extracted document.
@@ -134,6 +141,24 @@ export function cancelAllTranslations(): void {
   cancellations.clear();
 }
 
+/** Stops stale automatic `current`-page tasks once the reader leaves them. */
+export function cancelStaleCurrent(
+  attachmentID: number,
+  activePageIndex: number,
+): number {
+  const cancelled = translationQueue.cancelStaleCurrent(
+    attachmentID,
+    activePageIndex,
+  );
+  if (cancelled) {
+    logger.info(
+      MODULE,
+      `cancelled ${cancelled} stale current-page task(s) for attachment ${attachmentID}`,
+    );
+  }
+  return cancelled;
+}
+
 /** Stops the background prefetches (queued or running) for an attachment. */
 export function cancelPrefetch(attachmentID?: number): number {
   const cancelled = translationQueue.cancelPrefetch(attachmentID);
@@ -176,8 +201,10 @@ export function enqueuePageTranslation(
   options: EnqueueOptions = {},
 ): Promise<PageProgress> {
   const id = key(attachmentID, pageIndex);
+  const priority = options.priority ?? "user";
   const existing = pending.get(id);
   if (existing) {
+    translationQueue.promote(id, priority);
     return existing;
   }
   const cancellation = new Cancellation();
@@ -320,7 +347,11 @@ function currentProgress(
   pageIndex: number,
 ): PageProgress {
   const page = getDocument(attachmentID)?.pages[pageIndex];
-  const prose = (page?.segments ?? []).filter((s) => s.kind === "paragraph");
+  const translateReferences = getTranslationSettings().translateReferences;
+  const prose = (page?.segments ?? []).filter(
+    (s) =>
+      s.kind === "paragraph" || (s.kind === "reference" && translateReferences),
+  );
   return {
     total: prose.length,
     done: prose.filter((s) => s.status === "done").length,
@@ -358,12 +389,15 @@ async function runPageTranslation(
     }),
     attachmentID,
   );
-  const systemPrompt = buildSystemPrompt({
+  const promptOptions = {
     targetLanguage: targetLanguageName(settings.targetLang),
     sourceLanguage: settings.sourceLang,
     customPrompt: settings.systemPrompt,
     translateReferences: settings.translateReferences,
-  });
+  };
+  const systemPrompt = buildSystemPrompt(promptOptions);
+  const richSystemPrompt = buildRichSystemPrompt(promptOptions);
+  const documentTopic = extractDocumentTopic(document_);
   const cachingEnabled = settings.cacheEnabled;
 
   /**
@@ -396,6 +430,8 @@ async function runPageTranslation(
       }
       segment.status = "pending";
       segment.targetText = null;
+      segment.renderText = null;
+      segment.richTextMode = false;
     }
     if (droppedKeys.length) {
       dropCached(document_.attachmentKey, droppedKeys);
@@ -403,13 +439,12 @@ async function runPageTranslation(
     page.doneCount = 0;
     page.status = "pending";
   }
-  const queue = page.segments.filter(
-    (segment) => translatable(segment) && segment.status !== "done",
-  );
+  const allTranslatable = page.segments.filter(translatable);
+  const queue = allTranslatable.filter((segment) => segment.status !== "done");
 
   const progress: PageProgress = {
-    total: queue.length,
-    done: page.segments.filter((segment) => segment.status === "done").length,
+    total: allTranslatable.length,
+    done: allTranslatable.filter((segment) => segment.status === "done").length,
     failed: 0,
     running: queue.length > 0,
   };
@@ -443,6 +478,8 @@ async function runPageTranslation(
           await translateSegment({
             dispatcher,
             systemPrompt,
+            richSystemPrompt,
+            documentTopic,
             page,
             segment,
             documentKey: document_.attachmentKey,
@@ -516,10 +553,10 @@ async function runPageTranslation(
     progress.running = false;
   }
 
-  // Formulas are deliberately never translated, so they must not count as
-  // outstanding work - otherwise a page with an equation would report "partial"
-  // forever.
-  const prose = page.segments.filter((segment) => segment.kind === "paragraph");
+  // Formulas and tables are deliberately never translated, so they must not
+  // count as outstanding work - otherwise a page with an equation would report
+  // "partial" forever.
+  const prose = page.segments.filter(translatable);
   const doneCount = prose.filter((s) => s.status === "done").length;
   const failedCount = prose.filter((s) => s.status === "failed").length;
   page.doneCount = doneCount;
@@ -573,6 +610,8 @@ async function runPageTranslation(
 interface TranslateSegmentArgs {
   dispatcher: Dispatcher;
   systemPrompt: string;
+  richSystemPrompt: string;
+  documentTopic: string;
   page: PageRecord;
   segment: SegmentRecord;
   /** Attachment key, for the cache. */
@@ -587,16 +626,68 @@ interface TranslateSegmentArgs {
   callbacks: TranslatePageCallbacks;
 }
 
+/**
+ * Extracts a concise paper title / opening abstract anchor from page 1 so
+ * paragraphs on later pages keep consistent domain terminology.
+ */
+function extractDocumentTopic(document_: AttachmentDocument): string {
+  const firstPage = document_.pages[0];
+  if (!firstPage) {
+    return "";
+  }
+  const snippets: string[] = [];
+  let chars = 0;
+  for (const segment of firstPage.segments) {
+    if (segment.kind !== "paragraph") {
+      continue;
+    }
+    const text = segment.sourceText.replace(/\s+/g, " ").trim();
+    if (text.length < 15) {
+      continue;
+    }
+    snippets.push(text);
+    chars += text.length;
+    if (snippets.length >= 2 || chars >= 220) {
+      break;
+    }
+  }
+  return snippets.join(" | ").slice(0, 280);
+}
+
+/** Finds the nearest preceding prose segment that already has a translation. */
+function findRecentTranslatedProse(
+  page: PageRecord,
+  ordinal: number,
+  neighbors: SegmentNeighbors,
+): SegmentRecord | null {
+  if (neighbors.previous?.segment.targetText) {
+    return neighbors.previous.segment;
+  }
+  for (let i = ordinal - 1; i >= 0 && ordinal - i <= 5; i--) {
+    const candidate = page.segments[i];
+    if (candidate?.kind === "paragraph" && candidate.targetText) {
+      return candidate;
+    }
+  }
+  return neighbors.previous?.segment ?? null;
+}
+
 async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
-  const { dispatcher, systemPrompt, page, segment, settings } = args;
+  const {
+    dispatcher,
+    systemPrompt,
+    richSystemPrompt,
+    documentTopic,
+    page,
+    segment,
+    settings,
+  } = args;
 
   segment.status = "translating";
   segment.attempts++;
   segment.updatedAt = Date.now();
   args.callbacks.onSegmentUpdated?.(segment);
 
-  const previous = page.segments[segment.ordinal - 1];
-  const next = page.segments[segment.ordinal + 1];
   const continuationPrevious =
     args.neighbors.previousContinues && args.neighbors.previous
       ? args.neighbors.previous.segment
@@ -605,6 +696,29 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     args.neighbors.nextContinues && args.neighbors.next
       ? args.neighbors.next.segment
       : null;
+  const contextPrevious =
+    settings.contextMaxChars > 0
+      ? (continuationPrevious ??
+        findRecentTranslatedProse(page, segment.ordinal, args.neighbors))
+      : null;
+  const contextNext =
+    settings.contextMaxChars > 0
+      ? (continuationNext ?? args.neighbors.next?.segment ?? null)
+      : null;
+  const sharedContext = {
+    documentTopic:
+      settings.contextMaxChars > 0 && documentTopic ? documentTopic : undefined,
+    previous: contextPrevious
+      ? {
+          sourceText: contextPrevious.sourceText,
+          targetText: contextPrevious.targetText,
+        }
+      : undefined,
+    nextSourceText: contextNext?.sourceText,
+    continuation:
+      args.neighbors.previousContinues || args.neighbors.nextContinues,
+    maxContextChars: settings.contextMaxChars,
+  };
   /**
    * Formulas and inline mathematics are masked before the text leaves the
    * plugin and put back afterwards.
@@ -621,62 +735,20 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   const formulaMap = buildFormulaMap(spans, segment.inlineFormulas ?? []);
   const userPrompt = buildUserPrompt({
     sourceText: maskedSource,
-    previous:
-      settings.contextMaxChars > 0 && continuationPrevious
-        ? {
-            sourceText: continuationPrevious.sourceText,
-            targetText: continuationPrevious.targetText,
-          }
-        : previous?.targetText && settings.contextMaxChars > 0
-          ? {
-              sourceText: previous.sourceText,
-              targetText: previous.targetText,
-            }
-          : undefined,
-    nextSourceText:
-      settings.contextMaxChars > 0
-        ? (continuationNext?.sourceText ?? next?.sourceText)
-        : undefined,
-    continuation:
-      args.neighbors.previousContinues || args.neighbors.nextContinues,
+    ...sharedContext,
   });
+  const repairedRichSource = repairFormulaPromptText(segment.sourceText);
   const richUserPrompt =
     buildUserPrompt({
-      sourceText: repairFormulaPromptText(segment.sourceText),
-      previous:
-        settings.contextMaxChars > 0 && continuationPrevious
-          ? {
-              sourceText: continuationPrevious.sourceText,
-              targetText: continuationPrevious.targetText,
-            }
-          : previous?.targetText && settings.contextMaxChars > 0
-            ? {
-                sourceText: previous.sourceText,
-                targetText: previous.targetText,
-              }
-            : undefined,
-      nextSourceText:
-        settings.contextMaxChars > 0
-          ? (continuationNext?.sourceText ?? next?.sourceText)
-          : undefined,
-      continuation:
-        args.neighbors.previousContinues || args.neighbors.nextContinues,
+      sourceText: repairedRichSource,
+      ...sharedContext,
     }) +
-    [
-      "",
-      "<rich_formula_format>",
-      "Translate the complete paragraph. Identify mathematical expressions yourself and output them inline as KaTeX-compatible LaTeX between $...$ delimiters. Keep variable names, italic math, superscripts, subscripts, operators, letters and citation markers faithful to the source. Do not solve or rewrite the mathematics.",
-      "Some PDF glyph encodings have already been repaired for you. Preserve \\hat accents, \\langle...\\rangle inner products, \\lVert...\\rVert norms, fractions and subscripts as mathematical notation; never turn a hat accent into a superscript.",
-      "Every opening $ must have a closing $ on the same formula. Use only standard KaTeX commands, never Unicode math characters inside a formula, and never leave a backslash-escaped delimiter.",
-      'Return one JSON object only: {"translation":"中文正文，其中公式写成 $\\\\sum_j |\\\\sigma_j(B_3)|_1$"}',
-      "</rich_formula_format>",
-    ].join("\n");
-  const richSystemPrompt = [
-    systemPrompt,
-    "",
-    "When <rich_formula_format> is present, its formula markup instruction overrides earlier instructions that forbid markup. Output only the requested JSON object.",
-  ].join("\n");
+    '\n\nReturn a single valid JSON object only: {"translation": "..."}. Format genuine inline math with KaTeX $...$ delimiters and double-escape all LaTeX backslashes.';
 
+  const baseMaxTokens = Math.max(
+    settings.thinkingEnabled ? 4096 : 1024,
+    Math.round(Math.max(maskedSource.length, repairedRichSource.length) * 2.5),
+  );
   const response = await dispatcher.translate({
     sourceText: maskedSource,
     richSourceText: segment.sourceText,
@@ -688,12 +760,9 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
     signal: args.cancellation,
-    // Chinese output is typically shorter than the English source; a generous
-    // cap still catches runaway output without truncating normal paragraphs.
-    maxOutputTokens: Math.min(
-      8000,
-      Math.max(512, Math.round(maskedSource.length * (formulaMap ? 3 : 1.2))),
-    ),
+    // Generous budget so JSON + KaTeX LaTeX expansion (or thinking mode) does
+    // not prematurely hit finish_reason="length".
+    maxOutputTokens: Math.min(8192, baseMaxTokens),
   });
 
   args.cancellation.throwIfCancelled();
@@ -718,7 +787,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     ? rich.translation
     : stripLatexMarkup(structured?.translation ?? response.targetText);
   const restored = rich
-    ? stripLatexMarkup(rich.translation.replace(/\$/g, ""))
+    ? plainTextFromRich(rich.translation)
     : restoreSymbolSpans(renderText, spans);
   if (spans.length && hasUnrestoredSpans(restored)) {
     // The backend dropped or mangled a marker, so a formula came back missing.
@@ -772,27 +841,14 @@ interface StructuredFormulaResponse {
   formulas: Record<string, string>;
 }
 
-export function parseRichTranslationResponse(
-  text: string,
-): { translation: string } | null {
-  const candidate = text
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "");
-  try {
-    const parsed = JSON.parse(candidate) as { translation?: unknown };
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      typeof parsed.translation === "string" &&
-      parsed.translation.trim()
-    ) {
-      return { translation: parsed.translation };
-    }
-  } catch {
-    return null;
-  }
-  return null;
+/** Converts a rich KaTeX string into readable plain text for search/fallback. */
+function plainTextFromRich(richText: string): string {
+  const sentinel = "\uE000";
+  const escaped = richText.replace(/\\\$/g, sentinel);
+  const unwrapped = escaped
+    .replace(/\$\$([\s\S]*?)\$\$/g, "$1")
+    .replace(/\$([^$\n]+?)\$/g, "$1");
+  return stripLatexMarkup(unwrapped).replaceAll(sentinel, "$");
 }
 
 export function parseStructuredFormulaResponse(

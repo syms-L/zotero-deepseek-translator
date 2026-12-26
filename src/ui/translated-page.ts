@@ -33,7 +33,12 @@ import type { ReaderThemePalette } from "../core/reader-layout";
 const MODULE = "translated-page";
 
 const FONT_STACK =
-  '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif';
+  '"PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif';
+
+/** Soft ink tone used on light pages instead of harsh #000000. */
+export function resolveReadableInkColor(foreground: string): string {
+  return foreground.trim().toUpperCase() === "#000000" ? "#1c2026" : foreground;
+}
 
 /**
  * Never shrink below this share of the original type size. Kept low because
@@ -44,13 +49,27 @@ const MIN_FONT_SCALE = 0.52;
 /** Leading bounds used when stretching a translation to fill its box. */
 const MIN_LEADING = 1.06;
 const MAX_LEADING = 2.1;
-/** Padding around an erased region, so no English pixels survive at the edges. */
-const ERASE_PADDING = 1.5;
+/** Padding around an erased region, tight enough to avoid nibbling box borders. */
+const ERASE_PADDING = 1.0;
 
 const themedSourceCache = new WeakMap<
   HTMLCanvasElement,
   { key: string; canvas: HTMLCanvasElement }
 >();
+
+const sampledPixelCache = new WeakMap<
+  HTMLCanvasElement,
+  { key: string; width: number; height: number; data: Uint8ClampedArray }
+>();
+
+export interface PlacedBlockBox {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  sourceTop: number;
+  sourceBottom: number;
+}
 
 export interface TranslatedPageOptions {
   page: PageRecord;
@@ -143,12 +162,304 @@ export function hasVisibleTranslation(
   segment: SegmentRecord,
   hiddenSegments: ReadonlySet<string> = new Set(),
 ): boolean {
-  return (
-    segment.kind === "paragraph" &&
-    !!segment.targetText &&
-    !hiddenSegments.has(segment.segmentID) &&
-    normalize(segment.targetText) !== normalize(segment.sourceText)
+  if (
+    (segment.kind !== "paragraph" && segment.kind !== "reference") ||
+    !segment.targetText ||
+    hiddenSegments.has(segment.segmentID)
+  ) {
+    return false;
+  }
+  if (normalize(segment.targetText) === normalize(segment.sourceText)) {
+    return false;
+  }
+  // If the translation has no CJK characters and matches the source ignoring
+  // whitespace (e.g. an author line "Jolle W. Jolles 1,2,3" -> "Jolle W. Jolles1,2,3"),
+  // keep the original PDF typography intact instead of overwriting superscripts.
+  if (
+    !HAS_CJK.test(segment.targetText) &&
+    !HAS_CJK.test(segment.sourceText) &&
+    compactIdentity(segment.targetText) === compactIdentity(segment.sourceText)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+const HAS_CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+
+function compactIdentity(text: string): string {
+  return text.replace(/[\s\u00a0]+/g, "").toLowerCase();
+}
+
+/**
+ * Proposes the vertical start of a translated block using 2D horizontal overlap
+ * against every previously placed translated block (regardless of column ID).
+ */
+export function proposeBlockTop(
+  left: number,
+  right: number,
+  sourceTop: number,
+  placed: readonly PlacedBlockBox[],
+): number {
+  let closestAbove: PlacedBlockBox | null = null;
+  let floorFromOverlaps = Number.NEGATIVE_INFINITY;
+  for (const box of placed) {
+    if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) {
+      continue;
+    }
+    if (box.sourceTop <= sourceTop + 1) {
+      floorFromOverlaps = Math.max(floorFromOverlaps, box.bottom + 2);
+      if (
+        !closestAbove ||
+        box.sourceBottom > closestAbove.sourceBottom ||
+        (box.sourceBottom === closestAbove.sourceBottom &&
+          box.bottom > closestAbove.bottom)
+      ) {
+        closestAbove = box;
+      }
+    }
+  }
+  if (!closestAbove) {
+    return sourceTop;
+  }
+  const sourceGap = Math.max(2, sourceTop - closestAbove.sourceBottom);
+  // Preserve original page-scale vertical alignment: when the Chinese block
+  // above is shorter than its English source, keep this block anchored at its
+  // own `sourceTop` (never drag it upward out of shaded boxes, headings, or
+  // zebra rows), while still pushing downward smoothly if the block above grew.
+  return Math.max(
+    sourceTop,
+    floorFromOverlaps,
+    closestAbove.bottom + sourceGap,
   );
+}
+
+/**
+ * Resolves a block's final vertical position so it overlaps neither fixed
+ * source regions (figures, tables, equations) nor any previously placed
+ * translated block sharing horizontal space.
+ */
+export function finalizeBlockTop(
+  proposedTop: number,
+  blockHeight: number,
+  segment: SegmentRecord,
+  fixedRegions: readonly BlockRect[],
+  placed: readonly PlacedBlockBox[],
+  scale: number,
+): number {
+  const left = segment.rect.x * scale;
+  const right = (segment.rect.x + segment.rect.width) * scale;
+  let top = proposedTop;
+  for (let pass = 0; pass <= fixedRegions.length + placed.length; pass++) {
+    let nextTop = resolveTranslationTop(
+      top,
+      blockHeight,
+      segment,
+      fixedRegions,
+      scale,
+    );
+    for (const box of placed) {
+      if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) {
+        continue;
+      }
+      if (nextTop < box.bottom + 2 && nextTop + blockHeight > box.top) {
+        nextTop = Math.max(nextTop, box.bottom + 2);
+      }
+    }
+    if (Math.abs(nextTop - top) < 0.01) {
+      break;
+    }
+    top = nextTop;
+  }
+  return top;
+}
+
+/**
+ * Samples the actual local background color behind a block on the themed
+ * source canvas (e.g. a gray abstract box, tinted sidebar, or white paper).
+ *
+ * Uses a sparse 6x4 interior grid and takes the 75th (light theme) or 25th
+ * (dark theme) luminance percentile so dark/light text strokes never skew the
+ * background color and the translated text blends seamlessly into colored boxes.
+ */
+export function sampleBlockBackground(
+  sourceCanvas: HTMLCanvasElement | null,
+  page: Pick<PageRecord, "width" | "height">,
+  rect: BlockRect,
+  theme: ReaderThemePalette,
+  sourceRevision = 0,
+): string {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || page.width <= 0) {
+    return theme.background;
+  }
+  const pixels = getThemedSourcePixels(sourceCanvas, theme, sourceRevision);
+  if (!pixels) {
+    return theme.background;
+  }
+  const scaleX = pixels.width / page.width;
+  const scaleY = pixels.height / page.height;
+  const x0 = Math.max(
+    0,
+    Math.min(pixels.width - 1, Math.floor(rect.x * scaleX)),
+  );
+  const y0 = Math.max(
+    0,
+    Math.min(pixels.height - 1, Math.floor(rect.y * scaleY)),
+  );
+  const x1 = Math.max(
+    x0,
+    Math.min(pixels.width - 1, Math.ceil((rect.x + rect.width) * scaleX)),
+  );
+  const y1 = Math.max(
+    y0,
+    Math.min(pixels.height - 1, Math.ceil((rect.y + rect.height) * scaleY)),
+  );
+
+  const insetX = Math.max(0, Math.floor((x1 - x0) * 0.1));
+  const insetY = Math.max(0, Math.floor((y1 - y0) * 0.14));
+  const sx0 = Math.min(x1, x0 + insetX);
+  const sx1 = Math.max(sx0, x1 - insetX);
+  const sy0 = Math.min(y1, y0 + insetY);
+  const sy1 = Math.max(sy0, y1 - insetY);
+
+  const samples: Array<{ lum: number; r: number; g: number; b: number }> = [];
+  const cols = 7;
+  const rows = 5;
+  for (let row = 0; row < rows; row++) {
+    const sy = Math.round(sy0 + ((sy1 - sy0) * (row + 0.5)) / rows);
+    for (let col = 0; col < cols; col++) {
+      const sx = Math.round(sx0 + ((sx1 - sx0) * (col + 0.5)) / cols);
+      const offset = (sy * pixels.width + sx) * 4;
+      const r = pixels.data[offset];
+      const g = pixels.data[offset + 1];
+      const b = pixels.data[offset + 2];
+      const a = pixels.data[offset + 3];
+      if (a < 200) {
+        continue;
+      }
+      samples.push({
+        lum: 0.2126 * r + 0.7152 * g + 0.0722 * b,
+        r,
+        g,
+        b,
+      });
+    }
+  }
+  if (!samples.length) {
+    return theme.background;
+  }
+  samples.sort((a, b) => a.lum - b.lum);
+  const bgRgb = parseHexColor(theme.background);
+  const fgRgb = parseHexColor(theme.foreground);
+  const isDarkTheme =
+    bgRgb &&
+    fgRgb &&
+    0.2126 * bgRgb[0] + 0.7152 * bgRgb[1] + 0.0722 * bgRgb[2] <
+      0.2126 * fgRgb[0] + 0.7152 * fgRgb[1] + 0.0722 * fgRgb[2];
+  // Discard ink-colored pixels (~30% darkest on light pages, ~30% brightest on
+  // dark pages), then pick the dominant quantized background color cluster so
+  // touching a white paper margin outside a tinted box cannot skew the sample.
+  const trimCount = Math.floor(samples.length * 0.3);
+  const bgCandidates = isDarkTheme
+    ? samples.slice(0, Math.max(1, samples.length - trimCount))
+    : samples.slice(Math.min(samples.length - 1, trimCount));
+  const buckets = new Map<string, typeof samples>();
+  for (const s of bgCandidates) {
+    const key = `${s.r >> 3},${s.g >> 3},${s.b >> 3}`;
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.push(s);
+    } else {
+      buckets.set(key, [s]);
+    }
+  }
+  let bestBucket = bgCandidates;
+  let bestCount = -1;
+  for (const bucket of buckets.values()) {
+    if (bucket.length > bestCount) {
+      bestCount = bucket.length;
+      bestBucket = bucket;
+    }
+  }
+  const picked = bestBucket[Math.floor(bestBucket.length / 2)];
+  return `#${toHexByte(picked.r)}${toHexByte(picked.g)}${toHexByte(picked.b)}`;
+}
+
+function toHexByte(value: number): string {
+  return Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, "0");
+}
+
+function getThemedSourcePixels(
+  sourceCanvas: HTMLCanvasElement,
+  theme: ReaderThemePalette,
+  sourceRevision: number,
+): { width: number; height: number; data: Uint8ClampedArray } | null {
+  const width = sourceCanvas.width;
+  const height = sourceCanvas.height;
+  const key = [
+    sourceRevision,
+    width,
+    height,
+    theme.background,
+    theme.foreground,
+    String(theme.invertImages ?? false),
+  ].join("|");
+  const cached = sampledPixelCache.get(sourceCanvas);
+  if (cached && cached.key === key) {
+    return cached;
+  }
+  const targetCanvas = resolveThemedSourceCanvas(
+    sourceCanvas,
+    theme,
+    sourceRevision,
+  );
+  // Downscale large canvases to a compact thumbnail (<= 160px wide) before
+  // `getImageData` so hardware-accelerated Gecko canvases never stall the main
+  // thread for 50-150ms doing a full-resolution GPU->CPU readback on page turn.
+  const MAX_SAMPLE_WIDTH = 160;
+  let readCanvas: HTMLCanvasElement = targetCanvas;
+  if (targetCanvas.width > MAX_SAMPLE_WIDTH && targetCanvas.height > 0) {
+    const sampleDoc = targetCanvas.ownerDocument ?? sourceCanvas.ownerDocument;
+    if (sampleDoc) {
+      const thumb = sampleDoc.createElement("canvas");
+      const ratio = MAX_SAMPLE_WIDTH / targetCanvas.width;
+      thumb.width = MAX_SAMPLE_WIDTH;
+      thumb.height = Math.max(1, Math.round(targetCanvas.height * ratio));
+      const thumbCtx = thumb.getContext("2d", {
+        willReadFrequently: true,
+      }) as unknown as CanvasRenderingContext2D | null;
+      if (thumbCtx) {
+        thumbCtx.drawImage(targetCanvas, 0, 0, thumb.width, thumb.height);
+        readCanvas = thumb;
+      }
+    }
+  }
+  const ctx = readCanvas.getContext("2d", {
+    willReadFrequently: true,
+  }) as unknown as CanvasRenderingContext2D | null;
+  if (!ctx) {
+    return null;
+  }
+  try {
+    const imageData = ctx.getImageData(
+      0,
+      0,
+      readCanvas.width,
+      readCanvas.height,
+    );
+    const entry = {
+      key,
+      width: imageData.width,
+      height: imageData.height,
+      data: imageData.data,
+    };
+    sampledPixelCache.set(sourceCanvas, entry);
+    return entry;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -281,7 +592,7 @@ export function renderTranslatedPage(
         }
       : { background: "#FFFFFF", foreground: "#000000" });
   const pageBackground = theme.background;
-  const translatedText = theme.foreground;
+  const translatedText = resolveReadableInkColor(theme.foreground);
   const sourceRevision = options.sourceRevision ?? 0;
   const pageWidth = page.width * scale;
   const pageHeight = page.height * scale;
@@ -344,14 +655,35 @@ export function renderTranslatedPage(
    *    every side, so each bullet's box ate the top third of the Chinese above
    *    it and the text looked doubled and half-erased.
    */
+  const allPageRects: BlockRect[] = [
+    ...page.images,
+    ...page.segments.map((s) => s.rect),
+  ];
   for (const block of blocks) {
-    erase(context, block.segment, scale);
-    context.fillStyle = pageBackground;
+    const blockBackground = sampleBlockBackground(
+      sourceCanvas,
+      page,
+      block.segment.rect,
+      theme,
+      sourceRevision,
+    );
+    const padRight = computeSafeRightErasePad(
+      block.segment,
+      allPageRects,
+      page.width,
+      scale,
+    );
+    erase(context, block.segment, scale, blockBackground, padRight);
+    const padY =
+      block.segment.rect.height <= block.segment.fontSize * 1.8
+        ? 0.4
+        : ERASE_PADDING;
+    context.fillStyle = blockBackground;
     context.fillRect(
       block.left - ERASE_PADDING,
-      block.top - ERASE_PADDING,
-      block.width + ERASE_PADDING * 2,
-      block.height + ERASE_PADDING * 2,
+      block.top - padY,
+      block.width + ERASE_PADDING + padRight,
+      block.height + padY * 2,
     );
   }
 
@@ -504,7 +836,10 @@ function restoreFixedRegions(
 }
 
 function usesRichRenderer(segment: SegmentRecord): boolean {
-  return segment.kind === "paragraph" && !!segment.richTextMode;
+  return (
+    (segment.kind === "paragraph" || segment.kind === "reference") &&
+    !!segment.richTextMode
+  );
 }
 
 function layoutBlocks(
@@ -515,8 +850,7 @@ function layoutBlocks(
   hiddenSegments?: ReadonlySet<string>,
 ): { blocks: LaidOutBlock[]; overflowed: boolean } {
   const blocks: LaidOutBlock[] = [];
-  const cursors = new Map<number, number>();
-  const sourceBottoms = new Map<number, number>();
+  const placed: PlacedBlockBox[] = [];
   const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
   let overflowed = false;
 
@@ -527,18 +861,11 @@ function layoutBlocks(
     const left = segment.rect.x * scale;
     const top0 = segment.rect.y * scale;
     const width = Math.max(24, segment.rect.width * scale);
+    const right = left + width;
     const boxHeight = Math.max(8, segment.rect.height * scale);
     const maxFont = Math.max(6, segment.fontSize * scale);
     const renderText = segment.renderText ?? segment.targetText!;
-    const column = segment.column;
-    const previousBottom = cursors.get(column);
-    const previousSourceBottom = sourceBottoms.get(column);
-    const sourceGap =
-      previousSourceBottom === undefined
-        ? 0
-        : Math.max(0, top0 - previousSourceBottom);
-    const proposedTop =
-      previousBottom === undefined ? top0 : previousBottom + sourceGap;
+    const proposedTop = proposeBlockTop(left, right, top0, placed);
     const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
     const layoutHeight =
       followingFixedTop === null
@@ -621,11 +948,12 @@ function layoutBlocks(
       height = lines.length * lineHeight;
     }
 
-    const top = resolveTranslationTop(
+    const top = finalizeBlockTop(
       proposedTop,
       height,
       segment,
       fixedRegions,
+      placed,
       scale,
     );
     blocks.push({
@@ -639,23 +967,71 @@ function layoutBlocks(
       indent,
       lineHeight,
     });
-    cursors.set(column, top + height);
-    sourceBottoms.set(column, top0 + boxHeight);
+    placed.push({
+      left,
+      right,
+      top,
+      bottom: top + height,
+      sourceTop: top0,
+      sourceBottom: top0 + boxHeight,
+    });
   }
   return { blocks, overflowed };
+}
+
+/**
+ * Computes a safe extra right-edge erase padding in CSS pixels.
+ *
+ * Letter-spaced uppercase headings (e.g. Wiley/Springer bold caps) often render
+ * their final glyph (such as `?` or `S`) a few points past pdf.js's reported
+ * `item.width`. Extending the erase box slightly to the right—clamped strictly
+ * before any neighbouring block or image—removes trailing ghost glyphs cleanly.
+ */
+function computeSafeRightErasePad(
+  segment: SegmentRecord,
+  allRects: readonly BlockRect[],
+  pageWidth: number,
+  scale: number,
+): number {
+  const rect = segment.rect;
+  const right = rect.x + rect.width;
+  const desiredPts =
+    segment.bold || rect.height <= segment.fontSize * 2.5
+      ? Math.max(2, segment.fontSize * 0.75)
+      : Math.max(1.5, segment.fontSize * 0.35);
+  let clearancePts = Math.max(0, pageWidth - right - 2);
+  for (const other of allRects) {
+    if (other === rect) {
+      continue;
+    }
+    const yOverlap =
+      Math.min(rect.y + rect.height, other.y + other.height) -
+      Math.max(rect.y, other.y);
+    if (yOverlap <= 0) {
+      continue;
+    }
+    if (other.x >= right - 1) {
+      clearancePts = Math.min(clearancePts, Math.max(0, other.x - right - 2));
+    }
+  }
+  return Math.max(ERASE_PADDING, Math.min(desiredPts, clearancePts) * scale);
 }
 
 function erase(
   context: CanvasRenderingContext2D,
   segment: SegmentRecord,
   scale: number,
+  background = "#ffffff",
+  padRight = ERASE_PADDING,
 ): void {
-  context.fillStyle = "#ffffff";
+  const padY =
+    segment.rect.height <= segment.fontSize * 1.8 ? 0.4 : ERASE_PADDING;
+  context.fillStyle = background;
   context.fillRect(
     segment.rect.x * scale - ERASE_PADDING,
-    segment.rect.y * scale - ERASE_PADDING,
-    segment.rect.width * scale + ERASE_PADDING * 2,
-    segment.rect.height * scale + ERASE_PADDING * 2,
+    segment.rect.y * scale - padY,
+    segment.rect.width * scale + ERASE_PADDING + padRight,
+    segment.rect.height * scale + padY * 2,
   );
 }
 
@@ -705,45 +1081,28 @@ function drawFormulaPatch(
   );
 }
 
-function drawSourceRegion(
-  context: CanvasRenderingContext2D,
+function resolveThemedSourceCanvas(
   sourceCanvas: HTMLCanvasElement,
-  source: { x: number; y: number; width: number; height: number },
-  destination: { x: number; y: number; width: number; height: number },
   theme: ReaderThemePalette,
   sourceRevision: number,
-): void {
+  fallbackDoc?: Document | null,
+): HTMLCanvasElement {
   const background = parseHexColor(theme.background);
   const foreground = parseHexColor(theme.foreground);
   const defaultLight =
     theme.background.toUpperCase() === "#FFFFFF" &&
     theme.foreground.toUpperCase() === "#000000";
   if (!background || !foreground || defaultLight) {
-    context.drawImage(
-      sourceCanvas,
-      source.x,
-      source.y,
-      source.width,
-      source.height,
-      destination.x,
-      destination.y,
-      destination.width,
-      destination.height,
-    );
-    return;
+    return sourceCanvas;
   }
-
-  const width = sourceCanvas.width;
-  const height = sourceCanvas.height;
-  const document_ =
-    sourceCanvas.ownerDocument ?? context.canvas?.ownerDocument ?? null;
+  const document_ = sourceCanvas.ownerDocument ?? fallbackDoc ?? null;
   if (!document_) {
-    return;
+    return sourceCanvas;
   }
   const key = [
     sourceRevision,
-    width,
-    height,
+    sourceCanvas.width,
+    sourceCanvas.height,
     theme.background,
     theme.foreground,
     String(theme.invertImages ?? false),
@@ -758,13 +1117,30 @@ function drawSourceRegion(
       theme.invertImages === true,
     );
     if (!mapped) {
-      return;
+      return sourceCanvas;
     }
     cached = { key, canvas: mapped };
     themedSourceCache.set(sourceCanvas, cached);
   }
+  return cached.canvas;
+}
+
+function drawSourceRegion(
+  context: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  source: { x: number; y: number; width: number; height: number },
+  destination: { x: number; y: number; width: number; height: number },
+  theme: ReaderThemePalette,
+  sourceRevision: number,
+): void {
+  const resolved = resolveThemedSourceCanvas(
+    sourceCanvas,
+    theme,
+    sourceRevision,
+    context.canvas?.ownerDocument ?? null,
+  );
   context.drawImage(
-    cached.canvas,
+    resolved,
     source.x,
     source.y,
     source.width,

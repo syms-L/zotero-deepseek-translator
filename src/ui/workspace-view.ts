@@ -17,11 +17,13 @@ import { config } from "../../package.json";
 import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { getTranslationSettings } from "../core/settings";
+import { stripLatexMarkup } from "../core/text-segmenter";
 import type { ReaderThemePalette } from "../core/reader-layout";
 import { appendViewLog } from "../core/view-log";
 import {
   cancelPrefetch,
   cancelPageTranslation,
+  cancelStaleCurrent,
   enqueuePageTranslation,
   isTranslating,
   onPageUpdated,
@@ -53,12 +55,15 @@ import {
 } from "./text-layer";
 import {
   collectFixedLayoutRegions,
+  finalizeBlockTop,
   hasVisibleTranslation,
   nextFixedTop,
+  proposeBlockTop,
   renderTranslatedPage,
-  resolveTranslationTop,
+  resolveReadableInkColor,
+  sampleBlockBackground,
 } from "./translated-page";
-import type { TranslatedMathItem } from "./translated-page";
+import type { PlacedBlockBox, TranslatedMathItem } from "./translated-page";
 
 /**
  * Dual-pane translation workspace.
@@ -260,6 +265,8 @@ export function createWorkspaceView(
   let lastTranslatedScale = 0;
   let sourceRevision = 0;
   let zoomCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  let pdfRenderDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let bgTranslateTimer: ReturnType<typeof setTimeout> | null = null;
   let zoomSourceDirty = false;
   let zoomTargetDirty = false;
   let zoomPreviewFrame: number | null = null;
@@ -347,7 +354,7 @@ export function createWorkspaceView(
     }
   }
 
-  function renderPage(): void {
+  function renderPage(options_: { immediateRender?: boolean } = {}): void {
     updateToolbar();
     const page = document_?.pages[pageIndex];
     const settings = getTranslationSettings();
@@ -377,8 +384,14 @@ export function createWorkspaceView(
     }
 
     // The source canvas is kept hidden in hybrid mode, but still supplies page
-    // geometry and figure pixels to the translation renderer.
-    requestPdfRender(pageIndex);
+    // geometry and figure pixels to the translation renderer. Debounce during
+    // rapid scrolling so main-thread pdf.js rasterization never stutters on
+    // intermediate pages the reader is flying past.
+    if (options_.immediateRender) {
+      void requestPdfRender(pageIndex);
+    } else {
+      schedulePdfRender(pageIndex);
+    }
     if (!page) {
       elements.targetBody.replaceChildren(elements.targetPage);
       return;
@@ -402,46 +415,61 @@ export function createWorkspaceView(
   /**
    * The page on screen first, then its neighbours.
    *
-   * Requirement 6.1: entering a page uses the cache if it can, and otherwise puts
-   * the page at the head of the queue; while it is being translated the pages
-   * around it are pre-translated at the lowest priority (requirement 6.2, radius
-   * configurable, default two each way). Everything goes through the global queue,
-   * so a prefetch never delays the page the reader is looking at.
+   * Immediately cancels any stale `current`-page and `prefetch` tasks left
+   * behind on pages the reader scrolled away from, then waits briefly (260ms)
+   * before enqueuing the new page so rapid scrolling from the middle back to
+   * page 1 never floods the queue with intermediate pages.
    */
   function scheduleBackgroundTranslation(): void {
+    if (bgTranslateTimer !== null) {
+      clearTimeout(bgTranslateTimer);
+      bgTranslateTimer = null;
+    }
     const page = document_?.pages[pageIndex];
     if (!page) {
       return;
     }
     const settings = getTranslationSettings();
+    cancelPrefetch(attachmentID);
+    cancelStaleCurrent(attachmentID, pageIndex);
     if (!settings.autoTranslatePage) {
-      cancelPrefetch(attachmentID);
       updateQueueStatus();
       return;
     }
-    if (page.status !== "done") {
-      void enqueuePageTranslation(attachmentID, pageIndex, {
-        priority: "current",
-      }).catch((error: unknown) => {
-        logger.debug(
-          MODULE,
-          `automatic translation of page ${pageIndex + 1} did not run: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      });
-    }
-    if (settings.prefetchEnabled && settings.prefetchRadius > 0) {
-      /**
-       * Drop the previous page's prefetches first (requirement 6.2: switching
-       * pages re-prioritises the work). Without this, flipping through a paper
-       * queues every page it passed and the queue becomes a backlog of work the
-       * reader has already moved past.
-       */
-      cancelPrefetch(attachmentID);
-      prefetchAround(attachmentID, pageIndex, settings.prefetchRadius);
-    }
+    const targetPageIndex = pageIndex;
     updateQueueStatus();
+    bgTranslateTimer = setTimeout(() => {
+      bgTranslateTimer = null;
+      if (destroyed || pageIndex !== targetPageIndex) {
+        return;
+      }
+      const activePage = document_?.pages[targetPageIndex];
+      if (!activePage || !getTranslationSettings().autoTranslatePage) {
+        return;
+      }
+      if (activePage.status !== "done") {
+        void enqueuePageTranslation(attachmentID, targetPageIndex, {
+          priority: "current",
+        }).catch((error: unknown) => {
+          logger.debug(
+            MODULE,
+            `automatic translation of page ${targetPageIndex + 1} did not run: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        });
+      }
+      const latestSettings = getTranslationSettings();
+      if (latestSettings.prefetchEnabled && latestSettings.prefetchRadius > 0) {
+        cancelPrefetch(attachmentID);
+        prefetchAround(
+          attachmentID,
+          targetPageIndex,
+          latestSettings.prefetchRadius,
+        );
+      }
+      updateQueueStatus();
+    }, 260);
   }
 
   /** One line under the toolbar: what the background is doing right now. */
@@ -722,14 +750,25 @@ export function createWorkspaceView(
     elements.targetPage.style.transform = "";
     buildTranslatedTextLayer(doc, elements.targetTextLayer, result.textItems);
     renderMathLayer(doc, elements.targetMathLayer, result.mathItems);
-    renderRichTranslationLayer(
+    const richBottom = renderRichTranslationLayer(
       doc,
       elements.targetRichLayer,
       page,
       hiddenSegments,
       scale,
       readerTheme,
+      elements.sourceCanvas,
+      sourceRevision,
     );
+    const canvasCssHeight =
+      Number.parseFloat(elements.targetCanvas.style.height) || 0;
+    if (richBottom > canvasCssHeight + 4) {
+      elements.targetPage.style.minHeight = `${Math.ceil(richBottom + 8)}px`;
+      elements.targetPage.style.background = readerTheme.background;
+    } else {
+      elements.targetPage.style.minHeight = "";
+      elements.targetPage.style.background = "";
+    }
     /**
      * The canvas changed height with this render (translations stretch or push
      * blocks), so the pane's pixel offset now points somewhere else. Keep the
@@ -754,8 +793,26 @@ export function createWorkspaceView(
     );
   }
 
+  /** Debounces rapid scroll-driven page flips before rasterizing on main thread. */
+  function schedulePdfRender(index: number): void {
+    lastRequestedPage = index;
+    if (pdfRenderDebounceTimer !== null) {
+      clearTimeout(pdfRenderDebounceTimer);
+    }
+    pdfRenderDebounceTimer = setTimeout(() => {
+      pdfRenderDebounceTimer = null;
+      if (!destroyed && lastRequestedPage === index) {
+        void requestPdfRender(index);
+      }
+    }, 70);
+  }
+
   /** Queues a render behind every other operation using the pdf.js document. */
   function requestPdfRender(index: number): Promise<void> {
+    if (pdfRenderDebounceTimer !== null) {
+      clearTimeout(pdfRenderDebounceTimer);
+      pdfRenderDebounceTimer = null;
+    }
     lastRequestedPage = index;
     return pdfWork
       .run(async () => {
@@ -978,7 +1035,7 @@ export function createWorkspaceView(
     pageIndex = clamped;
     pendingScrollRatio = null;
     pendingHorizontalRatio = 0;
-    renderPage();
+    renderPage({ immediateRender: true });
   }
 
   function renderDocument(): void {
@@ -1000,7 +1057,7 @@ export function createWorkspaceView(
     } else {
       setStatus("");
     }
-    renderPage();
+    renderPage({ immediateRender: true });
   }
 
   async function load(): Promise<void> {
@@ -2098,6 +2155,18 @@ export function createWorkspaceView(
     attachmentID,
     destroy(): void {
       destroyed = true;
+      if (pdfRenderDebounceTimer !== null) {
+        clearTimeout(pdfRenderDebounceTimer);
+        pdfRenderDebounceTimer = null;
+      }
+      if (bgTranslateTimer !== null) {
+        clearTimeout(bgTranslateTimer);
+        bgTranslateTimer = null;
+      }
+      if (translatedPageTimer !== null) {
+        clearTimeout(translatedPageTimer);
+        translatedPageTimer = null;
+      }
       for (const dispose of disposers) {
         dispose();
       }
@@ -2461,6 +2530,7 @@ function buildSkeleton(
     position: "absolute",
     inset: "0",
     zIndex: "2",
+    contain: "layout style",
   });
   /**
    * The translated page is wrapped so the edit overlay has a positioning context
@@ -2678,11 +2748,13 @@ export function renderRichTranslationLayer(
     background: "#FFFFFF",
     foreground: "#000000",
   },
-): void {
+  sourceCanvas: HTMLCanvasElement | null = null,
+  sourceRevision = 0,
+): number {
   layer.replaceChildren();
-  const cursors = new Map<number, number>();
-  const sourceBottoms = new Map<number, number>();
+  const placed: PlacedBlockBox[] = [];
   const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
+  let maxBottom = 0;
   for (const segment of page.segments) {
     const richText = segment.renderText;
     if (
@@ -2696,34 +2768,50 @@ export function renderRichTranslationLayer(
       className: "dsat-ws-rich-block",
       attrs: { "data-segment-id": segment.segmentID },
     });
+    const left = segment.rect.x * scale;
+    const width = Math.max(24, segment.rect.width * scale);
+    const right = left + width;
     const sourceTop = segment.rect.y * scale;
-    const previousBottom = cursors.get(segment.column);
-    const previousSourceBottom = sourceBottoms.get(segment.column);
-    const sourceGap =
-      previousSourceBottom === undefined
-        ? 0
-        : Math.max(0, sourceTop - previousSourceBottom);
-    const proposedTop =
-      previousBottom === undefined ? sourceTop : previousBottom + sourceGap;
+    const sourceBottom = sourceTop + segment.rect.height * scale;
+    const proposedTop = proposeBlockTop(left, right, sourceTop, placed);
     const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
+    const blockBackground = sampleBlockBackground(
+      sourceCanvas,
+      page,
+      segment.rect,
+      readerTheme,
+      sourceRevision,
+    );
+    const inkColor = resolveReadableInkColor(readerTheme.foreground);
+    const isMultiLineBody =
+      !segment.bold &&
+      width >= 140 &&
+      segment.rect.height >= segment.fontSize * 2.1;
     applyLayout(block, {
       position: "absolute",
-      left: `${segment.rect.x * scale}px`,
+      left: `${left}px`,
       top: `${proposedTop}px`,
-      width: `${Math.max(24, segment.rect.width * scale)}px`,
-      padding: "1px 2px",
+      width: `${width}px`,
+      padding: "0px 1px",
       boxSizing: "border-box",
-      background: readerTheme.background,
-      color: readerTheme.foreground,
+      background: blockBackground,
+      color: inkColor,
       fontFamily:
-        '"Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif',
+        '"PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif',
       fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
       fontWeight: segment.bold ? "700" : "400",
-      lineHeight: "1.4",
-      overflowWrap: "anywhere",
+      lineHeight: "1.44",
+      textAlign: isMultiLineBody ? "justify" : "left",
+      overflowWrap: "break-word",
+      wordBreak: "normal",
       whiteSpace: "normal",
       textIndent: `${Math.max(0, segment.indent * scale)}px`,
+      textRendering: "optimizeLegibility",
     });
+    block.style.setProperty("-webkit-font-smoothing", "antialiased");
+    if (isMultiLineBody) {
+      block.style.setProperty("text-justify", "inter-ideograph");
+    }
     appendRichText(doc, block, richText, segment.attachmentID);
     layer.append(block);
     fitRichBlock(
@@ -2732,26 +2820,30 @@ export function renderRichTranslationLayer(
       scale,
       followingFixedTop === null
         ? undefined
-        : Math.max(8, followingFixedTop - proposedTop),
+        : Math.max(6, followingFixedTop - proposedTop - 1.5),
     );
     const height = block.getBoundingClientRect().height;
-    const top = resolveTranslationTop(
+    const top = finalizeBlockTop(
       proposedTop,
       height,
       segment,
       fixedRegions,
+      placed,
       scale,
     );
     block.style.top = `${top}px`;
-    cursors.set(segment.column, top + height);
-    sourceBottoms.set(segment.column, sourceTop + segment.rect.height * scale);
-    if (richText.includes("$") && !block.querySelector(".katex")) {
-      const message =
-        "公式分隔符未能形成完整的 KaTeX 表达式，请检查模型返回的 $...$ 是否闭合";
-      logger.warn("workspace", message);
-      appendViewLog("error", message, segment.attachmentID);
-    }
+    const bottom = top + height;
+    maxBottom = Math.max(maxBottom, bottom);
+    placed.push({
+      left,
+      right,
+      top,
+      bottom,
+      sourceTop,
+      sourceBottom,
+    });
   }
+  return maxBottom;
 }
 
 /** Shrinks a rich paragraph only when it cannot fit its source rectangle. */
@@ -2763,41 +2855,238 @@ function fitRichBlock(
 ): void {
   const targetHeight = Math.max(8, segment.rect.height * scale);
   const baseFont = Math.max(6, segment.fontSize * scale);
-  const oneLineHeight = baseFont * 1.4 + 2;
+  const oneLineHeight = baseFont * 1.44 + 2;
   const fitHeight =
     availableHeight === undefined
       ? Math.max(targetHeight, oneLineHeight)
       : Math.min(Math.max(targetHeight, oneLineHeight), availableHeight);
   const fitTolerance = availableHeight === undefined ? 1.02 : 1;
+
+  let measuredHeight = block.getBoundingClientRect().height;
+  // Chinese is ~30% denser than English. When a multi-line body or boxed
+  // paragraph leaves noticeable vertical emptiness inside its original frame
+  // (e.g. BOX 1 or tall columns), gently expand leading (and optionally nudge
+  // font size slightly) while strictly staying inside `fitHeight`.
+  if (
+    !segment.bold &&
+    measuredHeight > oneLineHeight * 1.8 &&
+    measuredHeight < fitHeight * 0.88 &&
+    targetHeight >= baseFont * 4
+  ) {
+    const ratio = fitHeight / Math.max(1, measuredHeight);
+    const expandedLeading = Math.min(
+      1.72,
+      Math.max(1.44, 1.44 * Math.min(ratio, 1.2)),
+    );
+    block.style.lineHeight = expandedLeading.toFixed(2);
+    measuredHeight = block.getBoundingClientRect().height;
+    if (measuredHeight > fitHeight * fitTolerance) {
+      block.style.lineHeight = "1.52";
+      measuredHeight = block.getBoundingClientRect().height;
+      if (measuredHeight > fitHeight * fitTolerance) {
+        block.style.lineHeight = "1.44";
+        measuredHeight = block.getBoundingClientRect().height;
+      }
+    } else if (measuredHeight < fitHeight * 0.82) {
+      // Still plenty of room in the box: a subtle 6% font nudge improves
+      // visual balance without looking oversized relative to neighbours.
+      const nudgedFont = baseFont * 1.06;
+      block.style.fontSize = `${nudgedFont.toFixed(2)}px`;
+      measuredHeight = block.getBoundingClientRect().height;
+      if (measuredHeight > fitHeight * fitTolerance) {
+        block.style.fontSize = `${baseFont.toFixed(2)}px`;
+        measuredHeight = block.getBoundingClientRect().height;
+      }
+    }
+  }
+
+  // Tighten line-height gently before shrinking font size so CJK prose stays
+  // legible in dense academic layouts. For compact single-line labels sitting
+  // directly above a fixed untranslated region (e.g. "Correspondence" above an
+  // email address), tighten down to 1.05 so the label stays above its target
+  // instead of being pushed below it.
+  if (measuredHeight > fitHeight * fitTolerance) {
+    block.style.lineHeight = "1.30";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+  if (measuredHeight > fitHeight * fitTolerance) {
+    block.style.lineHeight = "1.20";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+  if (
+    availableHeight !== undefined &&
+    targetHeight <= baseFont * 1.8 &&
+    measuredHeight > fitHeight * fitTolerance
+  ) {
+    block.style.lineHeight = "1.05";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+
   let fontSize = baseFont;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const height = block.getBoundingClientRect().height;
-    if (height <= fitHeight * fitTolerance) {
+  const minFontRatio =
+    availableHeight !== undefined && targetHeight <= baseFont * 1.8
+      ? 0.6
+      : 0.66;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (measuredHeight <= fitHeight * fitTolerance) {
       break;
     }
-    const next = Math.max(baseFont * 0.65, fontSize * 0.94);
+    const next = Math.max(baseFont * minFontRatio, fontSize * 0.93);
     if (next >= fontSize) {
       break;
     }
     fontSize = next;
     block.style.fontSize = `${fontSize}px`;
+    measuredHeight = block.getBoundingClientRect().height;
   }
 }
 
+const KATEX_MACROS: Record<string, string> = {
+  "\\bm": "\\boldsymbol{#1}",
+  "\\R": "\\mathbb{R}",
+  "\\N": "\\mathbb{N}",
+  "\\Z": "\\mathbb{Z}",
+  "\\C": "\\mathbb{C}",
+  "\\E": "\\mathbb{E}",
+  "\\argmax": "\\operatorname*{arg\\,max}",
+  "\\argmin": "\\operatorname*{arg\\,min}",
+  "\\dd": "\\mathrm{d}",
+};
+
+const UNICODE_TO_KATEX: ReadonlyArray<[RegExp, string]> = [
+  [/\u2212/g, "-"],
+  [/\u00d7/g, "\\times "],
+  [/\u00f7/g, "\\div "],
+  [/\u00b1/g, "\\pm "],
+  [/\u00b7/g, "\\cdot "],
+  [/\u2264/g, "\\le "],
+  [/\u2265/g, "\\ge "],
+  [/\u2260/g, "\\ne "],
+  [/\u2248/g, "\\approx "],
+  [/\u2261/g, "\\equiv "],
+  [/\u2208/g, "\\in "],
+  [/\u2209/g, "\\notin "],
+  [/\u221e/g, "\\infty "],
+  [/\u2211/g, "\\sum "],
+  [/\u220f/g, "\\prod "],
+  [/\u222b/g, "\\int "],
+  [/\u221a/g, "\\sqrt "],
+  [/\u2202/g, "\\partial "],
+  [/\u2207/g, "\\nabla "],
+  [/\u2192/g, "\\to "],
+  [/\u2190/g, "\\leftarrow "],
+  [/\u2194/g, "\\leftrightarrow "],
+  [/\u21d2/g, "\\Rightarrow "],
+  [/\u2200/g, "\\forall "],
+  [/\u2203/g, "\\exists "],
+  [/\u222a/g, "\\cup "],
+  [/\u2229/g, "\\cap "],
+  [/\u2282/g, "\\subset "],
+  [/\u2286/g, "\\subseteq "],
+  [/\u211d/g, "\\mathbb{R}"],
+  [/\u2115/g, "\\mathbb{N}"],
+  [/\u2124/g, "\\mathbb{Z}"],
+  [/\u2102/g, "\\mathbb{C}"],
+  [/\u2113/g, "\\ell "],
+  [/\u03b1/g, "\\alpha "],
+  [/\u03b2/g, "\\beta "],
+  [/\u03b3/g, "\\gamma "],
+  [/\u03b4/g, "\\delta "],
+  [/\u03b5/g, "\\varepsilon "],
+  [/\u03b6/g, "\\zeta "],
+  [/\u03b7/g, "\\eta "],
+  [/\u03b8/g, "\\theta "],
+  [/\u03b9/g, "\\iota "],
+  [/\u03ba/g, "\\kappa "],
+  [/\u03bb/g, "\\lambda "],
+  [/\u03bc/g, "\\mu "],
+  [/\u03bd/g, "\\nu "],
+  [/\u03be/g, "\\xi "],
+  [/\u03c0/g, "\\pi "],
+  [/\u03c1/g, "\\rho "],
+  [/\u03c3/g, "\\sigma "],
+  [/\u03c4/g, "\\tau "],
+  [/\u03c5/g, "\\upsilon "],
+  [/\u03c6/g, "\\phi "],
+  [/\u03c7/g, "\\chi "],
+  [/\u03c8/g, "\\psi "],
+  [/\u03c9/g, "\\omega "],
+  [/\u0393/g, "\\Gamma "],
+  [/\u0394/g, "\\Delta "],
+  [/\u0398/g, "\\Theta "],
+  [/\u039b/g, "\\Lambda "],
+  [/\u039e/g, "\\Xi "],
+  [/\u03a0/g, "\\Pi "],
+  [/\u03a3/g, "\\Sigma "],
+  [/\u03a6/g, "\\Phi "],
+  [/\u03a8/g, "\\Psi "],
+  [/\u03a9/g, "\\Omega "],
+];
+
+const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+
+function normalizeFormulaForKatex(rawFormula: string): string {
+  let formula = /\\\\[A-Za-z]/.test(rawFormula)
+    ? rawFormula.replace(/\\\\/g, "\\")
+    : rawFormula;
+  for (const [pattern, replacement] of UNICODE_TO_KATEX) {
+    formula = formula.replace(pattern, replacement);
+  }
+  return formula.trim();
+}
+
+function renderKatexFormula(formula: string, display: boolean): string | null {
+  const baseOptions = {
+    displayMode: display,
+    strict: "ignore" as const,
+    trust: false,
+    output: "htmlAndMathml" as const,
+    macros: { ...KATEX_MACROS },
+  };
+  try {
+    return katex.renderToString(formula, {
+      ...baseOptions,
+      throwOnError: true,
+    });
+  } catch {
+    // Repair common LLM delimiter slips (unmatched \left/\right) and retry.
+    const repaired = formula
+      .replace(/\\left(?![([|.{}\\])/g, "")
+      .replace(/\\right(?![)\]|.{}\\])/g, "");
+    try {
+      return katex.renderToString(repaired, {
+        ...baseOptions,
+        throwOnError: true,
+      });
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Renders mixed prose and inline/display KaTeX math into `root`.
+ *
+ * Preserves escaped currency `\$`, ignores non-math prose spans between stray
+ * dollar signs, normalizes Unicode math symbols inside formulas, and falls back
+ * to readable plain text instead of raw broken LaTeX on malformed expressions.
+ */
 export function appendRichText(
   doc: Document,
   root: HTMLElement,
   text: string,
   attachmentID: number,
 ): void {
-  text = text.replace(/\\\$/g, "$");
+  const ESCAPED_DOLLAR = "\uE000";
+  const safeText = text.replace(/\\\$/g, ESCAPED_DOLLAR);
   const pattern =
-    /(\$\$[\s\S]*?\$\$|\$[\s\S]*?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g;
+    /(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$(?!\s)[^$\n]+?(?<!\s)\$)/g;
   let cursor = 0;
   let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text))) {
-    root.append(doc.createTextNode(text.slice(cursor, match.index)));
+  while ((match = pattern.exec(safeText))) {
     const token = match[0];
+    const isSingleDollar =
+      token.startsWith("$") && !token.startsWith("$$") && token.endsWith("$");
     const display =
       (token.startsWith("$$") && token.endsWith("$$")) ||
       (token.startsWith("\\[") && token.endsWith("\\]"));
@@ -2807,30 +3096,61 @@ export function appendRichText(
           token.startsWith("\\(") ? 2 : 1,
           -(token.endsWith("\\)") ? 2 : 1),
         );
-    const formula = /\\\\[A-Za-z]/.test(rawFormula)
-      ? rawFormula.replace(/\\\\/g, "\\")
-      : rawFormula;
-    const wrapper = createHtmlElement(doc, "span", {
-      className: "dsat-ws-katex",
-    });
-    try {
-      wrapper.innerHTML = katex.renderToString(formula, {
-        displayMode: display,
-        throwOnError: true,
-        strict: "ignore",
-        trust: false,
-        output: "htmlAndMathml",
+
+    // Guard against currency ranges ("$5 million and $10 million") or stray `$`
+    // accidentally spanning CJK prose.
+    if (
+      isSingleDollar &&
+      ((CJK_CHAR.test(rawFormula) &&
+        !/\\(?:text|mathrm|operatorname)\{/.test(rawFormula)) ||
+        (/^\d+(?:[.,]\d+)?\s+[A-Za-z]/.test(rawFormula) &&
+          !/[=<>^_\\]/.test(rawFormula)))
+    ) {
+      continue;
+    }
+
+    if (match.index > cursor) {
+      root.append(
+        doc.createTextNode(
+          safeText.slice(cursor, match.index).replaceAll(ESCAPED_DOLLAR, "$"),
+        ),
+      );
+    }
+
+    const formula = normalizeFormulaForKatex(
+      rawFormula.replaceAll(ESCAPED_DOLLAR, "\\$"),
+    );
+    const html = formula ? renderKatexFormula(formula, display) : null;
+    if (html) {
+      const wrapper = createHtmlElement(doc, "span", {
+        className: "dsat-ws-katex",
       });
+      wrapper.innerHTML = html;
       root.append(wrapper);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logger.warn("workspace", `KaTeX formula render failed: ${message}`);
-      appendViewLog("error", `公式渲染失败：${message}`, attachmentID);
-      root.append(doc.createTextNode(token));
+    } else {
+      const fallback = stripLatexMarkup(
+        rawFormula.replaceAll(ESCAPED_DOLLAR, "$"),
+      );
+      logger.warn(
+        "workspace",
+        `KaTeX formula render failed, using plain fallback: ${rawFormula.slice(0, 80)}`,
+      );
+      appendViewLog(
+        "info",
+        `公式已降级为纯文本显示：${fallback.slice(0, 60)}`,
+        attachmentID,
+      );
+      root.append(doc.createTextNode(fallback));
     }
     cursor = match.index + token.length;
   }
-  root.append(doc.createTextNode(text.slice(cursor)));
+  if (cursor < safeText.length) {
+    root.append(
+      doc.createTextNode(
+        safeText.slice(cursor).replaceAll(ESCAPED_DOLLAR, "$"),
+      ),
+    );
+  }
 }
 
 function sanitizeMathML(doc: Document, source: string): Element | null {
@@ -2923,24 +3243,27 @@ function mirrorScroll(from: HTMLElement, to: HTMLElement): void {
  */
 const programmaticScroll = new WeakMap<
   HTMLElement,
-  { top: number; left: number }
+  { top: number; left: number; until: number }
 >();
 
 /** Scrolls a pane, recording the offset so the echo is not mistaken for input. */
 function setScrollTop(element: HTMLElement, value: number): void {
   const max = Math.max(0, element.scrollHeight - element.clientHeight);
   const clamped = Math.min(Math.max(0, Math.round(value)), max);
+  const until = Date.now() + 120;
   if (Math.abs(element.scrollTop - clamped) < 1) {
     // Nothing to do: writing the same offset again is what makes a pane quiver.
     programmaticScroll.set(element, {
       top: element.scrollTop,
       left: element.scrollLeft,
+      until,
     });
     return;
   }
   programmaticScroll.set(element, {
     top: clamped,
     left: element.scrollLeft,
+    until,
   });
   element.scrollTop = clamped;
 }
@@ -2948,16 +3271,19 @@ function setScrollTop(element: HTMLElement, value: number): void {
 function setScrollLeft(element: HTMLElement, value: number): void {
   const max = Math.max(0, element.scrollWidth - element.clientWidth);
   const clamped = Math.min(Math.max(0, Math.round(value)), max);
+  const until = Date.now() + 120;
   if (Math.abs(element.scrollLeft - clamped) < 1) {
     programmaticScroll.set(element, {
       top: element.scrollTop,
       left: element.scrollLeft,
+      until,
     });
     return;
   }
   programmaticScroll.set(element, {
     top: element.scrollTop,
     left: clamped,
+    until,
   });
   element.scrollLeft = clamped;
 }
@@ -2968,12 +3294,27 @@ function setScrollPosition(
 ): void {
   const topMax = Math.max(0, element.scrollHeight - element.clientHeight);
   const leftMax = Math.max(0, element.scrollWidth - element.clientWidth);
-  const top = Math.min(topMax, Math.max(0, position.verticalRatio * topMax));
+  const top = Math.min(
+    topMax,
+    Math.max(0, Math.round(position.verticalRatio * topMax)),
+  );
   const left = Math.min(
     leftMax,
-    Math.max(0, position.horizontalRatio * leftMax),
+    Math.max(0, Math.round(position.horizontalRatio * leftMax)),
   );
-  programmaticScroll.set(element, { top, left });
+  const until = Date.now() + 120;
+  if (
+    Math.abs(element.scrollTop - top) < 1 &&
+    Math.abs(element.scrollLeft - left) < 1
+  ) {
+    programmaticScroll.set(element, {
+      top: element.scrollTop,
+      left: element.scrollLeft,
+      until,
+    });
+    return;
+  }
+  programmaticScroll.set(element, { top, left, until });
   element.scrollTop = top;
   element.scrollLeft = left;
 }
@@ -2981,10 +3322,15 @@ function setScrollPosition(
 /** True when the pane's current offset is one this code wrote. */
 function isOwnScroll(element: HTMLElement): boolean {
   const expected = programmaticScroll.get(element);
+  if (!expected) {
+    return false;
+  }
+  if (Date.now() <= expected.until) {
+    return true;
+  }
   return (
-    expected !== undefined &&
-    Math.abs(element.scrollTop - expected.top) < 1.5 &&
-    Math.abs(element.scrollLeft - expected.left) < 1.5
+    Math.abs(element.scrollTop - expected.top) < 3 &&
+    Math.abs(element.scrollLeft - expected.left) < 3
   );
 }
 

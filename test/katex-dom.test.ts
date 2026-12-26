@@ -254,4 +254,27 @@ describe("KaTeX in Zotero DOM", function () {
     assert.equal(leadIn.style.top, "10px");
     assert.isAtMost(leadIn.getBoundingClientRect().height, 13);
   });
+
+  it("preserves currency dollars while rendering Unicode math and macros", function () {
+    const doc = Zotero.getMainWindow().document;
+    appendRichText(
+      doc,
+      host,
+      "成本从 \\$100 降至 $5 million and $10 million，且满足 $\\bm{x} ∈ ℝ^d, α ≤ β$。",
+      0,
+    );
+
+    assert.isNotNull(host.querySelector(".katex"));
+    assert.include(host.textContent ?? "", "$100");
+    assert.include(host.textContent ?? "", "$5 million and $10 million");
+  });
+
+  it("falls back cleanly to plain text on malformed KaTeX syntax", function () {
+    const doc = Zotero.getMainWindow().document;
+    appendRichText(doc, host, "结果满足 $\\frac{a}{b$ 约束。", 0);
+
+    assert.isNull(host.querySelector(".katex"));
+    assert.notInclude(host.textContent ?? "", "$\\frac");
+    assert.include(host.textContent ?? "", "约束。");
+  });
 });

@@ -31,7 +31,7 @@
  * table's dominant font, excludes similar colon-aligned caption rows, and joins
  * tall formula-cell fragments into the same protected table.
  */
-export const SEGMENTER_VERSION = 17;
+export const SEGMENTER_VERSION = 21;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -77,6 +77,16 @@ export function looksLikeReference(text: string): boolean {
   if (trimmed.length < 25) {
     return false;
   }
+  // Figure, table, and callout-box captions often cite many authors with
+  // initials and years (e.g. "FIGURE 3 ... (K. Laskowski & J. Jolles, 2021)")
+  // and must never be suppressed as bibliography entries.
+  if (
+    /^(?:f\s*i\s*g(?:\s*u\s*r\s*e)?\.?|t\s*a\s*b\s*l\s*e|b\s*o\s*x|s\s*c\s*h\s*e\s*m\s*e|p\s*l\s*a\s*t\s*e|图|表)\s*[A-Za-z]?\d+/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
   const markers = [
     /\(\d{4}[a-z]?\)/, // (2019)
     /\b\d{4}\b/, // 2019
@@ -89,45 +99,33 @@ export function looksLikeReference(text: string): boolean {
     // A numbered entry only has to look like a citation, not like prose.
     return markerCount >= 2 || /,\s*[A-Z]/.test(trimmed);
   }
+  // Strip APA year-period "(2018)." before counting sentence openings so an
+  // APA entry ("Author (2018). Title. Journal...") counts as 1 opening rather
+  // than 2, while multi-sentence review prose still has >= 2 real openings.
+  const withoutYearPeriod = trimmed.replace(/\(\d{4}[a-z]?\)\./g, "(year)");
+  const sentenceOpenings = (withoutYearPeriod.match(SENTENCE_OPENING) ?? [])
+    .length;
+  // A single unnumbered bibliography entry never reads like multi-sentence
+  // review prose (e.g. 10+ citations with author initials across several
+  // sentences, or a long body paragraph).
+  if (sentenceOpenings >= 2 || trimmed.length > 450) {
+    return false;
+  }
   // Continuations start lowercase ("mental robotics, IEEE Trans. ...") and are
-  // dense with citation punctuation.
+  // dense with citation punctuation, whereas a cross-column body paragraph
+  // continuation carries multiple running sentences and is much longer.
   const startsLowercase = /^[a-z]/.test(trimmed);
   const commas = (trimmed.match(/,/g) ?? []).length;
   if (startsLowercase) {
-    return markerCount >= 2 && commas >= 2;
+    return markerCount >= 2 && commas >= 2 && trimmed.length < 320;
   }
   /**
    * An uppercase start is only a reference when the entry actually carries the
    * marks of one: author initials ("Song, Y., Shi, K."), a joined author list
    * ("A & B") or a quoted article title ("Sukhatme, “Collision ... learning,”").
-   *
-   * Comma count alone is not enough. A body paragraph that discusses several
-   * works - "was by Khatib (1986), who used ... The social potential fields
-   * framework (Reif and Wang 1999) considers ... Later, Spears et al. (2004)
-   * proposed" - carries two year markers and eight commas, so it was read as a
-   * bibliography continuation and never sent for translation. That is how a
-   * whole paragraph came out untranslated on a page whose other paragraphs were
-   * translated.
    */
   const initials = (trimmed.match(/\b[A-Z]\./g) ?? []).length;
-  /**
-   * An ampersand is only evidence of an author list once the block has been
-   * ruled out as running prose.
-   *
-   * A body paragraph continued from the previous page can open with the author
-   * list it cites - "Bashyal & Venyaminov, 2008; Goodrich et al., 2011. One
-   * refers to “assistive swarming” (Penders et al., 2011), whenever the human
-   * being is integrated into the swarm ..." - which carries two year markers,
-   * eight commas and an ampersand, so the rule below read it as a bibliography
-   * continuation and it was never translated. That is how a whole paragraph came
-   * out in English on a page whose other paragraphs were translated.
-   *
-   * The initials and quoted-title signals keep their meaning: those really are
-   * bibliography shapes, and dropping them would send every reference entry to
-   * the translator.
-   */
-  const joinedAuthors =
-    trimmed.includes("&") && (trimmed.match(SENTENCE_OPENING) ?? []).length < 2;
+  const joinedAuthors = trimmed.includes("&");
   return (
     markerCount >= 2 &&
     commas >= 3 &&
@@ -146,6 +144,21 @@ export function isReferenceHeading(text: string): boolean {
     return false;
   }
   return /^(?:(?:\d+(?:\.\d+)*)[.)]?\s+)?(?:references(?: and notes)?|bibliography|works cited|literature cited|参考文献|引用文献|参考资料)[\s:：.]*$/i.test(
+    normalized,
+  );
+}
+
+/**
+ * True for major post-reference sections (appendices, supplementary material,
+ * Nature-style Methods, ethics/acknowledgements) that should resume normal
+ * prose translation instead of being suppressed as bibliography entries.
+ */
+export function isPostReferenceSectionHeading(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, " ");
+  if (!normalized || normalized.length > 80) {
+    return false;
+  }
+  return /^(?:(?:[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|supplementary\s+(?:material|materials|information|data|notes|methods)|methods|online\s+methods|acknowledg(?:e)?ments?|ethics\s+statement|broader\s+impact|reproducibility\s+statement|author\s+contributions?|competing\s+interests?|data\s+availability|code\s+availability|附录(?:\s*[A-Z0-9]+)?|补充材料|致谢)(?:[\s:：.-].*)?$/i.test(
     normalized,
   );
 }
@@ -243,20 +256,29 @@ export function looksLikeProseLine(text: string): boolean {
   const letterShare = letters / compact.length;
 
   /**
+   * Strip leading list/section numbers, citations, or opening quotes before
+   * checking whether the line opens with a word: headings like "3.2 Methods",
+   * list items like "(1) First, we...", and quoted clauses are prose, not math.
+   */
+  const withoutLeadMarker = trimmed.replace(
+    /^(?:(?:\d+(?:\.\d+)*[.)]?|\([A-Za-z0-9]{1,3}\)|\[\d{1,3}\]|[•·‣▪◦●○◆■□-])\s+|[“"'([]+)/u,
+    "",
+  );
+
+  /**
    * Two shapes read as prose:
    *
-   *   1. a sentence that opens with a word - "where T is the total number of
-   *      time steps and v̄ is the average velocity ...";
+   *   1. a sentence that opens with a word (optionally after a list/section
+   *      marker) - "where T is the total number of time steps...";
    *   2. a sentence that *opens with an inline symbol* and is otherwise all
    *      words - "[vx, vy] and angular velocity ω. We use a total of 5 robots",
    *      "π̂ to clone the expert policy π. The input to the MLP consists".
-   *
-   * The second shape is why an opening-word test alone was not enough: those
-   * lines were still held back from translation. It demands a higher letter
-   * share so that an equation which merely trails a clause - "L = λvℒv + ...,
-   * where λ are the weights", letter share ≈0.5 - is still read as a formula.
    */
-  if (/^[A-Za-z]{2,}/.test(trimmed) && words >= 3 && letterShare >= 0.45) {
+  if (
+    /^[A-Za-z]{2,}/.test(withoutLeadMarker) &&
+    words >= 3 &&
+    letterShare >= 0.45
+  ) {
     return true;
   }
   return words >= 5 && letterShare >= 0.7;
@@ -866,7 +888,19 @@ function isSymbolToken(token: string): boolean {
 
 export function looksLikeSymbolText(text: string): boolean {
   if (SYMBOL_FONT_ARTEFACT.test(text)) {
-    return true;
+    // A real multi-word sentence that merely contains one fraction slash (1⁄2)
+    // or a single stray PDF glyph artefact must stay prose rather than turning
+    // the entire paragraph into an untranslated formula block.
+    if (!hasNaturalLanguageClause(text)) {
+      return true;
+    }
+    const artefacts = (
+      text.match(new RegExp(SYMBOL_FONT_ARTEFACT.source, "g")) ?? []
+    ).length;
+    const words = (text.match(/\b[A-Za-z]{3,}\b/g) ?? []).length;
+    if (artefacts >= 3 && artefacts >= words) {
+      return true;
+    }
   }
   const compact = text.replace(/\s+/g, "");
   if (compact.length < 4) {

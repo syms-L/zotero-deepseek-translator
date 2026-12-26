@@ -305,6 +305,7 @@ export class AutoDispatcher implements Dispatcher {
   constructor(
     providers: Array<{ provider: TranslationProvider; model: string }>,
     private readonly probeTimeoutMs: number,
+    private readonly llmTimeoutMs = 30_000,
   ) {
     this.entries = providers.map((entry) => ({
       provider: entry.provider,
@@ -344,7 +345,11 @@ export class AutoDispatcher implements Dispatcher {
     if (start < 0) {
       start = 0;
     }
-    const deadline = Date.now() + SEGMENT_BUDGET_MS;
+    const hasLlm = healthy.some((entry) => entry.provider.kind === "llm");
+    const segmentBudgetMs = hasLlm
+      ? Math.max(SEGMENT_BUDGET_MS, this.llmTimeoutMs + 10_000)
+      : SEGMENT_BUDGET_MS;
+    const deadline = Date.now() + segmentBudgetMs;
     let lastError: TranslationError | null = null;
     for (let i = 0; i < healthy.length; i++) {
       request.signal.throwIfCancelled();
@@ -353,9 +358,13 @@ export class AutoDispatcher implements Dispatcher {
         break;
       }
       const entry = healthy[(start + i) % healthy.length];
+      const entryBudgetMs =
+        entry.provider.kind === "llm"
+          ? Math.max(ATTEMPT_BUDGET_MS, this.llmTimeoutMs)
+          : ATTEMPT_BUDGET_MS;
       const attempt = new AttemptDeadline(
         request.signal,
-        Math.min(remaining, ATTEMPT_BUDGET_MS),
+        Math.min(remaining, entryBudgetMs),
       );
       try {
         const response = await entry.provider.translate(
@@ -525,7 +534,11 @@ async function createAutoDispatcher(
     MODULE,
     `auto mode pool: ${entries.map((entry) => entry.provider.id).join(", ")}`,
   );
-  return new AutoDispatcher(entries, settings.probeTimeoutMs);
+  return new AutoDispatcher(
+    entries,
+    settings.probeTimeoutMs,
+    settings.timeoutMs,
+  );
 }
 
 /**

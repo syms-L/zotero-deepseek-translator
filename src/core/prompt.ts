@@ -1,14 +1,17 @@
 /**
- * Default system prompt for academic translation.
+ * Default system prompts for academic translation.
  *
- * Every rule below exists because of a concrete failure mode; they mirror the
- * requirements in the project brief (section 6.5) and the handling of formulas
- * and figures the user asked for.
+ * Two distinct prompt builders exist so the plain-text/placeholder path and the
+ * LLM rich-text KaTeX JSON path never contradict each other:
+ *   - `buildSystemPrompt` for plain-text and placeholder-protected translation
+ *     (selection popup, non-rich callers);
+ *   - `buildRichSystemPrompt` for LLM paragraph translation that outputs a JSON
+ *     object with inline KaTeX `$...$` formulas.
  */
 
 import type { InlineFormulaRun } from "./types";
 
-export const PROMPT_VERSION = 8;
+export const PROMPT_VERSION = 9;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",
@@ -20,13 +23,27 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "4. Preserve citation markers, reference numbers, figure/table/equation numbers exactly as written (e.g. [12], (Smith et al., 2019), Fig. 3, Eq. (2), Table 1).",
   "5. Keep terminology consistent throughout. Do not expand an abbreviation unless the source text defines it.",
   "6. Do not omit, merge or reorder content. Translate every sentence you are given.",
-  "7. The user message may contain reference context (previous or neighbouring paragraphs). Use it only to resolve terminology and pronouns; never translate it and never include it in the output.",
+  "7. The user message may contain reference context (document topic, previous or neighbouring paragraphs). Use it only to resolve terminology and pronouns; never translate it and never include it in the output.",
   "8. If the text you are given is not prose but a formula, an equation list, a table of numbers or a reference entry, return it unchanged.",
   "9. The source may contain placeholders of the form \u27e60\u27e7, \u27e61\u27e7 and so on, each standing for a formula or symbol that must not be translated. Copy every placeholder into the translation exactly as written, in the same position, and never translate, space out, renumber, drop or explain it.",
   "10. The user message may also contain a <formula_map> explaining what each placeholder represents. Use it only to understand the mathematical meaning. In the output, reproduce only the placeholder identifier, never the mapped formula, and never include the formula map itself.",
   "11. Never add markup of your own. Do not wrap anything in \\(...\\), \\[...\\], \\text{...} or any other command, and never spell a symbol as a command name. Write what you see - write t, not \\(t\\) or \\tau.",
   "",
   "Output the translation only. No preamble, no notes, no quotes.",
+].join("\n");
+
+export const DEFAULT_RICH_SYSTEM_PROMPT = [
+  "You are a professional academic translator. Translate the text inside <text_to_translate> into the requested target language.",
+  "",
+  "Rules:",
+  "1. Be faithful and complete. Translate every sentence in <text_to_translate> without omitting, summarizing, or adding commentary.",
+  "2. Use accurate, fluent academic prose in the target language. Keep domain terminology consistent with <document_topic> and surrounding context; do not expand abbreviations unless the source defines them.",
+  "3. Inline mathematics: identify genuine mathematical expressions (variables, subscripts/superscripts, Greek symbols, operators, equations, norms, sets) and format them inline with standard KaTeX-compatible LaTeX inside paired $...$ delimiters.",
+  "4. Do NOT wrap ordinary prose numbers, years, percentages, section numbers, citation markers ([12], (Smith et al., 2019)), figure/table/equation labels (Fig. 3, Table 1, Eq. (2)), URLs, DOIs, code identifiers, currency values, or plain acronyms (e.g. CNN, LLM, RGB) in $...$. Keep them as plain text.",
+  "5. PDF text layers occasionally flatten subscripts/superscripts or split math glyphs. Restore the intended mathematical notation faithfully from context without solving, simplifying, or inventing formulas.",
+  "6. Inside $...$, use only standard KaTeX commands (never raw Unicode math characters such as α, ×, ≤, ∈) and ensure every opening $ has a matching closing $ on the same expression.",
+  "7. Reference context (<document_topic>, <previous_context>, <following_context>, <continuation_context>) is background only: never translate it and never repeat it in the output.",
+  '8. Output format: return a single valid JSON object only, with no markdown code fences and no extra text: {"translation": "..."}. Escape every LaTeX backslash as \\\\ inside the JSON string.',
 ].join("\n");
 
 export interface PromptOptions {
@@ -39,9 +56,35 @@ export interface PromptOptions {
 }
 
 export function buildSystemPrompt(options: PromptOptions): string {
-  const base = options.customPrompt?.trim()
-    ? options.customPrompt.trim()
-    : DEFAULT_SYSTEM_PROMPT;
+  const custom = options.customPrompt?.trim();
+  const base =
+    custom && custom !== DEFAULT_SYSTEM_PROMPT ? custom : DEFAULT_SYSTEM_PROMPT;
+  return appendLanguageAndReferenceRules(base, options);
+}
+
+/**
+ * Clean, non-contradictory system prompt for LLM rich-text JSON + KaTeX mode.
+ * If the user configured a custom prompt, it is preserved as domain/style
+ * guidance while keeping the JSON + KaTeX output contract explicit.
+ */
+export function buildRichSystemPrompt(options: PromptOptions): string {
+  const custom = options.customPrompt?.trim();
+  const isCustom = !!custom && custom !== DEFAULT_SYSTEM_PROMPT;
+  const base = isCustom
+    ? [
+        DEFAULT_RICH_SYSTEM_PROMPT,
+        "",
+        "Additional user translation instructions (follow these for tone and terminology while keeping the JSON and KaTeX format above):",
+        custom,
+      ].join("\n")
+    : DEFAULT_RICH_SYSTEM_PROMPT;
+  return appendLanguageAndReferenceRules(base, options);
+}
+
+function appendLanguageAndReferenceRules(
+  base: string,
+  options: PromptOptions,
+): string {
   const lines = [
     base,
     "",
@@ -60,7 +103,7 @@ export function buildSystemPrompt(options: PromptOptions): string {
   }
   if (!options.translateReferences) {
     lines.push(
-      "If the text is part of a bibliography or reference list, return it unchanged instead of translating it.",
+      "If <text_to_translate> is purely a bibliography/reference entry, keep it unchanged.",
     );
   }
   return lines.join("\n");
@@ -121,12 +164,16 @@ function formulaPlaceholder(index: number): string {
 
 export interface SegmentPromptInput {
   sourceText: string;
+  /** Brief paper title / topic anchor from page 1 for cross-page consistency. */
+  documentTopic?: string;
   /** Previous segment of the same document, for terminology continuity. */
   previous?: { sourceText: string; targetText?: string | null };
   /** Following segment's source text, as background only. */
   nextSourceText?: string;
   /** True when this block continues a paragraph across a page or column. */
   continuation?: boolean;
+  /** Total character budget for context blocks (defaults to 1800). */
+  maxContextChars?: number;
 }
 
 /**
@@ -135,22 +182,36 @@ export interface SegmentPromptInput {
  * (requirement 6.4: each request must distinguish the two).
  */
 export function buildUserPrompt(input: SegmentPromptInput): string {
+  const budget = Math.max(0, input.maxContextChars ?? 1800);
+  const topicCap = Math.min(280, Math.round(budget * 0.2));
+  const prevSourceCap = Math.min(700, Math.round(budget * 0.3));
+  const prevTargetCap = Math.min(700, Math.round(budget * 0.3));
+  const nextCap = Math.min(500, Math.round(budget * 0.2));
+
   const parts: string[] = [];
-  if (input.previous) {
+  if (budget > 0 && input.documentTopic?.trim()) {
+    parts.push(
+      "<document_topic>",
+      truncate(input.documentTopic.trim(), topicCap),
+      "</document_topic>",
+      "",
+    );
+  }
+  if (budget > 0 && input.previous) {
     parts.push(
       "<previous_context>",
-      `SOURCE: ${truncate(input.previous.sourceText)}`,
+      `SOURCE: ${truncate(input.previous.sourceText, prevSourceCap)}`,
       ...(input.previous.targetText
-        ? [`TRANSLATION: ${truncate(input.previous.targetText)}`]
+        ? [`TRANSLATION: ${truncate(input.previous.targetText, prevTargetCap)}`]
         : []),
       "</previous_context>",
       "",
     );
   }
-  if (input.nextSourceText) {
+  if (budget > 0 && input.nextSourceText) {
     parts.push(
       "<following_context>",
-      truncate(input.nextSourceText),
+      truncate(input.nextSourceText, nextCap),
       "</following_context>",
       "",
     );
@@ -158,7 +219,7 @@ export function buildUserPrompt(input: SegmentPromptInput): string {
   if (input.continuation) {
     parts.push(
       "<continuation_context>",
-      "The text to translate continues a paragraph across a page or column boundary. Use the adjacent source as context for pronouns, terminology and sentence connection, but output only the current text and do not repeat the context.",
+      "The text inside <text_to_translate> continues a sentence or paragraph across a page or column boundary. Use adjacent context for pronouns, terminology, and sentence flow, but output ONLY the translation of <text_to_translate> without repeating the context.",
       "</continuation_context>",
       "",
     );
@@ -174,5 +235,8 @@ export function buildUserPrompt(input: SegmentPromptInput): string {
 }
 
 function truncate(text: string, maxChars = 600): string {
+  if (maxChars <= 0) {
+    return "";
+  }
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }

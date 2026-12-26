@@ -244,11 +244,41 @@ const GUTTER_EDGE_TOLERANCE = 2.5;
  */
 const NESTED_GUTTER_DISTANCE = 18;
 /**
- * How far a row may sit outside a corridor's supporting rows and still be split
- * at it. Covers a band's first/last line when it happens to lack the wide space
- * the rest of the band has.
+ * Collapses letter-spaced uppercase publisher labels (e.g. Wiley/Springer/Nature
+ * `"F I G U R E 2"` -> `"FIGURE 2"`, `"TA B L E 1"` -> `"TABLE 1"`,
+ * `"K E Y W O R D S"` -> `"KEYWORDS"`, `"R E V I E W"` -> `"REVIEW"`) so
+ * caption protection, reference filtering, and LLM input see clean words.
  */
-const GUTTER_Y_MARGIN = 12;
+const LETTER_SPACED_LABEL_PATTERNS: ReadonlyArray<[RegExp, string]> = [
+  [/^F\s*I\s*G\s*U\s*R\s*E(?=\s*[A-Za-z]?\d)/i, "FIGURE"],
+  [/^F\s*I\s*G\.?(?=\s*[A-Za-z]?\d)/i, "FIG."],
+  [/^T\s*A\s*B\s*L\s*E(?=\s*[A-Za-z]?\d)/i, "TABLE"],
+  [/^B\s*O\s*X(?=\s*[A-Za-z]?\d)/i, "BOX"],
+  [/^S\s*C\s*H\s*E\s*M\s*E(?=\s*[A-Za-z]?\d)/i, "SCHEME"],
+  [/^P\s*L\s*A\s*T\s*E(?=\s*[A-Za-z]?\d)/i, "PLATE"],
+  [/^K\s*E\s*Y\s*W\s*O\s*R\s*D\s*S$/i, "KEYWORDS"],
+  [/^K\s*E\s*Y\s+W\s*O\s*R\s*D\s*S$/i, "KEY WORDS"],
+  [/^A\s*B\s*S\s*T\s*R\s*A\s*C\s*T$/i, "ABSTRACT"],
+  [/^R\s*E\s*V\s*I\s*E\s*W$/i, "REVIEW"],
+  [/^R\s*E\s*F\s*E\s*R\s*E\s*N\s*C\s*E\s*S$/i, "REFERENCES"],
+];
+
+export function normalizeSpacedLabel(text: string): string {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  for (const [pattern, replacement] of LETTER_SPACED_LABEL_PATTERNS) {
+    if (pattern.test(trimmed)) {
+      return trimmed.replace(pattern, replacement);
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * How far a row may sit outside a corridor's supporting rows and still be split
+ * at it. Covers a band's first/last line (including an indented right-column
+ * opening line at a standard 13-15pt leading) when it lacks a matching gap edge.
+ */
+const GUTTER_Y_MARGIN = 15;
 /** The whole run after a gap that is just an equation number, e.g. "(2)". */
 const EQUATION_NUMBER_RUN = /^\(\d{1,3}[a-z]?\)$/;
 
@@ -267,10 +297,11 @@ const FRAGMENT_FONT_SHARE = 0.8;
  */
 const FRAGMENT_MAX_CHARS = 4;
 
-/** A line that opens a list item: it starts a block of its own. */
-const BULLET_START = /^[•·‣▪◦●○◆■□※*]\s*/u;
+/** A line that opens a list or checklist item: it starts a block of its own. */
+const BULLET_START = /^[•·‣▪◦●○◆■□※*☐☑✓✔❍❑❏❐]\s*/u;
 /**
- * A line that opens a *numbered* list item ("1. ", "2) ").
+ * A line that opens a *numbered* or checklist-labeled list item ("1. ", "2) ",
+ * "A1. ").
  *
  * The bullet rule above only sees symbol markers, so a numbered list was read
  * as running prose: the item that started mid-paragraph was glued to the
@@ -285,7 +316,7 @@ const BULLET_START = /^[•·‣▪◦●○◆■□※*]\s*/u;
  * wrapped onto a new line, looks exactly like a list marker, and treating it
  * as one cut the sentence in two.
  */
-const NUMBERED_ITEM_START = /^\d{1,2}[.)]\s+\S/u;
+const NUMBERED_ITEM_START = /^(?:[A-Z]?\d{1,2})[.)]\s+\S/u;
 /**
  * A line that ends a sentence.
  *
@@ -312,6 +343,12 @@ const TABLE_ROW_TOLERANCE = 2.5;
 /** Slack for a real table that merely touches a figure region's edge. */
 const TABLE_FIGURE_TOLERANCE = 2;
 
+/** A group of vertically stacked, identical-width shaded row bands (zebra table). */
+interface ZebraGroup {
+  rect: BlockRect;
+  stripes: BlockRect[];
+}
+
 export async function extractPageLayout(
   attachmentID: number,
   pageIndex: number,
@@ -319,10 +356,14 @@ export async function extractPageLayout(
   const handle = await getPageHandle(attachmentID, pageIndex);
   let images: BlockRect[] = [];
   let figures: BlockRect[] = [];
+  let zebraGroups: ZebraGroup[] = [];
+  let hRules: BlockRect[] = [];
   try {
     const geometry = await collectFigureGeometry(handle);
     images = geometry.images;
     figures = geometry.figures;
+    zebraGroups = geometry.zebraGroups;
+    hRules = geometry.hRules;
   } catch (error) {
     logger.debug(
       MODULE,
@@ -332,13 +373,26 @@ export async function extractPageLayout(
     );
   }
   const content = await handle.page.getTextContent();
-  const { lines, corridors, tables } = buildLines(
-    content.items,
-    handle,
+  const { lines, corridors, tables, activeFigures, rowDividerBands } =
+    buildLines(
+      content.items,
+      handle,
+      handle.width,
+      handle.height,
+      figures,
+      images,
+      zebraGroups,
+      hRules,
+    );
+  const blocks = groupBlocks(
+    lines,
     handle.width,
-    figures,
+    handle.height,
+    corridors,
+    tables,
+    activeFigures,
+    rowDividerBands,
   );
-  const blocks = groupBlocks(lines, handle.width, corridors, tables, figures);
 
   logger.debug(
     MODULE,
@@ -373,36 +427,131 @@ function buildLines(
     viewportTransform: number[];
   },
   pageWidth: number,
+  pageHeight: number,
   figures: BlockRect[],
-): { lines: Line[]; corridors: Corridor[]; tables: TableRegion[] } {
-  const chars: TextChar[] = [];
-  const captionBaselines = items
-    .filter(
-      (item) => item.str?.trim() && FIGURE_CAPTION_START.test(item.str.trim()),
-    )
-    .map((item) => item.transform[5]);
-  let figureChars = 0;
+  images: BlockRect[] = [],
+  zebraGroups: ZebraGroup[] = [],
+  hRules: BlockRect[] = [],
+): {
+  lines: Line[];
+  corridors: Corridor[];
+  tables: TableRegion[];
+  activeFigures: BlockRect[];
+  rowDividerBands: ZebraGroup[];
+} {
+  const rawChars: Array<{ char: TextChar; rawY: number }> = [];
   for (const item of items) {
     if (!item.str || !item.str.trim()) {
       continue;
     }
     const m = handle.util.transform(handle.viewportTransform, item.transform);
+    // Drop vertically rotated text (e.g. 90-degree arXiv margin stamps,
+    // rotated plot y-axis titles, vertical watermarks) so it never merges into
+    // horizontal body paragraphs at the same y coordinate.
+    if (Math.abs(m[1]) > Math.abs(m[0]) * 0.5) {
+      continue;
+    }
     const fontSize = Math.hypot(m[2], m[3]) || item.height || 10;
     const x = m[4];
     // The viewport transform already flips pdf.js's y-up user space into y-down
     // page space, so m[5] is the baseline measured from the top. Negating it
     // here flipped the whole page and scattered every block.
     const baseline = m[5];
-    const char: TextChar = {
-      str: item.str,
-      x,
-      x1: x + (item.width || 0),
-      baseline,
-      top: baseline - fontSize * 0.85,
-      bottom: baseline + fontSize * 0.3,
-      fontSize,
-      fontName: item.fontName ?? "",
-    };
+    rawChars.push({
+      rawY: item.transform[5],
+      char: {
+        str: item.str,
+        x,
+        x1: x + (item.width || 0),
+        baseline,
+        top: baseline - fontSize * 0.85,
+        bottom: baseline + fontSize * 0.3,
+        fontSize,
+        fontName: item.fontName ?? "",
+      },
+    });
+  }
+
+  // Detect caption rows on assembled horizontal lines (not individual TextItems,
+  // because PDFs frequently split "FIGURE" and "2" into separate items or emit
+  // letter-spaced "F I G U R E 2") and protect the entire multi-line caption
+  // block from being dropped by figure padding or vector bounding boxes.
+  const { chars: protectedCaptionChars, boxes: protectedCaptionBoxes } =
+    findProtectedCaptionRegions(rawChars.map((entry) => entry.char));
+
+  // Reject vector-only "figure" regions that actually enclose multi-line body
+  // prose (e.g. shaded abstract boxes, framed callouts, underlined hyperlink
+  // paragraphs, or cover page borders). Real diagrams contain short labels, not
+  // paragraphs of running sentences.
+  const activeFigures = figures
+    .filter((rect) => {
+      const rectArea = Math.max(1, rect.width * rect.height);
+      const imageCoverage = images.reduce((sum, img) => {
+        const hit = intersectRects(rect, img);
+        return sum + (hit ? hit.width * hit.height : 0);
+      }, 0);
+      if (imageCoverage >= rectArea * 0.25) {
+        return true;
+      }
+      const inside = rawChars
+        .map((entry) => entry.char)
+        .filter((char) =>
+          insideRect(
+            (char.x + char.x1) / 2,
+            (char.top + char.bottom) / 2,
+            rect,
+          ),
+        );
+      if (inside.length < 4) {
+        return true;
+      }
+      const insideRows: TextChar[][] = [];
+      for (const char of [...inside].sort(
+        (a, b) => a.top - b.top || a.x - b.x,
+      )) {
+        const row = insideRows[insideRows.length - 1];
+        if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.5) {
+          row.push(char);
+        } else {
+          insideRows.push([char]);
+        }
+      }
+      let proseRows = 0;
+      let proseChars = 0;
+      for (const row of insideRows) {
+        const text = [...row]
+          .sort((a, b) => a.x - b.x)
+          .map((c) => c.str)
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (text.length >= 28 && looksLikeProseLine(text)) {
+          proseRows++;
+          proseChars += text.length;
+        }
+      }
+      if (proseRows >= 2 && proseChars >= 90) {
+        logger.debug(
+          MODULE,
+          `rejected prose-containing vector figure candidate: x ${rect.x.toFixed(0)}-${(
+            rect.x + rect.width
+          ).toFixed(0)} y ${rect.y.toFixed(0)}-${(rect.y + rect.height).toFixed(
+            0,
+          )} (${proseRows} prose rows, ${proseChars} chars)`,
+        );
+        return false;
+      }
+      return true;
+    })
+    .map((rect) => trimFigureAroundCaptions(rect, protectedCaptionBoxes));
+
+  const chars: TextChar[] = [];
+  let figureChars = 0;
+  for (const { char } of rawChars) {
+    if (protectedCaptionChars.has(char)) {
+      chars.push(char);
+      continue;
+    }
     /**
      * Text inside a figure region is part of the graphic - axis labels, diagram
      * box labels, legends. Translating it destroyed the figure, so it is dropped
@@ -410,18 +559,11 @@ function buildLines(
      * text must not be able to fake the page's column structure.
      */
     if (
-      figures.some((rect) => {
+      activeFigures.some((rect) => {
         const cx = (char.x + char.x1) / 2;
         const cy = (char.top + char.bottom) / 2;
         if (insideRect(cx, cy, rect)) {
           return true;
-        }
-        if (
-          captionBaselines.some(
-            (baseline) => Math.abs(baseline - item.transform[5]) < 0.5,
-          )
-        ) {
-          return false;
         }
         // Captions survive every pad zone: they are set at 7pt and up.
         if (char.fontSize >= FIGURE_PAD_MAX_FONT) {
@@ -445,7 +587,7 @@ function buildLines(
         );
       })
     ) {
-      figureChars += item.str.length;
+      figureChars += char.str.length;
       continue;
     }
     chars.push(char);
@@ -453,11 +595,17 @@ function buildLines(
   if (figureChars) {
     logger.debug(
       MODULE,
-      `dropped ${figureChars} char(s) inside ${figures.length} figure region(s)`,
+      `dropped ${figureChars} char(s) inside ${activeFigures.length} figure region(s)`,
     );
   }
   if (!chars.length) {
-    return { lines: [], corridors: [], tables: [] };
+    return {
+      lines: [],
+      corridors: [],
+      tables: [],
+      activeFigures,
+      rowDividerBands: [],
+    };
   }
   // PDF y grows upwards; negating it makes "top" increase downwards, which
   // matches every other coordinate in this code base.
@@ -544,18 +692,34 @@ function buildLines(
    */
   const allGutters = detectGutters(rows, pageWidth);
   /**
-   * Three or more gutters running through the same rows are a table's grid, not
-   * the page's columns: they must not split anything (that is what turned every
-   * cell into its own segment) and they must not constrain the prose around
-   * them.
+   * Detect multi-column tables from:
+   *  1. 3+ gutter grids (classic multi-column tables);
+   *  2. 2-gutter (3-column) tables backed by horizontal rules or compact cells;
+   *  3. Zebra-striped shaded-row bands that contain internal column gaps
+   *     (e.g. 2- or 3-column journal tables like Wiley Table 1).
+   * Single-column zebra-striped lists (e.g. pros/cons Table 2) are kept as
+   * `rowDividerBands` so each shaded/unshaded row translates cleanly in place
+   * instead of collapsing into one solid paragraph.
    */
+  const { zebraTables, rowDividerBands } = classifyZebraGroups(
+    rows,
+    zebraGroups,
+    allGutters,
+    activeFigures,
+  );
+  const gridTables = detectTables(rows, allGutters, activeFigures, hRules);
   const tables = mergeTableContinuations(
-    detectTables(rows, allGutters, figures),
+    dedupeTableCandidates([...gridTables, ...zebraTables]),
     rows,
   );
   const tableGutters = new Set(tables.flatMap((table) => table.gutters));
-  const corridors = removeWeakNestedGutters(
-    allGutters.filter((gutter) => !tableGutters.has(gutter)),
+  const corridors = extendOffsetBaselineCorridors(
+    rows,
+    removeWeakNestedGutters(
+      allGutters.filter((gutter) => !tableGutters.has(gutter)),
+    ),
+    pageWidth,
+    tables.map((t) => t.region.rect),
   );
   if (corridors.length) {
     logger.debug(
@@ -591,14 +755,43 @@ function buildLines(
   for (const row of rows) {
     const cleanedRow = stripGutterEquationLabels(row, corridors);
     cleanedRow.sort((a, b) => a.x - b.x);
-    const cuts: number[] = [];
+    const cutSet = new Set<number>();
     for (const corridor of corridors) {
       const index = splitIndexAt(cleanedRow, corridor);
       if (index > 0) {
-        cuts.push(index);
+        cutSet.add(index);
       }
     }
-    cuts.sort((a, b) => a - b);
+    // Split side-by-side margin captions or prose that share a baseline with a
+    // narrower table (e.g. a sidebar table caption next to a 3-column table).
+    const rowTop = Math.min(...cleanedRow.map((char) => char.top));
+    const rowBottom = Math.max(...cleanedRow.map((char) => char.bottom));
+    for (const table of tables) {
+      const rect = table.region.rect;
+      if (rowBottom < rect.y - 2 || rowTop > rect.y + rect.height + 2) {
+        continue;
+      }
+      const tableRight = rect.x + rect.width;
+      for (let idx = 1; idx < cleanedRow.length; idx++) {
+        const prev = cleanedRow[idx - 1];
+        const curr = cleanedRow[idx];
+        const gap = curr.x - prev.x1;
+        const minGap = Math.max(
+          8,
+          Math.max(prev.fontSize, curr.fontSize) * 1.1,
+        );
+        if (gap < minGap) {
+          continue;
+        }
+        const crossesRight =
+          prev.x1 <= tableRight + 4 && curr.x >= tableRight - 2;
+        const crossesLeft = prev.x1 <= rect.x + 2 && curr.x >= rect.x - 4;
+        if (crossesRight || crossesLeft) {
+          cutSet.add(idx);
+        }
+      }
+    }
+    const cuts = [...cutSet].sort((a, b) => a - b);
     let start = 0;
     for (const cut of cuts) {
       if (cut > start) {
@@ -610,11 +803,584 @@ function buildLines(
       lines.push(makeLine(cleanedRow.slice(start)));
     }
   }
+  const filteredLines = filterRunningHeaders(lines, pageHeight);
   return {
-    lines: lines.sort((a, b) => a.top - b.top),
+    lines: filteredLines.sort((a, b) => a.top - b.top),
     corridors,
     tables: tables.map((table) => table.region),
+    activeFigures,
+    rowDividerBands,
   };
+}
+
+/**
+ * Finds all characters belonging to multi-line `FIGURE N` / `TABLE N` captions
+ * on assembled horizontal rows so figure bounding-box filtering never drops a
+ * caption whose prefix was split into separate PDF text items (e.g. "FIGURE" + "2").
+ */
+export function findProtectedCaptionChars(allChars: TextChar[]): Set<TextChar> {
+  return findProtectedCaptionRegions(allChars).chars;
+}
+
+/**
+ * Trims a vector/figure bounding box when its bottom or top extends over a
+ * confirmed caption block (common when a journal wraps figure + caption in one
+ * decorative frame or clip path).
+ */
+function trimFigureAroundCaptions(
+  rect: BlockRect,
+  captionBoxes: readonly BlockRect[],
+): BlockRect {
+  let trimmed = rect;
+  for (const cap of captionBoxes) {
+    const overlapX =
+      Math.min(trimmed.x + trimmed.width, cap.x + cap.width) -
+      Math.max(trimmed.x, cap.x);
+    if (overlapX < Math.min(trimmed.width, cap.width) * 0.4) {
+      continue;
+    }
+    const rectBottom = trimmed.y + trimmed.height;
+    const capBottom = cap.y + cap.height;
+    // Caption sits inside the bottom portion of the figure box: clip bottom above it.
+    if (cap.y > trimmed.y + 24 && cap.y < rectBottom) {
+      trimmed = {
+        ...trimmed,
+        height: Math.max(20, cap.y - 2 - trimmed.y),
+      };
+    } else if (capBottom > trimmed.y && capBottom < rectBottom - 24) {
+      // Caption sits inside the top portion of the figure box: clip top below it.
+      const nextTop = capBottom + 2;
+      trimmed = {
+        ...trimmed,
+        y: nextTop,
+        height: Math.max(20, rectBottom - nextTop),
+      };
+    }
+  }
+  return trimmed;
+}
+
+function findProtectedCaptionRegions(allChars: TextChar[]): {
+  chars: Set<TextChar>;
+  boxes: BlockRect[];
+} {
+  const protectedChars = new Set<TextChar>();
+  const boxes: BlockRect[] = [];
+  if (!allChars.length) {
+    return { chars: protectedChars, boxes };
+  }
+  const sorted = [...allChars].sort((a, b) => a.top - b.top || a.x - b.x);
+  const rows: TextChar[][] = [];
+  for (const char of sorted) {
+    const row = rows[rows.length - 1];
+    if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.55) {
+      row.push(char);
+    } else {
+      rows.push([char]);
+    }
+  }
+  const rowMeta = rows.map((row) => {
+    const ordered = [...row].sort((a, b) => a.x - b.x);
+    let text = "";
+    let prevEnd: number | null = null;
+    for (const c of ordered) {
+      if (
+        prevEnd !== null &&
+        c.x - prevEnd > c.fontSize * 0.2 &&
+        !text.endsWith(" ")
+      ) {
+        text += " ";
+      }
+      text += c.str;
+      prevEnd = c.x1;
+    }
+    return {
+      chars: ordered,
+      text: normalizeSpacedLabel(text),
+      top: Math.min(...ordered.map((c) => c.top)),
+      bottom: Math.max(...ordered.map((c) => c.bottom)),
+      left: ordered[0].x,
+      right: Math.max(...ordered.map((c) => c.x1)),
+      fontSize: dominantFontSize(ordered),
+    };
+  });
+
+  for (let i = 0; i < rowMeta.length; i++) {
+    const start = rowMeta[i];
+    if (!FIGURE_CAPTION_START.test(start.text)) {
+      continue;
+    }
+    const members = [start];
+    for (const c of start.chars) {
+      protectedChars.add(c);
+    }
+    let prevBottom = start.bottom;
+    for (let j = i + 1; j < rowMeta.length; j++) {
+      const next = rowMeta[j];
+      const gap = next.top - prevBottom;
+      if (gap > Math.max(8, start.fontSize * 1.15)) {
+        break;
+      }
+      if (
+        Math.abs(next.fontSize - start.fontSize) <= 1.2 &&
+        Math.abs(next.left - start.left) <= Math.max(24, start.fontSize * 3)
+      ) {
+        members.push(next);
+        for (const c of next.chars) {
+          protectedChars.add(c);
+        }
+        prevBottom = Math.max(prevBottom, next.bottom);
+      }
+    }
+    const x = Math.min(...members.map((m) => m.left));
+    const y = Math.min(...members.map((m) => m.top));
+    const x1 = Math.max(...members.map((m) => m.right));
+    const y1 = Math.max(...members.map((m) => m.bottom));
+    boxes.push({
+      x,
+      y,
+      width: Math.max(1, x1 - x),
+      height: Math.max(1, y1 - y),
+    });
+  }
+  return { chars: protectedChars, boxes };
+}
+
+/**
+ * Drops isolated journal running headers and standalone page numbers at the
+ * extreme top/bottom margin so they stay untouched on the source canvas
+ * instead of being translated (or mangled by header font ligatures).
+ */
+export function filterRunningHeaders(
+  lines: Line[],
+  pageHeight: number,
+): Line[] {
+  if (pageHeight <= 0 || lines.length < 4) {
+    return lines;
+  }
+  const sorted = [...lines].sort((a, b) => a.top - b.top);
+  const topLimit = pageHeight * 0.072;
+  const bottomLimit = pageHeight * 0.935;
+  const dropped = new Set<Line>();
+
+  for (const line of sorted) {
+    const text = line.text.trim();
+    const inTopMargin = line.bottom <= topLimit;
+    const inBottomMargin = line.top >= bottomLimit;
+    if (!inTopMargin && !inBottomMargin) {
+      continue;
+    }
+    if (/^\d{1,4}$/.test(text)) {
+      dropped.add(line);
+      continue;
+    }
+    if (
+      text.length <= 160 &&
+      line.fontSize <= 10.5 &&
+      (/(?:^\d{1,4}\s*[|·•—–-]|\s*[|·•—–-]\s*\d{1,4}$|\|\s+.*\s\d{1,4}$)/.test(
+        text,
+      ) ||
+        (inBottomMargin &&
+          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier)/i.test(
+            text,
+          )) ||
+        (inTopMargin &&
+          text.length <= 95 &&
+          !SENTENCE_END.test(text) &&
+          !/^(?:abstract|introduction|\d+(?:\.\d+)*\s+[A-Z])/i.test(text) &&
+          sorted.every(
+            (other) =>
+              other === line ||
+              other.top <= topLimit ||
+              other.top - line.bottom >= 14,
+          )))
+    ) {
+      dropped.add(line);
+    }
+  }
+  return dropped.size ? lines.filter((line) => !dropped.has(line)) : lines;
+}
+
+/**
+ * Classifies zebra-striped shaded-row bands into:
+ *  - multi-column tables (`zebraTables`, protected verbatim);
+ *  - single-column list tables (`rowDividerBands`, split per row so each item
+ *    translates cleanly inside its own shaded/white band).
+ */
+function classifyZebraGroups(
+  rows: TextChar[][],
+  zebraGroups: ZebraGroup[],
+  allGutters: Corridor[],
+  figures: BlockRect[],
+): { zebraTables: TableCandidate[]; rowDividerBands: ZebraGroup[] } {
+  const zebraTables: TableCandidate[] = [];
+  const rowDividerBands: ZebraGroup[] = [];
+
+  for (const group of zebraGroups) {
+    const coveringFigure = figures.find((fig) =>
+      intersectRects(
+        {
+          x: group.rect.x + TABLE_FIGURE_TOLERANCE,
+          y: group.rect.y + TABLE_FIGURE_TOLERANCE,
+          width: Math.max(1, group.rect.width - TABLE_FIGURE_TOLERANCE * 2),
+          height: Math.max(1, group.rect.height - TABLE_FIGURE_TOLERANCE * 2),
+        },
+        fig,
+      ),
+    );
+    if (coveringFigure) {
+      continue;
+    }
+
+    // Collect text rows lying horizontally inside this zebra group.
+    const bandRows = rows
+      .map((row) =>
+        row.filter((char) => {
+          const cx = (char.x + char.x1) / 2;
+          const cy = (char.top + char.bottom) / 2;
+          return (
+            cx >= group.rect.x - 4 &&
+            cx <= group.rect.x + group.rect.width + 4 &&
+            cy >= group.rect.y - 4 &&
+            cy <= group.rect.y + group.rect.height + 28
+          );
+        }),
+      )
+      .filter((row) => row.length > 0);
+    if (bandRows.length < 3) {
+      continue;
+    }
+
+    // Check whether the rows inside the zebra band form multiple columns
+    // (consistent internal white-space gap across >= 4 rows).
+    let rowsWithInternalGap = 0;
+    const internalGapCenters: number[] = [];
+    for (const row of bandRows) {
+      const sorted = [...row].sort((a, b) => a.x - b.x);
+      const fontSize = dominantFontSize(sorted);
+      const minCellGap = Math.max(8, fontSize * 1.35);
+      let found = false;
+      for (let i = 1; i < sorted.length; i++) {
+        const gap = sorted[i].x - sorted[i - 1].x1;
+        if (gap >= minCellGap) {
+          found = true;
+          internalGapCenters.push((sorted[i - 1].x1 + sorted[i].x) / 2);
+        }
+      }
+      if (found) {
+        rowsWithInternalGap++;
+      }
+    }
+
+    const isMultiColumn =
+      rowsWithInternalGap >= Math.max(4, Math.ceil(bandRows.length * 0.45)) &&
+      internalGapCenters.length >= 4;
+
+    if (isMultiColumn) {
+      const rect = rectOf(bandRows.map((row) => makeLine(row)));
+      const unionRect: BlockRect = {
+        x: Math.min(group.rect.x, rect.x),
+        y: Math.min(group.rect.y, rect.y),
+        width:
+          Math.max(group.rect.x + group.rect.width, rect.x + rect.width) -
+          Math.min(group.rect.x, rect.x),
+        height:
+          Math.max(group.rect.y + group.rect.height, rect.y + rect.height) -
+          Math.min(group.rect.y, rect.y),
+      };
+      const overlappingGutters = allGutters.filter(
+        (g) =>
+          g.lo >= unionRect.x - 4 &&
+          g.hi <= unionRect.x + unionRect.width + 4 &&
+          g.bottom >= unionRect.y &&
+          g.top <= unionRect.y + unionRect.height,
+      );
+      zebraTables.push({
+        gutters: overlappingGutters,
+        region: {
+          rect: unionRect,
+          rowTops: bandRows.map(
+            (row) =>
+              Math.round(Math.min(...row.map((char) => char.top)) * 10) / 10,
+          ),
+          text: bandRows
+            .map((row) => makeLine(row).text)
+            .filter(Boolean)
+            .join(" "),
+          fontSize: dominantFontSize(bandRows.flat()),
+        },
+      });
+      logger.debug(
+        MODULE,
+        `zebra multi-column table: x ${unionRect.x.toFixed(0)}-${(
+          unionRect.x + unionRect.width
+        ).toFixed(0)} y ${unionRect.y.toFixed(0)}-${(
+          unionRect.y + unionRect.height
+        ).toFixed(
+          0,
+        )} (${bandRows.length} rows, ${rowsWithInternalGap} multi-col)`,
+      );
+    } else {
+      rowDividerBands.push(group);
+      logger.debug(
+        MODULE,
+        `zebra single-column list band: x ${group.rect.x.toFixed(0)}-${(
+          group.rect.x + group.rect.width
+        ).toFixed(0)} y ${group.rect.y.toFixed(0)}-${(
+          group.rect.y + group.rect.height
+        ).toFixed(0)} (${group.stripes.length} stripes)`,
+      );
+    }
+  }
+
+  return { zebraTables, rowDividerBands };
+}
+
+function dedupeTableCandidates(candidates: TableCandidate[]): TableCandidate[] {
+  const kept: TableCandidate[] = [];
+  for (const candidate of candidates) {
+    const duplicate = kept.find((other) => {
+      const hit = intersectRects(other.region.rect, candidate.region.rect);
+      if (!hit) {
+        return false;
+      }
+      const minArea = Math.min(
+        other.region.rect.width * other.region.rect.height,
+        candidate.region.rect.width * candidate.region.rect.height,
+      );
+      return minArea > 0 && (hit.width * hit.height) / minArea > 0.5;
+    });
+    if (!duplicate) {
+      kept.push(candidate);
+    }
+  }
+  return kept;
+}
+
+/**
+ * Extends or recovers two-column corridors across vertical bands whose left and
+ * right columns have offset baselines (e.g. a boxed sidebar/callout like BOX 1
+ * sitting beside normal body prose).
+ *
+ * When baselines do not align on the same horizontal row, `significantGaps()`
+ * sees single-sided rows and misses the corridor, causing left and right lines
+ * to alternate in `column = -1` and shatter into 1-line blocks. Scanning the
+ * vertical white-space river above/below existing corridors (or across the page
+ * centre) recovers the true column boundary cleanly.
+ */
+export function extendOffsetBaselineCorridors(
+  rows: TextChar[][],
+  corridors: Corridor[],
+  pageWidth: number,
+  tableRects: BlockRect[],
+): Corridor[] {
+  if (rows.length < 8) {
+    return corridors;
+  }
+  const rowBounds = rows
+    .map((row) => {
+      const sorted = [...row].sort((a, b) => a.x - b.x);
+      return {
+        row: sorted,
+        top: Math.min(...sorted.map((c) => c.top)),
+        bottom: Math.max(...sorted.map((c) => c.bottom)),
+        left: sorted[0].x,
+        right: sorted[sorted.length - 1].x1,
+        fontSize: sorted[0].fontSize,
+      };
+    })
+    .filter(
+      (b) =>
+        !tableRects.some((t) => {
+          const cy = (b.top + b.bottom) / 2;
+          return (
+            cy >= t.y - 2 &&
+            cy <= t.y + t.height + 2 &&
+            b.right >= t.x - 2 &&
+            b.left <= t.x + t.width + 2
+          );
+        }),
+    )
+    .sort((a, b) => a.top - b.top);
+
+  const result = corridors.map((c) => ({ ...c }));
+
+  // 1. Expand existing corridors upward/downward through offset-baseline
+  //    two-column bands where both left and right sides have substantial rows
+  //    and almost no row runs uncut across the corridor.
+  for (const corridor of result) {
+    const checkSide = (
+      slice: typeof rowBounds,
+    ): { top: number; bottom: number; count: number } | null => {
+      let leftCount = 0;
+      let rightCount = 0;
+      let crossingUncut = 0;
+      let minTop = Number.POSITIVE_INFINITY;
+      let maxBottom = Number.NEGATIVE_INFINITY;
+      for (const b of slice) {
+        if (b.right <= corridor.hi + 6) {
+          leftCount++;
+          minTop = Math.min(minTop, b.top);
+          maxBottom = Math.max(maxBottom, b.bottom);
+        } else if (b.left >= corridor.lo - 6) {
+          rightCount++;
+          minTop = Math.min(minTop, b.top);
+          maxBottom = Math.max(maxBottom, b.bottom);
+        } else {
+          // Does this row have a wide internal gap across the corridor?
+          const hasGap = b.row.some(
+            (char, idx) =>
+              idx > 0 &&
+              b.row[idx - 1].x1 <=
+                corridor.hi + Math.max(12, b.fontSize * 1.5) &&
+              char.x >= corridor.lo - 4 &&
+              char.x - b.row[idx - 1].x1 >=
+                Math.max(4, (corridor.hi - corridor.lo) * 0.45),
+          );
+          if (hasGap) {
+            leftCount++;
+            rightCount++;
+            minTop = Math.min(minTop, b.top);
+            maxBottom = Math.max(maxBottom, b.bottom);
+          } else {
+            crossingUncut++;
+          }
+        }
+      }
+      const total = leftCount + rightCount + crossingUncut;
+      if (
+        leftCount >= 4 &&
+        rightCount >= 4 &&
+        total > 0 &&
+        crossingUncut / total <= 0.12
+      ) {
+        return {
+          top: minTop,
+          bottom: maxBottom,
+          count: Math.min(leftCount, rightCount),
+        };
+      }
+      return null;
+    };
+
+    // Walk contiguous rows above `corridor.top` until a full-width uncut barrier.
+    const above: typeof rowBounds = [];
+    for (let i = rowBounds.length - 1; i >= 0; i--) {
+      const b = rowBounds[i];
+      if (b.top >= corridor.top) {
+        continue;
+      }
+      const spansUncut =
+        b.left < corridor.lo - MIN_COLUMN_TEXT &&
+        b.right > corridor.hi + MIN_COLUMN_TEXT &&
+        !b.row.some(
+          (char, idx) =>
+            idx > 0 &&
+            b.row[idx - 1].x1 <= corridor.hi + Math.max(12, b.fontSize * 1.5) &&
+            char.x >= corridor.lo - 4 &&
+            char.x - b.row[idx - 1].x1 >=
+              Math.max(4, (corridor.hi - corridor.lo) * 0.45),
+        );
+      if (spansUncut) {
+        break;
+      }
+      above.push(b);
+    }
+    const expandedAbove = checkSide(above);
+    if (expandedAbove) {
+      corridor.top = Math.min(
+        corridor.top,
+        expandedAbove.top - GUTTER_Y_MARGIN,
+      );
+      corridor.rows = Math.max(corridor.rows, expandedAbove.count);
+    }
+
+    // Walk contiguous rows below `corridor.bottom` until a full-width uncut barrier.
+    const below: typeof rowBounds = [];
+    for (const b of rowBounds) {
+      if (b.bottom <= corridor.bottom) {
+        continue;
+      }
+      const spansUncut =
+        b.left < corridor.lo - MIN_COLUMN_TEXT &&
+        b.right > corridor.hi + MIN_COLUMN_TEXT &&
+        !b.row.some(
+          (char, idx) =>
+            idx > 0 &&
+            b.row[idx - 1].x1 <= corridor.hi + Math.max(12, b.fontSize * 1.5) &&
+            char.x >= corridor.lo - 4 &&
+            char.x - b.row[idx - 1].x1 >=
+              Math.max(4, (corridor.hi - corridor.lo) * 0.45),
+        );
+      if (spansUncut) {
+        break;
+      }
+      below.push(b);
+    }
+    const expandedBelow = checkSide(below);
+    if (expandedBelow) {
+      corridor.bottom = Math.max(
+        corridor.bottom,
+        expandedBelow.bottom + GUTTER_Y_MARGIN,
+      );
+      corridor.rows = Math.max(corridor.rows, expandedBelow.count);
+    }
+  }
+
+  // 2. If NO corridor was found at all on the page, check whether a clean
+  //    central river exists purely from offset-baseline left/right rows.
+  if (!result.length && pageWidth > 200) {
+    const midLo = pageWidth * 0.44;
+    const midHi = pageWidth * 0.56;
+    let bestRiver: Corridor | null = null;
+    for (let x = midLo; x <= midHi; x += 4) {
+      const leftRows = rowBounds.filter((b) => b.right <= x);
+      const rightRows = rowBounds.filter((b) => b.left >= x + 8);
+      if (leftRows.length < 5 || rightRows.length < 5) {
+        continue;
+      }
+      const leftTop = Math.min(...leftRows.map((b) => b.top));
+      const leftBottom = Math.max(...leftRows.map((b) => b.bottom));
+      const rightTop = Math.min(...rightRows.map((b) => b.top));
+      const rightBottom = Math.max(...rightRows.map((b) => b.bottom));
+      const bandTop = Math.max(leftTop, rightTop);
+      const bandBottom = Math.min(leftBottom, rightBottom);
+      if (bandBottom - bandTop < 60) {
+        continue;
+      }
+      const inBand = rowBounds.filter(
+        (b) => b.bottom >= bandTop && b.top <= bandBottom,
+      );
+      const cleanInBand = inBand.filter(
+        (b) => b.right <= x + 4 || b.left >= x + 4,
+      );
+      if (inBand.length >= 10 && cleanInBand.length / inBand.length >= 0.88) {
+        const lo = Math.max(
+          ...inBand.filter((b) => b.right <= x + 4).map((b) => b.right),
+        );
+        const hi = Math.min(
+          ...inBand.filter((b) => b.left >= x + 4).map((b) => b.left),
+        );
+        if (hi - lo >= 6) {
+          const candidate: Corridor = {
+            lo,
+            hi,
+            rows: Math.min(leftRows.length, rightRows.length),
+            top: bandTop - GUTTER_Y_MARGIN,
+            bottom: bandBottom + GUTTER_Y_MARGIN,
+          };
+          if (!bestRiver || hi - lo > bestRiver.hi - bestRiver.lo) {
+            bestRiver = candidate;
+          }
+        }
+      }
+    }
+    if (bestRiver) {
+      result.push(bestRiver);
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -689,8 +1455,9 @@ function detectTables(
   rows: TextChar[][],
   corridors: Corridor[],
   figures: BlockRect[],
+  hRules: BlockRect[] = [],
 ): TableCandidate[] {
-  if (corridors.length < MIN_TABLE_GUTTERS) {
+  if (corridors.length < 2) {
     return [];
   }
   const byTop = [...corridors].sort((a, b) => a.top - b.top);
@@ -707,7 +1474,7 @@ function detectTables(
 
   const tables: TableCandidate[] = [];
   for (const band of bands) {
-    if (band.length < MIN_TABLE_GUTTERS) {
+    if (band.length < 2) {
       continue;
     }
     // Inside the margin a corridor keeps for its own band sits the rows that
@@ -716,6 +1483,20 @@ function detectTables(
       Math.min(...band.map((item) => item.top)) + GUTTER_Y_MARGIN;
     const bottomLimit =
       Math.max(...band.map((item) => item.bottom)) - GUTTER_Y_MARGIN;
+    // A 3-column table has 2 gutters (< MIN_TABLE_GUTTERS=3). Admit it when
+    // supported by horizontal table rules or compact tabular rows so 3-column
+    // tables (e.g. Wiley Table 1, IEEE/booktabs tables) are not shattered.
+    if (band.length < MIN_TABLE_GUTTERS) {
+      const bandRules = hRules.filter(
+        (rule) =>
+          rule.y >= topLimit - 24 &&
+          rule.y <= bottomLimit + 24 &&
+          rule.width >= 120,
+      );
+      if (bandRules.length < 2) {
+        continue;
+      }
+    }
     const gridRows: TextChar[][] = [];
     for (const row of rows) {
       const rowTop = Math.min(...row.map((char) => char.top));
@@ -1448,7 +2229,7 @@ function makeLine(
     x0: Math.min(...chars.map((c) => c.x)),
     x1: Math.max(...chars.map((c) => c.x1)),
     fontSize: dominantSize,
-    text: text.replace(/\s+/g, " ").trim(),
+    text: normalizeSpacedLabel(text),
     mathFont,
     fontName: dominantFont,
     // Sub- and superscripts sit at roughly 70% of the base size; ordinary
@@ -1739,34 +2520,163 @@ function mergeAdjacentFormulaRuns(
   return merged;
 }
 
-function assignColumn(
+interface ColumnZone {
+  lo: number;
+  hi: number;
+  zoneTop: number;
+  zoneBottom: number;
+}
+
+/**
+ * True when a line spans substantially across a corridor (e.g. a full-width
+ * title, abstract, figure caption, or footer), as opposed to a column line
+ * that merely overruns its gutter by a glyph or hyphen.
+ */
+function crossesCorridor(
   line: Line,
+  corridor: { lo: number; hi: number },
+): boolean {
+  return (
+    line.x0 < corridor.lo - MIN_COLUMN_TEXT &&
+    line.x1 > corridor.hi + MIN_COLUMN_TEXT
+  );
+}
+
+/**
+ * Projects each detected gutter corridor upward and downward until a spanning
+ * barrier line or a different corridor band is reached.
+ *
+ * Why: asymmetric journal layouts (Wiley, Elsevier, Nature, PLOS) often pair a
+ * short left metadata sidebar with a tall right abstract or body column. Once
+ * the sidebar ends halfway down the page, rows below it have no left-column
+ * text and therefore stop generating gutter gaps, yet the right column keeps
+ * running at the exact same x offset. Extending the corridor down to the next
+ * full-width barrier (such as a footer) keeps every line of that column —
+ * including short paragraph tails and headings like KEYWORDS — in the same
+ * column instead of splitting them across `pageWidth / 2`.
+ */
+export function buildColumnZones(
+  lines: Line[],
   corridors: Corridor[],
+): ColumnZone[] {
+  if (!corridors.length) {
+    return [];
+  }
+  const sortedLines = [...lines].sort((a, b) => a.top - b.top);
+  return corridors.map((corridor) => {
+    const conflictingBands = corridors.filter(
+      (other) =>
+        other !== corridor &&
+        (other.lo > corridor.hi + NESTED_GUTTER_DISTANCE ||
+          other.hi < corridor.lo - NESTED_GUTTER_DISTANCE),
+    );
+    let zoneTop = corridor.top;
+    let zoneBottom = corridor.bottom;
+
+    // Extend downward through single-sided continuation lines until a crossing
+    // line, another corridor band, or a large empty break stops us.
+    for (const line of sortedLines) {
+      if (line.bottom <= zoneBottom) {
+        continue;
+      }
+      if (crossesCorridor(line, corridor)) {
+        break;
+      }
+      if (
+        conflictingBands.some(
+          (other) => line.bottom >= other.top && line.top <= other.bottom,
+        )
+      ) {
+        break;
+      }
+      const gap = line.top - zoneBottom;
+      if (gap > Math.max(48, line.fontSize * 5)) {
+        break;
+      }
+      zoneBottom = Math.max(zoneBottom, line.bottom);
+    }
+
+    // Extend upward conservatively so column headings right above the first
+    // dual-side row stay in the same column without swallowing full titles.
+    const bandLines = sortedLines.filter(
+      (line) => line.bottom >= corridor.top && line.top <= corridor.bottom,
+    );
+    const bandFontSize = bandLines.length ? dominantFontSize(bandLines) : 10;
+    for (let i = sortedLines.length - 1; i >= 0; i--) {
+      const line = sortedLines[i];
+      if (line.top >= zoneTop) {
+        continue;
+      }
+      if (crossesCorridor(line, corridor)) {
+        break;
+      }
+      if (line.fontSize > bandFontSize + 1.5) {
+        break;
+      }
+      if (
+        conflictingBands.some(
+          (other) => line.bottom >= other.top && line.top <= other.bottom,
+        )
+      ) {
+        break;
+      }
+      const gap = zoneTop - line.bottom;
+      if (gap > Math.max(24, line.fontSize * 2.5)) {
+        break;
+      }
+      zoneTop = Math.min(zoneTop, line.top);
+    }
+
+    return {
+      lo: corridor.lo,
+      hi: corridor.hi,
+      zoneTop,
+      zoneBottom,
+    };
+  });
+}
+
+/**
+ * Assigns a line to its column slot using the actual gutter corridors active
+ * at that line's vertical band (0 = leftmost column, 1 = second column, ...,
+ * -1 = full-width / single-column).
+ *
+ * Never assumes a symmetric 50% split: asymmetric journal layouts (e.g. 25%
+ * sidebar + 75% abstract) have their gutter around 25-30%, where a `pageWidth
+ * / 2` midpoint previously split every paragraph's short final line into a
+ * different column from its body.
+ */
+export function assignColumn(
+  line: Line,
+  zones: ColumnZone[],
   pageWidth: number,
 ): number {
-  /**
-   * A page with no gutter is one column, however wide its lines are.
-   *
-   * Without this the centre test below filed a ragged last line separately from
-   * the rest of its paragraph: every full line reaches past the middle and is
-   * marked full-width (-1), while the short tail ("robots.", "rowed from
-   * physics.") stops before it and was filed under the left column (0). Columns
-   * are grouped independently, so each paragraph came back as two blocks - the
-   * body under one id and its last line under another - and the tail was sent to
-   * the model (and drawn) as a sentence of its own.
-   */
-  if (!corridors.length) {
+  if (!zones.length) {
     return -1;
   }
-  const midpoint = pageWidth / 2;
-  const spansCentre = line.x0 < midpoint * 0.9 && line.x1 > midpoint * 1.1;
+  const active = zones
+    .filter(
+      (zone) => line.bottom >= zone.zoneTop && line.top <= zone.zoneBottom,
+    )
+    .sort((a, b) => a.lo - b.lo);
+  if (!active.length) {
+    return -1;
+  }
   if (
-    spansCentre ||
+    active.some((zone) => crossesCorridor(line, zone)) ||
     (line.x0 < pageWidth * 0.12 && line.x1 > pageWidth * 0.88)
   ) {
     return -1;
   }
-  return (line.x0 + line.x1) / 2 < midpoint ? 0 : 1;
+  const center = (line.x0 + line.x1) / 2;
+  let slot = 0;
+  for (const zone of active) {
+    const mid = (zone.lo + zone.hi) / 2;
+    if (line.x0 >= zone.lo - 4 || center >= mid) {
+      slot++;
+    }
+  }
+  return slot;
 }
 
 /**
@@ -1813,12 +2723,25 @@ function isFragmentLine(line: Line, bodyFontSize: number): boolean {
   if (!compact) {
     return true;
   }
+  // Standalone ORCID vector badge glyphs ("ID", "ID ID") next to author names.
+  if (/^(?:iD|ID)(?:\s+(?:iD|ID))*$/.test(line.text.trim())) {
+    return true;
+  }
   // pdf.js sometimes exposes a square-root glyph's internal name as text.
   if (/^p?[fi]{6,}$/i.test(compact)) {
     return true;
   }
   if (line.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE) {
-    return true;
+    // Only discard short sub/superscript or symbol scraps — never drop real
+    // small-type headings/labels such as "KEYWORDS", footnotes, or metadata lines.
+    if (compact.length <= 10 && !/^[A-Za-z]{5,}$/.test(compact)) {
+      return true;
+    }
+    return false;
+  }
+  // Keep wrapped unit/closing-paren tails such as "8 GB)", "5 m.", "20%)."
+  if (/^\d+(?:\.\d+)?\s*[A-Za-z]{1,2}[).,;:!?]+$/.test(line.text.trim())) {
+    return false;
   }
   return compact.length <= FRAGMENT_MAX_CHARS && !/[A-Za-z]{3,}/.test(compact);
 }
@@ -1869,30 +2792,70 @@ function isFormulaLine(
 function groupBlocks(
   lines: Line[],
   pageWidth: number,
+  _pageHeight: number,
   corridors: Corridor[],
   tables: TableRegion[],
   figures: BlockRect[],
+  rowDividerBands: ZebraGroup[] = [],
 ): PageBlock[] {
   /**
    * A table's rows are not prose. They are pulled out here and replaced by one
    * block, so the original table stays as printed and no cell is ever sent to
    * the model on its own.
    */
-  const tableRowTops = new Set(tables.flatMap((table) => table.rowTops));
   const prose = lines.filter(
     (line) =>
-      !tableRowTops.has(Math.round(line.top * 10) / 10) &&
       !tables.some((table) => {
+        const horizontallyInTable =
+          line.x1 >= table.rect.x - 4 &&
+          line.x0 <= table.rect.x + table.rect.width + 4;
+        if (!horizontallyInTable) {
+          return false;
+        }
+        if (table.rowTops.includes(Math.round(line.top * 10) / 10)) {
+          return true;
+        }
         const centerY = (line.top + line.bottom) / 2;
         return (
           centerY >= table.rect.y - 2 &&
-          centerY <= table.rect.y + table.rect.height + 2 &&
-          line.x1 >= table.rect.x - 2 &&
-          line.x0 <= table.rect.x + table.rect.width + 2
+          centerY <= table.rect.y + table.rect.height + 2
         );
       }),
   );
-  const captionResult = collectCaptionBlocks(prose, figures);
+  const initialZones = buildColumnZones(prose, corridors);
+  const captionResult = collectCaptionBlocks(
+    prose,
+    figures,
+    initialZones,
+    pageWidth,
+  );
+  const nonCaptionProse = prose.filter(
+    (line) => !captionResult.lines.has(line),
+  );
+  const columnZones = buildColumnZones(nonCaptionProse, corridors);
+  /**
+   * Dominant body font across the page's prose, weighted by character count.
+   * Used so a short regular-font paragraph right above a bold heading is never
+   * mislabelled as bold itself.
+   */
+  const pageFontWeights = new Map<string, number>();
+  for (const line of nonCaptionProse) {
+    if (!line.fontName) {
+      continue;
+    }
+    pageFontWeights.set(
+      line.fontName,
+      (pageFontWeights.get(line.fontName) ?? 0) + line.text.length,
+    );
+  }
+  let pageBodyFont = "";
+  let pageBodyFontWeight = -1;
+  for (const [name, weight] of pageFontWeights) {
+    if (weight > pageBodyFontWeight) {
+      pageBodyFontWeight = weight;
+      pageBodyFont = name;
+    }
+  }
   /**
    * Lines are grouped *per column*.
    *
@@ -1902,16 +2865,8 @@ function groupBlocks(
    * up with 122 blocks instead of a dozen paragraphs.
    */
   const byColumn = new Map<number, Line[]>();
-  for (const line of prose) {
-    if (captionResult.lines.has(line)) {
-      continue;
-    }
-    const abstractHeading = /^a\s*b\s*s\s*t\s*r\s*a\s*c\s*t$/i.test(
-      line.text.trim(),
-    );
-    const column = abstractHeading
-      ? -1
-      : assignColumn(line, corridors, pageWidth);
+  for (const line of nonCaptionProse) {
+    const column = assignColumn(line, columnZones, pageWidth);
     const bucket = byColumn.get(column);
     if (bucket) {
       bucket.push(line);
@@ -1998,6 +2953,7 @@ function groupBlocks(
       index = end;
     }
     let pending: Line[] = [];
+    let inTableListSection = false;
     /**
      * Bottom of the last fragment line that was dropped.
      *
@@ -2083,6 +3039,48 @@ function groupBlocks(
       if (!previous) {
         droppedBottom = null;
         pending = [line];
+        if (/^table\s*[A-Za-z]?\d+\b/i.test(line.text.trim())) {
+          inTableListSection = true;
+        }
+        continue;
+      }
+      if (/^table\s*[A-Za-z]?\d+\b/i.test(line.text.trim())) {
+        inTableListSection = true;
+      } else if (
+        inTableListSection &&
+        line.top - previous.bottom > Math.max(16, previous.fontSize * 2)
+      ) {
+        // A large vertical gap ends the table list section and returns to body prose.
+        inTableListSection = false;
+      }
+      /**
+       * Inside a single-column zebra-striped list table (e.g. pros/cons rows
+       * alternating white and gray bands), crossing from one stripe into the
+       * next (or between a shaded stripe and an unshaded row) starts a new
+       * block so each table item stays distinct and aligns with its own row.
+       *
+       * Fallback for single-column list tables whose stripes were not emitted
+       * as discrete paths: when inside a `TABLE N` list section, a short
+       * ragged-right line without a trailing comma followed by a capitalised
+       * new item (with slightly wider cell padding) also starts a new row.
+       */
+      const tableListRowBreak =
+        inTableListSection &&
+        columnRange !== undefined &&
+        Math.abs(line.fontSize - previous.fontSize) <= 0.8 &&
+        /^[A-Z]/.test(line.text.trim()) &&
+        !/[,;:(/-]$/.test(previous.text.trim()) &&
+        (columnRange.right - previous.x1 >
+          Math.max(18, previous.fontSize * 2.2) ||
+          line.top - previous.bottom > previous.fontSize * 0.42);
+      if (
+        (rowDividerBands.length &&
+          crossesZebraRowBoundary(previous, line, rowDividerBands)) ||
+        tableListRowBreak
+      ) {
+        flush();
+        pending = [line];
+        droppedBottom = null;
         continue;
       }
       /**
@@ -2167,7 +3165,20 @@ function groupBlocks(
         10,
         Math.max(previous.fontSize, line.fontSize) * 2.5,
       );
+      const previousCenter = (previous.x0 + previous.x1) / 2;
+      const lineCenter = (line.x0 + line.x1) / 2;
+      const centerTolerance = /[A-Za-z]-$/.test(previous.text.trim())
+        ? Math.max(24, line.fontSize * 2)
+        : Math.max(14, line.fontSize * 1.3);
+      const centeredContinuation =
+        sameTypeSize &&
+        sameFont &&
+        regularLeading &&
+        Math.abs(lineCenter - previousCenter) <= centerTolerance &&
+        !SENTENCE_END.test(previous.text.trim()) &&
+        (line.x0 > previous.x0 + 4 || previous.x0 > line.x0 + 4);
       const sameStart =
+        centeredContinuation ||
         Math.abs(line.x0 - previous.x0) <= startTolerance ||
         Math.abs(line.x0 - pending[0].x0) <= startTolerance;
       /**
@@ -2180,12 +3191,19 @@ function groupBlocks(
         (total, item) => total + item.text.length,
         0,
       );
-      const standaloneFontRun =
+      const isShortSectionLabel =
         !sameFont &&
-        pending.length <= 3 &&
-        pending.every((item) => item.fontName === pending[0].fontName) &&
-        pendingTextLength <= 240 &&
-        /^[A-Z0-9(]/.test(line.text.trim());
+        pending.length === 1 &&
+        pendingTextLength <= 32 &&
+        Math.abs(line.fontSize - pending[0].fontSize) >= 0.5 &&
+        /^[A-Z][A-Za-z\s-]{2,}$/.test(pending[0].text.trim());
+      const standaloneFontRun =
+        isShortSectionLabel ||
+        (!sameFont &&
+          pending.length <= 3 &&
+          pending.every((item) => item.fontName === pending[0].fontName) &&
+          pendingTextLength <= 240 &&
+          /^[A-Z0-9(]/.test(line.text.trim()));
       /**
        * A paragraph also ends in the two ways a printed page marks one.
        *
@@ -2202,21 +3220,30 @@ function groupBlocks(
        * after a heading broke, because the leading changed there) and the Chinese
        * came out as one unbroken wall.
        */
+      const isListBlock =
+        BULLET_START.test(pending[0].text) ||
+        NUMBERED_ITEM_START.test(pending[0].text);
       const columnLeft = Math.min(...pending.map((item) => item.x0));
-      const indented = line.x0 - columnLeft > Math.max(3, line.fontSize * 0.8);
+      const listBodyLeft =
+        isListBlock && pending.length >= 2 ? pending[1].x0 : columnLeft;
+      const alignsWithListBody =
+        isListBlock &&
+        pending.length >= 2 &&
+        Math.abs(line.x0 - listBodyLeft) <= Math.max(3, line.fontSize * 0.4);
+      const indented =
+        !centeredContinuation &&
+        !alignsWithListBody &&
+        line.x0 - columnLeft > Math.max(3, line.fontSize * 0.8);
       /**
        * A list item is set with a hanging indent: the marker sits on the column
        * edge and every wrapped line under it is indented. The indent test would
        * read each of those wrapped lines as a new paragraph, cutting the item
-       * into one block per line - and a one-line-tall block cannot hold the
-       * Chinese, which then shrinks or spills onto the item below. While the
-       * block still opens a list item and the line above has not finished a
-       * sentence, the indent is that hanging indent, not a paragraph start.
+       * into one block per line. Lines aligned with the list item's wrapped body
+       * margin (even after a mid-item period) belong to the same list item.
        */
       const hangingIndent =
-        (BULLET_START.test(pending[0].text) ||
-          NUMBERED_ITEM_START.test(pending[0].text)) &&
-        !SENTENCE_END.test(previous.text);
+        isListBlock &&
+        (alignsWithListBody || !SENTENCE_END.test(previous.text));
       /**
        * A font change can also be inline emphasis on a continuation line. Keep
        * that line with the paragraph when it returns to the column edge, but
@@ -2230,7 +3257,12 @@ function groupBlocks(
         sameStart &&
         regularLeading;
       if (standaloneFontRun) {
-        flush(true);
+        // Only mark bold when this short run actually uses a non-body font;
+        // otherwise a short regular paragraph followed by a bold heading would
+        // be wrongly rendered bold.
+        const isDistinctHeadingFont =
+          !!pending[0].fontName && pending[0].fontName !== pageBodyFont;
+        flush(isDistinctHeadingFont);
         pending = [line];
         droppedBottom = null;
         continue;
@@ -2306,6 +3338,51 @@ function groupBlocks(
 }
 
 /**
+ * True when two consecutive lines inside a single-column zebra-striped table
+ * belong to different shaded/unshaded row bands.
+ */
+export function crossesZebraRowBoundary(
+  previous: Line,
+  current: Line,
+  bands: readonly ZebraGroup[],
+): boolean {
+  const prevCy = (previous.top + previous.bottom) / 2;
+  const currCy = (current.top + current.bottom) / 2;
+  const prevCx = (previous.x0 + previous.x1) / 2;
+  const currCx = (current.x0 + current.x1) / 2;
+  for (const band of bands) {
+    const insideBand =
+      prevCx >= band.rect.x - 4 &&
+      prevCx <= band.rect.x + band.rect.width + 4 &&
+      currCx >= band.rect.x - 4 &&
+      currCx <= band.rect.x + band.rect.width + 4 &&
+      prevCy >= band.rect.y - 16 &&
+      currCy <= band.rect.y + band.rect.height + 24;
+    if (!insideBand) {
+      continue;
+    }
+    const prevStripe = band.stripes.findIndex(
+      (s) => prevCy >= s.y - 1 && prevCy <= s.y + s.height + 1,
+    );
+    const currStripe = band.stripes.findIndex(
+      (s) => currCy >= s.y - 1 && currCy <= s.y + s.height + 1,
+    );
+    if (prevStripe !== currStripe) {
+      return true;
+    }
+    // Two white rows separated by a thin rule or extra gap inside a zebra band:
+    // if neither is in a stripe, check whether a stripe sits between them.
+    if (
+      prevStripe === -1 &&
+      band.stripes.some((s) => s.y > prevCy && s.y < currCy)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Collects entire figure-caption bands, including both column halves.
  *
  * A full-width caption is split at the page gutter before block grouping. The
@@ -2317,6 +3394,8 @@ function groupBlocks(
 function collectCaptionBlocks(
   lines: Line[],
   figures: BlockRect[],
+  columnZones: ColumnZone[],
+  pageWidth: number,
 ): { blocks: PageBlock[]; lines: Set<Line> } {
   const ordered = [...lines].sort((a, b) => {
     const topDiff = a.top - b.top;
@@ -2333,18 +3412,49 @@ function collectCaptionBlocks(
       continue;
     }
 
+    const startColumn = assignColumn(start, columnZones, pageWidth);
+    const activeZones = columnZones.filter(
+      (zone) => start.bottom >= zone.zoneTop && start.top <= zone.zoneBottom,
+    );
+    const nearWideFigure = figures.some((figure) => {
+      const below = start.top - (figure.y + figure.height);
+      const above = figure.y - start.bottom;
+      const verticallyNear =
+        (below >= -2 && below <= 40) || (above >= -2 && above <= 40);
+      const horizontallyNear =
+        start.x0 <= figure.x + figure.width + 8 && start.x1 >= figure.x - 8;
+      if (!verticallyNear || !horizontallyNear) {
+        return false;
+      }
+      return (
+        activeZones.length === 0 ||
+        activeZones.some(
+          (zone) =>
+            figure.x < zone.lo - MIN_COLUMN_TEXT &&
+            figure.x + figure.width > zone.hi + MIN_COLUMN_TEXT,
+        )
+      );
+    });
+    const isFullWidthCaption = startColumn === -1 || nearWideFigure;
+
     const members: Line[] = [];
     let bottom = start.bottom;
     for (const line of ordered) {
       if (
         claimed.has(line) ||
-        Math.abs(line.fontSize - start.fontSize) > 0.5 ||
+        Math.abs(line.fontSize - start.fontSize) > 1.2 ||
         line.top < start.top - 0.5
       ) {
         continue;
       }
-      if (line.top - bottom > start.fontSize * 0.8) {
+      if (line.top - bottom > start.fontSize * 1.1) {
         continue;
+      }
+      if (!isFullWidthCaption) {
+        const lineColumn = assignColumn(line, columnZones, pageWidth);
+        if (lineColumn !== startColumn) {
+          continue;
+        }
       }
       members.push(line);
       bottom = Math.max(bottom, line.bottom);
@@ -2358,8 +3468,8 @@ function collectCaptionBlocks(
       rect: rectOf(members),
       fontSize: Math.max(...members.map((line) => line.fontSize)),
       indent: 0,
-      column: -1,
-      fullWidth: true,
+      column: isFullWidthCaption ? -1 : startColumn,
+      fullWidth: isFullWidthCaption,
     });
     for (const line of members) {
       claimed.add(line);
@@ -2469,7 +3579,7 @@ function isNearFigure(line: Line, figures: BlockRect[]): boolean {
     const above = figure.y - line.bottom;
     return (
       horizontallyAligned &&
-      ((below >= -2 && below <= 40) || (above >= -2 && above <= 40))
+      ((below >= -12 && below <= 55) || (above >= -12 && above <= 45))
     );
   });
 }
@@ -2498,10 +3608,21 @@ export function mergeDetachedParagraphTails(
     const columnGap = sameColumn
       ? block.rect.y - (sameColumn.rect.y + sameColumn.rect.height)
       : Number.POSITIVE_INFINITY;
+    const sameLeftForBlock = (candidate: PageBlock): boolean => {
+      const dx = block.rect.x - candidate.rect.x;
+      if (Math.abs(dx) <= 2) {
+        return true;
+      }
+      // Hanging-indent list item: body lines start slightly right of the item marker.
+      const listStart =
+        BULLET_START.test(candidate.text) ||
+        NUMBERED_ITEM_START.test(candidate.text);
+      return listStart && dx > 0 && dx <= Math.max(12, block.fontSize * 2.5);
+    };
     const hyphenContinuation =
       sameColumn?.kind === "paragraph" &&
       block.kind === "paragraph" &&
-      Math.abs(block.rect.x - sameColumn.rect.x) <= 2 &&
+      sameLeftForBlock(sameColumn) &&
       columnGap >= -1 &&
       columnGap <= Math.max(3, block.fontSize * 1.2) &&
       /[A-Za-z]-$/.test(sameColumn.text.trim()) &&
@@ -2521,13 +3642,13 @@ export function mergeDetachedParagraphTails(
               (candidate) =>
                 candidate.kind === "paragraph" &&
                 candidate.column !== block.column &&
-                Math.abs(candidate.rect.x - block.rect.x) <= 2 &&
+                sameLeftForBlock(candidate) &&
                 block.rect.y - (candidate.rect.y + candidate.rect.height) >=
                   -1 &&
                 block.rect.y - (candidate.rect.y + candidate.rect.height) <=
                   Math.max(3, block.fontSize * 1.2) &&
                 candidate.rect.width >=
-                  Math.max(pageWidth * 0.35, block.rect.width * 1.8) &&
+                  Math.max(pageWidth * 0.35, block.rect.width * 1.3) &&
                 !SENTENCE_END.test(candidate.text.trim()) &&
                 /^[a-z(,;]/.test(block.text.trim()),
             )
@@ -2543,9 +3664,9 @@ export function mergeDetachedParagraphTails(
     const previousBottom = previous.rect.y + previous.rect.height;
     const gap = block.rect.y - previousBottom;
     const sameSize = Math.abs(block.fontSize - previous.fontSize) <= 1;
-    const sameLeft = Math.abs(block.rect.x - previous.rect.x) <= 2;
+    const sameLeft = sameLeftForBlock(previous);
     const widePrevious =
-      previous.rect.width >= Math.max(pageWidth * 0.35, block.rect.width * 1.8);
+      previous.rect.width >= Math.max(pageWidth * 0.35, block.rect.width * 1.3);
     const continuesText =
       !SENTENCE_END.test(previous.text.trim()) &&
       /^[a-z(,;]/.test(block.text.trim());
@@ -2705,10 +3826,18 @@ function isJustified(
 function orderBlocks(blocks: PageBlock[]): PageBlock[] {
   const bands = new Map<PageBlock, number>();
   let band = 0;
+  let hasColumnBlocksInBand = false;
   for (const block of [...blocks].sort((a, b) => a.rect.y - b.rect.y)) {
-    bands.set(block, band);
     if (block.column === -1) {
+      if (hasColumnBlocksInBand) {
+        band++;
+        hasColumnBlocksInBand = false;
+      }
+      bands.set(block, band);
       band++;
+    } else {
+      bands.set(block, band);
+      hasColumnBlocksInBand = true;
     }
   }
   return blocks.sort((a, b) => {
@@ -2849,7 +3978,10 @@ function insideRect(x: number, y: number, rect: BlockRect): boolean {
  * Runs after the figure/ornament filter, so only recognised panels merge - a
  * stray rule near a figure cannot inflate a cluster into qualifying.
  */
-function mergeFigureRegions(rects: BlockRect[]): BlockRect[] {
+function mergeFigureRegions(
+  rects: BlockRect[],
+  pageArea = Number.POSITIVE_INFINITY,
+): BlockRect[] {
   const out = rects.map((rect) => ({ ...rect }));
   /**
    * Repeats until stable: absorbing a region widens its host, which can pull in
@@ -2878,6 +4010,11 @@ function mergeFigureRegions(rects: BlockRect[]): BlockRect[] {
         const y = Math.min(a.y, b.y);
         const x1 = Math.max(a.x + a.width, b.x + b.width);
         const y1 = Math.max(a.y + a.height, b.y + b.height);
+        const mergedArea = (x1 - x) * (y1 - y);
+        // Never chain distant decorations/logos into a page-covering box.
+        if (mergedArea >= pageArea * 0.65) {
+          continue;
+        }
         out[i] = { x, y, width: x1 - x, height: y1 - y };
         out.splice(j, 1);
         merged = true;
@@ -2993,7 +4130,12 @@ async function collectFigureGeometry(handle: {
   };
   height: number;
   width: number;
-}): Promise<{ images: BlockRect[]; figures: BlockRect[] }> {
+}): Promise<{
+  images: BlockRect[];
+  figures: BlockRect[];
+  zebraGroups: ZebraGroup[];
+  hRules: BlockRect[];
+}> {
   const OPS = getOps();
   const imageOps = new Set(
     [
@@ -3031,8 +4173,111 @@ async function collectFigureGeometry(handle: {
   let clip = pageRect;
   const images: BlockRect[] = [];
   const seeds: FigureSeed[] = [];
+  const stripeRects: BlockRect[] = [];
+  const hRules: BlockRect[] = [];
   /** Bounding box of the path being built, committed by the next paint op. */
   let pendingPath: BlockRect | null = null;
+  /** Individual sub-rectangles inside a batched `constructPath` call. */
+  let pendingSubRects: BlockRect[] = [];
+  const transformUserRect = (
+    ux: number,
+    uy: number,
+    uw: number,
+    uh: number,
+  ): BlockRect => {
+    const matrix = handle.util.transform(flip, ctm);
+    const corners = [
+      [ux, uy],
+      [ux + uw, uy],
+      [ux + uw, uy + uh],
+      [ux, uy + uh],
+    ].map((point) => handle.util.applyTransform(point, matrix));
+    const xs = corners.map((point) => point[0]);
+    const ys = corners.map((point) => point[1]);
+    return {
+      x: Math.min(...xs),
+      y: Math.min(...ys),
+      width: Math.max(...xs) - Math.min(...xs),
+      height: Math.max(...ys) - Math.min(...ys),
+    };
+  };
+  /**
+   * Extracts individual sub-rectangles from a single `constructPath` call.
+   * Publishers (Wiley/InDesign, LaTeX colortbl) routinely batch all zebra
+   * stripes of a table into one `constructPath` + one `fill`, so inspecting
+   * only `minMax` hides the individual row stripes behind one tall bounding box.
+   */
+  const extractSubRects = (args: unknown[]): BlockRect[] => {
+    const pathOps = args[0];
+    const coords = args[1];
+    if (!Array.isArray(pathOps) || !Array.isArray(coords)) {
+      return [];
+    }
+    const rects: BlockRect[] = [];
+    let ci = 0;
+    let poly: Array<[number, number]> = [];
+    const flushPoly = () => {
+      if (poly.length >= 4 && poly.length <= 5) {
+        const xs = poly.map((p) => p[0]);
+        const ys = poly.map((p) => p[1]);
+        const minX = Math.min(...xs);
+        const maxX = Math.max(...xs);
+        const minY = Math.min(...ys);
+        const maxY = Math.max(...ys);
+        const axisAligned = poly.every(
+          ([px, py]) =>
+            (Math.abs(px - minX) <= 0.5 || Math.abs(px - maxX) <= 0.5) &&
+            (Math.abs(py - minY) <= 0.5 || Math.abs(py - maxY) <= 0.5),
+        );
+        if (axisAligned && maxX - minX > 0.5 && maxY - minY > 0.5) {
+          rects.push(transformUserRect(minX, minY, maxX - minX, maxY - minY));
+        }
+      }
+      poly = [];
+    };
+    for (const op of pathOps) {
+      if (op === OPS.rectangle) {
+        flushPoly();
+        if (ci + 3 < coords.length) {
+          const ux = Number(coords[ci]);
+          const uy = Number(coords[ci + 1]);
+          const uw = Number(coords[ci + 2]);
+          const uh = Number(coords[ci + 3]);
+          if (
+            Number.isFinite(ux) &&
+            Number.isFinite(uy) &&
+            Number.isFinite(uw) &&
+            Number.isFinite(uh) &&
+            (Math.abs(uw) > 0.5 || Math.abs(uh) > 0.5)
+          ) {
+            rects.push(transformUserRect(ux, uy, uw, uh));
+          }
+        }
+        ci += 4;
+      } else if (op === OPS.moveTo) {
+        flushPoly();
+        if (ci + 1 < coords.length) {
+          poly.push([Number(coords[ci]), Number(coords[ci + 1])]);
+        }
+        ci += 2;
+      } else if (op === OPS.lineTo) {
+        if (ci + 1 < coords.length) {
+          poly.push([Number(coords[ci]), Number(coords[ci + 1])]);
+        }
+        ci += 2;
+      } else if (op === OPS.closePath) {
+        flushPoly();
+      } else if (op === OPS.curveTo) {
+        poly = [];
+        ci += 6;
+      } else if (op === OPS.curveTo2 || op === OPS.curveTo3) {
+        poly = [];
+        ci += 4;
+      }
+    }
+    flushPoly();
+    return rects;
+  };
   /** Page-space box of a path, or null when it could not be measured. */
   const pathBox = (args: unknown[]): BlockRect | null => {
     /**
@@ -3113,6 +4358,7 @@ async function collectFigureGeometry(handle: {
       if (box && (box.width > 0.5 || box.height > 0.5)) {
         pendingPath = box;
       }
+      pendingSubRects = extractSubRects(args);
     } else if (clipOps.has(fn)) {
       /**
        * The path just built becomes the clip: panels draw far outside their
@@ -3124,8 +4370,39 @@ async function collectFigureGeometry(handle: {
         clip = next ?? { x: 0, y: 0, width: 0, height: 0 };
       }
       pendingPath = null;
+      pendingSubRects = [];
     } else if (paintPathOps.has(fn)) {
+      const isFilledOp =
+        fn === OPS.fill ||
+        fn === OPS.eoFill ||
+        fn === OPS.fillStroke ||
+        fn === OPS.eoFillStroke ||
+        fn === OPS.closeFillStroke ||
+        fn === OPS.closeEOFillStroke;
       const visible = pendingPath ? intersectRects(clip, pendingPath) : null;
+      const subVisible = pendingSubRects
+        .map((r) => intersectRects(clip, r))
+        .filter((r): r is BlockRect => r !== null);
+      const rectParts = subVisible.length
+        ? subVisible
+        : visible
+          ? [visible]
+          : [];
+      for (const part of rectParts) {
+        if (part.width * part.height >= pageArea * FIGURE_MAX_AREA_SHARE) {
+          continue;
+        }
+        if (part.width >= 110 && part.height <= 3) {
+          hRules.push(part);
+        } else if (
+          isFilledOp &&
+          part.width >= 24 &&
+          part.height >= 6 &&
+          part.height <= 48
+        ) {
+          stripeRects.push(part);
+        }
+      }
       if (
         visible &&
         visible.width * visible.height < pageArea * FIGURE_MAX_AREA_SHARE
@@ -3133,8 +4410,10 @@ async function collectFigureGeometry(handle: {
         seeds.push({ rect: visible, isImage: false });
       }
       pendingPath = null;
+      pendingSubRects = [];
     } else if (imageOps.has(fn)) {
       pendingPath = null;
+      pendingSubRects = [];
       const matrix = handle.util.transform(flip, ctm);
       const p0 = handle.util.applyTransform([0, 0], matrix);
       const p1 = handle.util.applyTransform([1, 1], matrix);
@@ -3151,7 +4430,23 @@ async function collectFigureGeometry(handle: {
       }
     }
   }
-  const clusters = clusterFigureSeeds(seeds);
+  const mergedRowStripes = mergeHorizontalStripes(stripeRects);
+  const zebraGroups = buildZebraGroups(mergedRowStripes);
+  const zebraSourceSet = new Set(
+    stripeRects.filter((raw) =>
+      zebraGroups.some(
+        (g) =>
+          raw.y >= g.rect.y - 2 &&
+          raw.y + raw.height <= g.rect.y + g.rect.height + 2 &&
+          raw.x >= g.rect.x - 2 &&
+          raw.x + raw.width <= g.rect.x + g.rect.width + 2,
+      ),
+    ),
+  );
+  const figureSeeds = zebraSourceSet.size
+    ? seeds.filter((seed) => !zebraSourceSet.has(seed.rect))
+    : seeds;
+  const clusters = clusterFigureSeeds(figureSeeds);
   const figures = mergeFigureRegions(
     clusters
       .filter(
@@ -3165,6 +4460,7 @@ async function collectFigureGeometry(handle: {
           cluster.rect.height >= FIGURE_MIN_SIZE,
       )
       .map((cluster) => cluster.rect),
+    pageArea,
   );
   if (figures.length) {
     logger.debug(
@@ -3179,5 +4475,117 @@ async function collectFigureGeometry(handle: {
         .join(", ")}`,
     );
   }
-  return { images, figures };
+  return { images, figures, zebraGroups, hRules };
+}
+
+/**
+ * Merges horizontally adjacent cell-level shaded rectangles on the same row
+ * into full-width row stripes before zebra-group detection. Publishers such as
+ * Wiley/InDesign often paint each table cell's gray shading individually rather
+ * than as a single full-width bar.
+ */
+export function mergeHorizontalStripes(rects: BlockRect[]): BlockRect[] {
+  if (!rects.length) {
+    return [];
+  }
+  const sorted = [...rects].sort((a, b) => a.y - b.y || a.x - b.x);
+  const rows: BlockRect[][] = [];
+  for (const rect of sorted) {
+    const row = rows.find(
+      (bucket) =>
+        Math.abs(bucket[0].y - rect.y) <= 2.5 &&
+        Math.abs(bucket[0].height - rect.height) <= 2.5,
+    );
+    if (row) {
+      row.push(rect);
+    } else {
+      rows.push([rect]);
+    }
+  }
+  const merged: BlockRect[] = [];
+  for (const row of rows) {
+    row.sort((a, b) => a.x - b.x);
+    let current = { ...row[0] };
+    for (let i = 1; i < row.length; i++) {
+      const next = row[i];
+      const gap = next.x - (current.x + current.width);
+      if (gap <= 6) {
+        const right = Math.max(current.x + current.width, next.x + next.width);
+        const top = Math.min(current.y, next.y);
+        const bottom = Math.max(
+          current.y + current.height,
+          next.y + next.height,
+        );
+        current = {
+          x: current.x,
+          y: top,
+          width: right - current.x,
+          height: bottom - top,
+        };
+      } else {
+        if (current.width >= 110) {
+          merged.push(current);
+        }
+        current = { ...next };
+      }
+    }
+    if (current.width >= 110) {
+      merged.push(current);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Groups identical-width horizontal shaded bands stacked vertically (zebra-
+ * striped tables such as Wiley Table 1 and Table 2).
+ */
+export function buildZebraGroups(stripes: BlockRect[]): ZebraGroup[] {
+  if (stripes.length < 3) {
+    return [];
+  }
+  const sorted = [...stripes].sort((a, b) => a.y - b.y || a.x - b.x);
+  const used = new Set<BlockRect>();
+  const groups: ZebraGroup[] = [];
+
+  for (const seed of sorted) {
+    if (used.has(seed)) {
+      continue;
+    }
+    const members: BlockRect[] = [seed];
+    let bottom = seed.y + seed.height;
+    for (const candidate of sorted) {
+      if (candidate === seed || used.has(candidate)) {
+        continue;
+      }
+      if (
+        Math.abs(candidate.x - seed.x) > 6 ||
+        Math.abs(candidate.width - seed.width) > 6
+      ) {
+        continue;
+      }
+      const gap = candidate.y - bottom;
+      if (gap < -2 || gap > 48) {
+        continue;
+      }
+      members.push(candidate);
+      bottom = Math.max(bottom, candidate.y + candidate.height);
+    }
+    if (members.length >= 3) {
+      for (const m of members) {
+        used.add(m);
+      }
+      const x = Math.min(...members.map((m) => m.x));
+      const y = Math.min(...members.map((m) => m.y));
+      const x1 = Math.max(...members.map((m) => m.x + m.width));
+      const y1 = Math.max(...members.map((m) => m.y + m.height));
+      if (y1 - y >= 40) {
+        groups.push({
+          rect: { x, y, width: x1 - x, height: y1 - y },
+          stripes: members,
+        });
+      }
+    }
+  }
+  return groups;
 }
