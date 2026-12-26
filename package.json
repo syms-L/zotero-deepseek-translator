@@ -1,7 +1,7 @@
 {
   "name": "zotero-deepseek-translator",
   "type": "module",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "description": "一个面向 Zotero 10 的 PDF 翻译插件，能够基于 DeepSeek API 实现页面尺度保持的 PDF 全文翻译",
   "config": {
     "addonName": "DeepSeek Academic Translator",

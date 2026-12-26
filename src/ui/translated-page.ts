@@ -582,7 +582,7 @@ export function renderTranslatedPage(
     };
   }
   const scale = options.scale > 0 ? options.scale : 1;
-  const dpr = Math.min(2, options.devicePixelRatio || 1);
+  const dpr = Math.min(3, Math.max(1, options.devicePixelRatio || 1));
   const theme =
     options.readerTheme ??
     (options.colorScheme === "dark"

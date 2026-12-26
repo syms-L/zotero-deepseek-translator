@@ -632,11 +632,18 @@ function buildLines(
    * attach each script to the body row it horizontally belongs to.
    */
   const bodyFontSize = dominantFontSize(chars);
+  // Standard academic/LaTeX subscripts and superscripts (\scriptstyle) sit at
+  // 0.70–0.79 of body font size (e.g. 6.8pt on 9pt Nature/Springer pages).
+  // Grouping them as scriptChars keeps them attached to their parent body or
+  // equation baseline instead of spawning stray subscript rows that split
+  // paragraphs or leak out of display equations. Footnotes and captions at
+  // 7–8pt sit on their own baselines (gap > 0.75 * fontSize) and fall cleanly
+  // into `unmatchedScripts` to form their own normal rows.
   const bodyChars = chars.filter(
-    (char) => char.fontSize >= bodyFontSize * 0.72,
+    (char) => char.fontSize >= bodyFontSize * FRAGMENT_FONT_SHARE,
   );
   const scriptChars = chars.filter(
-    (char) => char.fontSize < bodyFontSize * 0.72,
+    (char) => char.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE,
   );
   const rows: TextChar[][] = [];
   for (const char of bodyChars) {
@@ -673,14 +680,16 @@ function buildLines(
       unmatchedScripts.push(script);
     }
   }
+  const scriptRows: TextChar[][] = [];
   for (const char of unmatchedScripts) {
-    const row = rows[rows.length - 1];
+    const row = scriptRows[scriptRows.length - 1];
     if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.5) {
       row.push(char);
     } else {
-      rows.push([char]);
+      scriptRows.push([char]);
     }
   }
+  rows.push(...scriptRows);
   rows.sort(
     (a, b) =>
       Math.min(...a.map((char) => char.top)) -
@@ -992,7 +1001,7 @@ export function filterRunningHeaders(
       ) ||
         (inTopMargin && /^\d{1,5}\s+[A-Z][A-Z0-9\s.,:&/-]{8,}$/.test(text)) ||
         (inBottomMargin &&
-          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications)/i.test(
+          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications|^vol[.:]*\(\d+\)$)/i.test(
             text,
           )) ||
         (inTopMargin &&
@@ -2750,10 +2759,27 @@ function isFragmentLine(line: Line, bodyFontSize: number): boolean {
   if (/^p?[fi]{6,}$/i.test(compact)) {
     return true;
   }
+  // Pure delimiters / stretchy parentheses / brackets (e.g. "( ( ( )) ( ( )) )"
+  // above tall display equations) are never prose paragraphs.
+  if (!/[\p{L}\p{N}]/u.test(compact)) {
+    return true;
+  }
   if (line.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE) {
     // Only discard short sub/superscript or symbol scraps — never drop real
     // small-type headings/labels such as "KEYWORDS", footnotes, or metadata lines.
     if (compact.length <= 10 && !/^[A-Za-z]{5,}$/.test(compact)) {
+      return true;
+    }
+    // Detached multi-term math subscript rows (e.g. "i self i pair i j (4)",
+    // "1 2 n i i,1 i,2 i,k", "ij ij ij"): every token is short (<= 4 chars),
+    // no sentence punctuation, and at least one 1–2 char math index token.
+    const tokens = line.text.trim().split(/\s+/).filter(Boolean);
+    if (
+      tokens.length >= 2 &&
+      !SENTENCE_END.test(line.text.trim()) &&
+      tokens.every((t) => t.length <= 4) &&
+      tokens.some((t) => /^[A-Za-z0-9,]{1,2}$/.test(t))
+    ) {
       return true;
     }
     return false;

@@ -201,9 +201,12 @@ export async function renderPageToCanvas(
   }
   const page = await document.getPage(pageIndex + 1);
   const base = page.getViewport({ scale: 1 });
+  const windowDpr = Zotero.getMainWindow()?.devicePixelRatio || 1;
+  // Supersample to at least 2x CSS pixels so pdf.js outline-rendered equations,
+  // figures, and small reference text stay sharp even on 100%–150% displays.
   const dpr = Math.min(
-    Math.max(1, maxDevicePixelRatio),
-    Zotero.getMainWindow()?.devicePixelRatio || 1,
+    Math.max(2, maxDevicePixelRatio),
+    Math.max(2, windowDpr),
   );
   const scale = targetWidth > 0 ? targetWidth / base.width : 1;
   const viewport = page.getViewport({ scale });

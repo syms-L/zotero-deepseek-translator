@@ -428,7 +428,7 @@ async function attachHybridPane(
         return synchronizedZoom;
       },
       readerTheme: getReaderTheme(reader),
-      maxDevicePixelRatio: 1.5,
+      maxDevicePixelRatio: 2.5,
       onTranslationScroll: (position) => {
         if (onlyTranslation) {
           return;
@@ -438,6 +438,13 @@ async function attachHybridPane(
           return;
         }
         pendingNativePosition = { pageIndex: currentPage, position };
+        scheduleNativeSync();
+      },
+      onTranslationPageChange: (nextPageIndex, position) => {
+        if (onlyTranslation) {
+          return;
+        }
+        pendingNativePosition = { pageIndex: nextPageIndex, position };
         scheduleNativeSync();
       },
       onTranslationZoom: (factor) => {

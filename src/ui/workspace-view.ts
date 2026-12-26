@@ -141,6 +141,11 @@ export interface WorkspaceViewOptions {
   onToggleSynchronizedZoom?: () => boolean;
   /** Called when the user scrolls the translated page. */
   onTranslationScroll?: (position: WorkspaceScrollPosition) => void;
+  /** Called when the user flips pages from inside the translation pane. */
+  onTranslationPageChange?: (
+    pageIndex: number,
+    position: WorkspaceScrollPosition,
+  ) => void;
   /** Called when the user Ctrl/Command-wheel zooms the translated page. */
   onTranslationZoom?: (factor: number) => void;
   readerTheme?: ReaderThemePalette;
@@ -251,8 +256,8 @@ export function createWorkspaceView(
   let readerTheme = options.readerTheme ?? defaultReaderTheme(doc);
   let colorScheme = colorSchemeForTheme(readerTheme);
   const maxDevicePixelRatio = Math.min(
-    2,
-    Math.max(1, options.maxDevicePixelRatio ?? 2),
+    3,
+    Math.max(2, options.maxDevicePixelRatio ?? 2.5),
   );
   applyReaderTheme(doc, readerTheme);
   let syncScroll = true;
@@ -740,7 +745,7 @@ export function createWorkspaceView(
       scale,
       devicePixelRatio: Math.min(
         maxDevicePixelRatio,
-        Zotero.getMainWindow()?.devicePixelRatio ?? 1,
+        Math.max(2, Zotero.getMainWindow()?.devicePixelRatio ?? 1),
       ),
       hiddenSegments,
       readerTheme,
@@ -1012,11 +1017,15 @@ export function createWorkspaceView(
     );
   }
 
-  function goToPage(next: number): void {
+  function goToPage(next: number, landingScrollRatio?: number): void {
     const total = knownPageCount();
+    const targetVertical =
+      typeof landingScrollRatio === "number"
+        ? Math.min(1, Math.max(0, landingScrollRatio))
+        : null;
     if (!total) {
       pendingPageIndex = Math.max(0, Math.floor(next));
-      pendingScrollRatio = null;
+      pendingScrollRatio = targetVertical;
       pendingHorizontalRatio = 0;
       return;
     }
@@ -1024,7 +1033,7 @@ export function createWorkspaceView(
     if (!document_) {
       pageIndex = clamped;
       pendingPageIndex = clamped;
-      pendingScrollRatio = null;
+      pendingScrollRatio = targetVertical;
       pendingHorizontalRatio = 0;
       updateToolbar();
       return;
@@ -1033,9 +1042,35 @@ export function createWorkspaceView(
       return;
     }
     pageIndex = clamped;
-    pendingScrollRatio = null;
+    pendingScrollRatio = targetVertical;
     pendingHorizontalRatio = 0;
     renderPage({ immediateRender: true });
+  }
+
+  /**
+   * Flips pages from user scrolling/keyboard inside the translation pane and
+   * notifies the paired native Reader so both panes stay continuously in sync.
+   */
+  function flipPageFromUser(delta: -1 | 1): boolean {
+    const total = knownPageCount();
+    if (!total) {
+      return false;
+    }
+    const next = pageIndex + delta;
+    if (next < 0 || next >= total) {
+      return false;
+    }
+    const landingVerticalRatio = delta > 0 ? 0 : 1;
+    const horizontalRatio = readScrollPosition(
+      elements.targetBody,
+    ).horizontalRatio;
+    goToPage(next, landingVerticalRatio);
+    pendingHorizontalRatio = horizontalRatio;
+    options.onTranslationPageChange?.(next, {
+      verticalRatio: landingVerticalRatio,
+      horizontalRatio,
+    });
+    return true;
   }
 
   function renderDocument(): void {
@@ -1453,7 +1488,13 @@ export function createWorkspaceView(
     const clamp = (value: number) => Math.min(5, Math.max(0.1, value));
     const oldSourceZoom = sourceZoom;
     const oldTargetZoom = targetZoom;
-    if (syncScroll && !options.onTranslationZoom) {
+    if (translationOnly) {
+      const next = clamp(targetZoom * factor);
+      targetZoom = next;
+      // Keep the hidden source canvas matched to targetZoom so copied
+      // equations, figures, and references stay tack-sharp when zoomed in.
+      sourceZoom = next;
+    } else if (syncScroll && !options.onTranslationZoom) {
       const next = clamp(
         (pane === "source" ? sourceZoom : targetZoom) * factor,
       );
@@ -1493,17 +1534,20 @@ export function createWorkspaceView(
       }
     }, 100);
   };
+  let edgeWheelAccum = 0;
+  let edgeWheelDirection = 0;
+  let lastEdgeWheelAt = 0;
+  let lastPageFlipAt = 0;
+  const EDGE_FLIP_THRESHOLD = 90;
+  const EDGE_FLIP_COOLDOWN_MS = 280;
+  const EDGE_ACCUM_RESET_MS = 450;
+
   const onZoomWheel =
     (pane: "source" | "target") =>
     (event: Event): void => {
       const wheel = event as WheelEvent;
       activePane = pane;
       pointerInside = true;
-      if (!wheel.ctrlKey && !wheel.metaKey) {
-        return;
-      }
-      wheel.preventDefault();
-      wheel.stopPropagation();
       const body =
         pane === "source" ? elements.sourceBody : elements.targetBody;
       const delta =
@@ -1512,7 +1556,46 @@ export function createWorkspaceView(
           : wheel.deltaMode === WHEEL_DELTA_PAGE
             ? wheel.deltaY * Math.max(1, body.clientHeight)
             : wheel.deltaY;
-      setZoom(pane, Math.exp(-delta * 0.0025));
+      if (wheel.ctrlKey || wheel.metaKey) {
+        wheel.preventDefault();
+        wheel.stopPropagation();
+        setZoom(pane, Math.exp(-delta * 0.0025));
+        return;
+      }
+      if (Math.abs(delta) < 1) {
+        return;
+      }
+      const atBottom =
+        body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+      const atTop = body.scrollTop <= 2;
+      const dir = delta > 0 ? 1 : -1;
+      const atBoundary = (dir > 0 && atBottom) || (dir < 0 && atTop);
+      if (!atBoundary) {
+        edgeWheelAccum = 0;
+        edgeWheelDirection = 0;
+        return;
+      }
+      const now = Date.now();
+      if (now - lastPageFlipAt < EDGE_FLIP_COOLDOWN_MS) {
+        wheel.preventDefault();
+        return;
+      }
+      if (
+        dir !== edgeWheelDirection ||
+        now - lastEdgeWheelAt > EDGE_ACCUM_RESET_MS
+      ) {
+        edgeWheelAccum = 0;
+        edgeWheelDirection = dir;
+      }
+      lastEdgeWheelAt = now;
+      edgeWheelAccum += Math.abs(delta);
+      if (edgeWheelAccum >= EDGE_FLIP_THRESHOLD) {
+        edgeWheelAccum = 0;
+        if (flipPageFromUser(dir)) {
+          lastPageFlipAt = now;
+          wheel.preventDefault();
+        }
+      }
     };
   const sourceWheel = onZoomWheel("source");
   const targetWheel = onZoomWheel("target");
@@ -2057,7 +2140,14 @@ export function createWorkspaceView(
       event.metaKey ||
       event.altKey ||
       event.shiftKey ||
-      !["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)
+      ![
+        "ArrowUp",
+        "ArrowDown",
+        "ArrowLeft",
+        "ArrowRight",
+        "PageUp",
+        "PageDown",
+      ].includes(event.key)
     ) {
       return;
     }
@@ -2082,8 +2172,37 @@ export function createWorkspaceView(
       translationOnly || activePane === "target"
         ? elements.targetBody
         : elements.sourceBody;
+    if (event.key === "PageUp" || event.key === "PageDown") {
+      event.preventDefault();
+      const atBottom =
+        body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+      const atTop = body.scrollTop <= 2;
+      if (event.key === "PageDown" && atBottom) {
+        flipPageFromUser(1);
+      } else if (event.key === "PageUp" && atTop) {
+        flipPageFromUser(-1);
+      } else {
+        const step = Math.max(120, body.clientHeight * 0.88);
+        body.scrollBy({
+          top: event.key === "PageUp" ? -step : step,
+          behavior: "smooth",
+        });
+      }
+      return;
+    }
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
+      const atBottom =
+        body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+      const atTop = body.scrollTop <= 2;
+      if (event.key === "ArrowDown" && atBottom) {
+        flipPageFromUser(1);
+        return;
+      }
+      if (event.key === "ArrowUp" && atTop) {
+        flipPageFromUser(-1);
+        return;
+      }
       const step = Math.max(48, body.clientHeight * 0.12);
       body.scrollBy({
         top: event.key === "ArrowUp" ? -step : step,
