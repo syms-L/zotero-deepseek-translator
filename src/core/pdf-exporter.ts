@@ -75,7 +75,10 @@ function normalizeExportText(raw: string): string {
     .replace(/\$\$([\s\S]*?)\$\$/g, "$1")
     .replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, "$1")
     .replace(/\\\$/g, "$");
-  return stripLatexMarkup(withoutDollar)
+  // Convert known LaTeX symbols and unescape braces/dots while preserving
+  // `_{...}`, `^{...}`, `_x`, `^x` markers so drawStyledPdfLine can render true
+  // raised superscripts and lowered subscripts in the exported vector PDF.
+  return withoutDollar
     .replace(/\\\{/g, "{")
     .replace(/\\\}/g, "}")
     .replace(/\\(?:ldots|cdots|dots|vdots|ddots)\b/g, "...")
@@ -83,11 +86,43 @@ function normalizeExportText(raw: string): string {
     .replace(/\\[,;:!\s]/g, " ")
     .replace(/\\left(?=[([|.{])/g, "")
     .replace(/\\right(?=[)\]|.}])/g, "")
-    .replace(/([A-Za-z0-9α-ωΑ-Ω])_([A-Za-z0-9])/g, "$1$2")
-    .replace(/([A-Za-z0-9α-ωΑ-Ω])\^([A-Za-z0-9])/g, "$1$2")
+    .replace(
+      /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mbox|operatorname|textrm|textit|textbf)\s*\{([^{}]*)\}/g,
+      "$1",
+    )
+    .replace(/\\([A-Za-z]+)/g, (match, name) => stripLatexMarkup(match) || name)
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+interface PdfScriptRun {
+  text: string;
+  script: "normal" | "sub" | "sup";
+}
+
+function parseScriptRuns(text: string): PdfScriptRun[] {
+  const runs: PdfScriptRun[] = [];
+  const pattern = /([_^])\s*(?:\{([^{}]+)\}|([A-Za-z0-9α-ωΑ-Ω,+-]))/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) {
+    if (match.index > cursor) {
+      runs.push({ text: text.slice(cursor, match.index), script: "normal" });
+    }
+    const content = match[2] ?? match[3] ?? "";
+    if (content) {
+      runs.push({
+        text: content,
+        script: match[1] === "^" ? "sup" : "sub",
+      });
+    }
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < text.length) {
+    runs.push({ text: text.slice(cursor), script: "normal" });
+  }
+  return runs.length ? runs : [{ text, script: "normal" }];
 }
 
 /**
@@ -422,13 +457,29 @@ export async function exportTranslatedPdf(
           const lineBaselineYDown =
             job.top + lineIdx * job.lineHeight + job.fontSize * 0.85;
           const pdfY = crop.y + crop.height - lineBaselineYDown * scaleY;
-          pdfPage.drawText(lineText, {
-            x: pdfX,
-            y: pdfY,
-            size: scaledFs,
-            font: job.font,
-            color: inkColor,
-          });
+          const runs = parseScriptRuns(lineText);
+          let curX = pdfX;
+          for (const run of runs) {
+            if (!run.text) {
+              continue;
+            }
+            const isScript = run.script !== "normal";
+            const runSize = isScript ? scaledFs * 0.68 : scaledFs;
+            const yShift =
+              run.script === "sup"
+                ? scaledFs * 0.34
+                : run.script === "sub"
+                  ? -scaledFs * 0.2
+                  : 0;
+            pdfPage.drawText(run.text, {
+              x: curX,
+              y: pdfY + yShift,
+              size: runSize,
+              font: job.font,
+              color: inkColor,
+            });
+            curX += job.font.widthOfTextAtSize(run.text, runSize);
+          }
         }
         translatedBlocks++;
       }

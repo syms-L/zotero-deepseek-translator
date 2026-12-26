@@ -2792,6 +2792,25 @@ export function createWorkspaceView(
     elements.targetBody.focus({ preventScroll: true });
   });
 
+  elements.targetBody.addEventListener("mouseup", () => {
+    const sel = doc.defaultView?.getSelection?.();
+    const anchor = sel?.anchorNode;
+    const prev = elements.targetBody.querySelectorAll(
+      ".dsat-ws-highlight-match",
+    );
+    for (const el of Array.from(prev) as Element[]) {
+      el.classList.remove("dsat-ws-highlight-match");
+    }
+    if (!anchor || !sel || sel.isCollapsed) {
+      return;
+    }
+    const node =
+      anchor.nodeType === 1 ? (anchor as Element) : anchor.parentElement;
+    const block = node?.closest?.(".dsat-ws-rich-block");
+    if (block) {
+      block.classList.add("dsat-ws-highlight-match");
+    }
+  });
   // Re-render at the new width so the page keeps fitting its pane.
   // ResizeObserver is not part of the add-on sandbox's global scope, so the
   // window's resize event is used instead.

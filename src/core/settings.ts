@@ -36,6 +36,8 @@ export interface TranslationSettings {
   prefetchEnabled: boolean;
   /** Translate the page as soon as it is shown. */
   autoTranslatePage: boolean;
+  /** Generate a compact AI summary automatically after translation (default off). */
+  aiAutoSummary: boolean;
   /** How many log lines the item pane's compact strip may show. */
   logLines: number;
 }
@@ -95,6 +97,7 @@ export function getTranslationSettings(): TranslationSettings {
     prefetchRadius: clamp(getNumber("prefetch.radius", 2), 0, 10),
     prefetchEnabled: getBoolean("prefetch.enabled", true),
     autoTranslatePage: getBoolean("translate.auto", false),
+    aiAutoSummary: getBoolean("ai.autoSummary", false),
     logLines: Math.round(clamp(getNumber("ui.logLines", 5), 1, 15)),
   };
 }

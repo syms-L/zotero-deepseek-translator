@@ -70,6 +70,7 @@ function installStatsWatchers(): void {
     `${config.prefsPrefix}.translate.auto`,
     `${config.prefsPrefix}.prefetch.enabled`,
     `${config.prefsPrefix}.translate.translateReferences`,
+    `${config.prefsPrefix}.ai.autoSummary`,
   ];
   const prefUnregisters: Array<() => void> = [];
   if (typeof Zotero.Prefs?.registerObserver === "function") {

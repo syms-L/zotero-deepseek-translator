@@ -126,6 +126,77 @@ html.dsat-reader-theme-root[data-color-scheme="dark"] {
   text-indent: 0;
 }
 
+.dsat-ws-rich-block.dsat-ws-highlight-match {
+  outline: 2px solid var(--accent-blue, #0a66c2);
+  outline-offset: 2px;
+  border-radius: 3px;
+  box-shadow: 0 0 0 4px rgba(10, 102, 194, 0.14);
+  transition:
+    box-shadow 0.18s ease,
+    outline-color 0.18s ease;
+}
+
+.dsat-ws-toolbar {
+  background: var(
+    --material-toolbar,
+    var(--fill-secondary-background, #f6f7f9)
+  );
+  border-bottom: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.08));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+
+.dsat-ws-toolbar button {
+  border-radius: 6px;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.dsat-ws-toolbar button:hover:not(:disabled) {
+  background: var(--fill-quinary, rgba(0, 0, 0, 0.07));
+}
+
+.dsat-ws-toolbar select.dsat-ws-source {
+  border-radius: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.14));
+  background: var(--material-background, #ffffff);
+  transition: border-color 0.15s ease;
+}
+
+.dsat-ws-toolbar select.dsat-ws-source:hover {
+  border-color: var(--accent-blue, #0a66c2);
+}
+
+.dsat-ai-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--fill-quinary, rgba(0, 0, 0, 0.1));
+  background: var(--fill-secondary-background, rgba(128, 128, 128, 0.05));
+}
+
+.dsat-ai-summary-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.dsat-ai-summary-body {
+  font-size: 0.9em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fill-primary, #1f2328);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
 .dsat-pref-details {
   margin-top: 6px;
   padding: 6px 8px;
