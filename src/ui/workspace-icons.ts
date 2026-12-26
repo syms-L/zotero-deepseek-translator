@@ -7,6 +7,7 @@ export type WorkspaceIconName =
   | "log"
   | "only"
   | "only-active"
+  | "settings"
   | "stop"
   | "translate"
   | "zoom-sync"
@@ -25,6 +26,11 @@ const ICONS: Record<WorkspaceIconName, string> = {
         textLength="82" lengthAdjust="spacingAndGlyphs"
         font-family="system-ui, sans-serif" font-size="45" font-weight="700">LOG</text>
     </g>
+  `,
+  settings: `
+    <circle cx="10" cy="10" r="2.8"/>
+    <path d="M10 2.6v2.1M10 15.3v2.1M2.6 10h2.1M15.3 10h2.1M4.8 4.8l1.5 1.5M13.7 13.7l1.5 1.5M15.2 4.8l-1.5 1.5M6.3 13.7l-1.5 1.5"/>
+    <circle cx="10" cy="10" r="5.6"/>
   `,
   translate: `
     <text x="10" y="15" text-anchor="middle" fill="currentColor" stroke="none"

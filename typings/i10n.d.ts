@@ -192,6 +192,7 @@ export type FluentMessageId =
   | 'workspace-no-key'
   | 'workspace-only-translation'
   | 'workspace-only-translation-tooltip'
+  | 'workspace-open-preferences-tooltip'
   | 'workspace-page-empty'
   | 'workspace-page-of'
   | 'workspace-pane-source'

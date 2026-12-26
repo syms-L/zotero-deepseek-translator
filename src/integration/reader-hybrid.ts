@@ -749,6 +749,19 @@ async function waitForReader(
   throw new Error("The native Reader iframe did not become available");
 }
 
+/**
+ * Computes an element's true vertical top position in `container`'s scroll
+ * coordinate space. Unlike `el.offsetTop`, this stays exact even when pdf.js
+ * wraps `.page` inside `.spread` or `#viewer` containers with padding/borders.
+ */
+function getElementScrollTop(container: HTMLElement, el: HTMLElement): number {
+  return (
+    el.getBoundingClientRect().top -
+    container.getBoundingClientRect().top +
+    container.scrollTop
+  );
+}
+
 async function setNativeReaderPosition(
   reader: _ZoteroTypes.ReaderInstance,
   pageIndex: number,
@@ -788,29 +801,30 @@ async function setNativeReaderPosition(
         0,
         container.scrollWidth - container.clientWidth,
       );
+      const pageTop = getElementScrollTop(container, pageElement);
       if (typeof position.pageOffsetRatio === "number") {
         const nextPageEl = app?.pdfViewer?.getPageView?.(pageIndex + 1)?.div as
           | HTMLElement
           | null
           | undefined;
+        const nextTop =
+          nextPageEl && nextPageEl.clientHeight > 0
+            ? getElementScrollTop(container, nextPageEl)
+            : -1;
         const stride =
-          nextPageEl && nextPageEl.offsetTop > pageElement.offsetTop
-            ? nextPageEl.offsetTop - pageElement.offsetTop
-            : pageElement.clientHeight + 9;
+          nextTop > pageTop ? nextTop - pageTop : pageElement.clientHeight + 9;
         const clampedOffset = Math.min(
           0.999,
           Math.max(0, position.pageOffsetRatio),
         );
-        container.scrollTop = Math.round(
-          pageElement.offsetTop + clampedOffset * stride,
-        );
+        container.scrollTop = Math.round(pageTop + clampedOffset * stride);
       } else {
         const verticalRange = Math.max(
           0,
           pageElement.clientHeight - container.clientHeight,
         );
         container.scrollTop =
-          pageElement.offsetTop +
+          pageTop +
           Math.min(1, Math.max(0, position.verticalRatio)) * verticalRange;
       }
       container.scrollLeft =
@@ -1198,35 +1212,41 @@ function readReaderSnapshot(
     };
     let pageElement = getDiv(candidate);
     if (pageElement) {
-      while (candidate > 0 && pageElement.offsetTop > scrollTop + 2) {
+      let pageTop = getElementScrollTop(container, pageElement);
+      while (candidate > 0 && pageTop > scrollTop + 2) {
         const prev = getDiv(candidate - 1);
         if (!prev) {
           break;
         }
         candidate--;
         pageElement = prev;
+        pageTop = getElementScrollTop(container, pageElement);
       }
       while (maxPages === 0 || candidate + 1 < maxPages) {
         const next = getDiv(candidate + 1);
-        if (!next || next.offsetTop > scrollTop + 2) {
+        if (!next) {
+          break;
+        }
+        const nextTop = getElementScrollTop(container, next);
+        if (nextTop > scrollTop + 2) {
           break;
         }
         candidate++;
         pageElement = next;
+        pageTop = nextTop;
       }
       resolvedPageIndex = candidate;
       const nextEl = getDiv(candidate + 1);
+      const nextTop = nextEl ? getElementScrollTop(container, nextEl) : -1;
       const stride =
-        nextEl && nextEl.offsetTop > pageElement.offsetTop
-          ? nextEl.offsetTop - pageElement.offsetTop
-          : pageElement.clientHeight + 9;
+        nextTop > pageTop ? nextTop - pageTop : pageElement.clientHeight + 9;
       pageOffsetRatio = Math.min(
         0.999,
-        Math.max(0, (scrollTop - pageElement.offsetTop) / Math.max(1, stride)),
+        Math.max(0, (scrollTop - pageTop) / Math.max(1, stride)),
       );
       scrollRatio = normalizedPageScrollRatio(
         scrollTop,
-        pageElement.offsetTop,
+        pageTop,
         pageElement.clientHeight,
         container.clientHeight,
       );

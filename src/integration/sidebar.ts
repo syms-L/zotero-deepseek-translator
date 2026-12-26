@@ -55,3 +55,44 @@ export async function showZoteroSidebar(doc: Document): Promise<boolean> {
   await container.scrollToPane(paneID, "instant");
   return true;
 }
+
+/**
+ * Opens Zotero's Preferences window directly on this plugin's settings pane.
+ */
+export function openPluginPreferences(doc?: Document | null): void {
+  const candidates = [
+    doc?.defaultView as unknown as {
+      Zotero?: {
+        Utilities?: {
+          Internal?: { openPreferences?: (paneID?: string) => void };
+        };
+      };
+      openPreferences?: (paneID?: string) => void;
+    } | null,
+    Zotero.getMainWindow?.() as unknown as {
+      Zotero?: {
+        Utilities?: {
+          Internal?: { openPreferences?: (paneID?: string) => void };
+        };
+      };
+      openPreferences?: (paneID?: string) => void;
+    } | null,
+  ];
+  for (const win of candidates) {
+    if (win?.Zotero?.Utilities?.Internal?.openPreferences) {
+      win.Zotero.Utilities.Internal.openPreferences(config.addonID);
+      return;
+    }
+    if (win?.openPreferences) {
+      win.openPreferences(config.addonID);
+      return;
+    }
+  }
+  (
+    Zotero as unknown as {
+      Utilities?: {
+        Internal?: { openPreferences?: (paneID?: string) => void };
+      };
+    }
+  ).Utilities?.Internal?.openPreferences?.(config.addonID);
+}

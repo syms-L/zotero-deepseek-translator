@@ -46,7 +46,10 @@ import { createHtmlElement } from "../utils/dom";
 import { setWorkspaceIcon } from "./workspace-icons";
 import { getString } from "../utils/locale";
 import { SerialExecutor } from "../utils/serial-executor";
-import { showZoteroSidebar } from "../integration/sidebar";
+import {
+  openPluginPreferences,
+  showZoteroSidebar,
+} from "../integration/sidebar";
 import { showLogDialog } from "./log-dialog";
 import {
   buildAnnotationOverlay,
@@ -318,7 +321,13 @@ export function createWorkspaceView(
       cachedLastStride = 852;
       return;
     }
-    cachedSlotTops = continuousSlots.map((slot) => slot.host.offsetTop);
+    const bodyRect = elements.targetBody.getBoundingClientRect();
+    const scrollTop = elements.targetBody.scrollTop;
+    cachedSlotTops = continuousSlots.map((slot) =>
+      bodyRect.height > 0
+        ? slot.host.getBoundingClientRect().top - bodyRect.top + scrollTop
+        : slot.host.offsetTop,
+    );
     const last = continuousSlots[continuousSlots.length - 1];
     cachedLastStride = Math.max(1, last.host.offsetHeight + CONTINUOUS_GAP_PX);
   }
@@ -2604,6 +2613,52 @@ export function createWorkspaceView(
       }
     }),
   );
+  // Keep workspace toolbar controls (AUTO button, source selector) in live sync
+  // with changes made from the Zotero sidebar or the Preferences window.
+  if (typeof Zotero.Prefs?.registerObserver === "function") {
+    const syncAutoButton = (): void => {
+      if (destroyed) {
+        return;
+      }
+      const enabled = getTranslationSettings().autoTranslatePage;
+      setWorkspaceIcon(
+        elements.autoTranslateButton,
+        enabled ? "auto-active" : "auto",
+        getString("workspace-auto-translate-tooltip"),
+        enabled,
+      );
+      scheduleBackgroundTranslation();
+    };
+    const syncPrefetch = (): void => {
+      if (!destroyed) {
+        scheduleBackgroundTranslation();
+      }
+    };
+    const syncProviderSelect = (): void => {
+      if (destroyed) {
+        return;
+      }
+      const selected = getTranslationSettings().providerId;
+      if (elements.sourceSelect.value !== selected) {
+        elements.sourceSelect.value = selected;
+      }
+    };
+    const observers: Array<[string, () => void]> = [
+      [`${config.prefsPrefix}.translate.auto`, syncAutoButton],
+      [`${config.prefsPrefix}.prefetch.enabled`, syncPrefetch],
+      [`${config.prefsPrefix}.translate.provider`, syncProviderSelect],
+    ];
+    for (const [key, handler] of observers) {
+      const symbol = Zotero.Prefs.registerObserver(key, handler, true);
+      disposers.push(() => {
+        try {
+          Zotero.Prefs.unregisterObserver(symbol);
+        } catch {
+          /* ignore during shutdown */
+        }
+      });
+    }
+  }
   // The service is the source of truth for translation state, so the view
   // follows it rather than only the click handler that started the work.
   disposers.push(
@@ -3126,6 +3181,23 @@ function buildSkeleton(
   const sourceSelect = createHtmlElement(doc, "select", {
     className: "dsat-ws-source",
   });
+  const prefsButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-settings dsat-ws-prefs",
+    attrs: {
+      type: "button",
+      title: getString("workspace-open-preferences-tooltip"),
+      "aria-label": getString("workspace-open-preferences-tooltip"),
+    },
+  });
+  setWorkspaceIcon(
+    prefsButton,
+    "settings",
+    getString("workspace-open-preferences-tooltip"),
+  );
+  prefsButton.addEventListener("click", () => {
+    openPluginPreferences(doc);
+  });
+
   const settingsButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-settings",
     attrs: {
@@ -3161,6 +3233,7 @@ function buildSkeleton(
     cancelBackgroundButton,
     queueLabel,
     status,
+    prefsButton,
     settingsButton,
   );
 

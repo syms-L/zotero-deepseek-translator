@@ -17,7 +17,34 @@
 <linkset>
   <html:link rel="localization" href="__addonRef__-preferences.ftl" />
 </linkset>
+<html:style>
+  .dsat-pref-group { margin-bottom: 14px; padding: 12px 14px; border: 1px solid
+  var(--fill-quinary, rgba(128, 128, 128, 0.24)); border-radius: 8px;
+  background: var(--material-sidepane, rgba(128, 128, 128, 0.03)); }
+  .dsat-pref-group h2 { margin: 0 0 10px 0; font-size: 1.05em; font-weight: 600;
+  } .dsat-pref-row { display: flex; align-items: center; gap: 8px; margin: 6px
+  0; flex-wrap: wrap; } .dsat-pref-label { min-width: 118px; white-space:
+  nowrap; flex: 0 0 118px; font-weight: 500; } .dsat-pref-label-wide {
+  min-width: 148px; white-space: nowrap; flex: 0 0 148px; } .dsat-pref-input {
+  width: 280px; max-width: 100%; padding: 4px 8px; } .dsat-pref-input-short {
+  width: 180px; padding: 4px 8px; } .dsat-pref-number { width: 72px; padding:
+  4px 6px; } .dsat-pref-desc { margin: 2px 0 8px 0; opacity: 0.78; font-size:
+  0.92em; line-height: 1.45; } .dsat-pref-grid-2 { display: grid;
+  grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 6px 16px; margin:
+  4px 0 10px 0; } .dsat-pref-actions { display: flex; align-items: center; gap:
+  8px; flex-wrap: wrap; margin: 6px 0; } .dsat-pref-help { display: inline-flex;
+  align-items: center; justify-content: center; width: 18px; height: 18px;
+  border-radius: 50%; border: 1px solid var(--fill-quinary, rgba(128, 128, 128,
+  0.45)); font-size: 11px; font-weight: 600; cursor: help; user-select: none;
+  opacity: 0.8; } .dsat-pref-details { margin-top: 8px; padding: 8px 10px;
+  border: 1px solid var(--fill-quinary, rgba(128, 128, 128, 0.22));
+  border-radius: 6px; } .dsat-pref-details > summary { cursor: pointer;
+  font-weight: 600; user-select: none; padding: 2px 0; } .dsat-pref-footer {
+  margin-top: 4px; opacity: 0.65; font-size: 0.88em; }
+</html:style>
+
 <groupbox
+  class="dsat-pref-group"
   onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window })"
 >
   <label><html:h2 data-l10n-id="pref-general-header"></html:h2></label>
@@ -27,16 +54,19 @@
     data-l10n-id="pref-enable"
   />
   <description
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
     data-l10n-id="pref-enable-desc"
   ></description>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-reader-layout"></html:label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-reader-layout"
+    ></html:label>
     <menulist
       id="zotero-prefpane-__addonRef__-reader-layout"
       preference="ui.readerMode"
       native="true"
-      style="min-width: 18em"
+      style="min-width: 22em"
       data-search-strings-raw="阅读布局,原生阅读器,混合模式,双栏,PDF reader,layout,native"
     >
       <menupopup>
@@ -46,36 +76,46 @@
     </menulist>
   </hbox>
   <description
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
     data-l10n-id="pref-reader-layout-desc"
   ></description>
 </groupbox>
-<groupbox>
+
+<groupbox class="dsat-pref-group">
   <label><html:h2 data-l10n-id="pref-api-header"></html:h2></label>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-api-baseurl"></html:label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-baseurl"
+    ></html:label>
     <html:input
       type="text"
       id="zotero-prefpane-__addonRef__-baseurl"
+      class="dsat-pref-input"
       preference="api.baseUrl"
-      style="min-width: 22em"
     ></html:input>
   </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-api-model"></html:label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-model"
+    ></html:label>
     <html:input
       type="text"
       id="zotero-prefpane-__addonRef__-model"
+      class="dsat-pref-input-short"
       preference="api.model"
-      style="min-width: 14em"
     ></html:input>
   </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-api-key"></html:label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-key"
+    ></html:label>
     <html:input
       type="password"
       id="zotero-prefpane-__addonRef__-apikey"
-      style="min-width: 18em"
+      class="dsat-pref-input"
       data-search-strings-raw="API Key,密钥,DeepSeek key,token"
     ></html:input>
     <button
@@ -94,18 +134,22 @@
   </hbox>
   <description
     id="zotero-prefpane-__addonRef__-keystatus"
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
   ></description>
 </groupbox>
-<groupbox>
+
+<groupbox class="dsat-pref-group">
   <label><html:h2 data-l10n-id="pref-provider-header"></html:h2></label>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-provider-mode"></html:label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-provider-mode"
+    ></html:label>
     <menulist
       id="zotero-prefpane-__addonRef__-provider"
       preference="translate.provider"
       native="true"
-      style="min-width: 16em"
+      style="min-width: 18em"
       data-search-strings-raw="翻译来源,翻译服务,免费,translate service,provider,google,bing,deepl,libretranslate,自动"
     >
       <menupopup>
@@ -136,7 +180,9 @@
         />
       </menupopup>
     </menulist>
-    <html:span id="zotero-prefpane-__addonRef__-autohelp" class="dsat-help"
+    <html:span
+      id="zotero-prefpane-__addonRef__-autohelp"
+      class="dsat-help dsat-pref-help"
       >?</html:span
     >
     <button
@@ -149,7 +195,7 @@
     ></button>
   </hbox>
   <description
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
     data-l10n-id="pref-provider-desc"
   ></description>
   <vbox
@@ -159,121 +205,159 @@
   ></vbox>
   <description
     id="zotero-prefpane-__addonRef__-providerstatus"
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
   ></description>
   <html:details class="dsat-pref-details">
     <html:summary data-l10n-id="pref-provider-advanced-summary"></html:summary>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-libre-endpoint"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-libre-endpoint"
+      ></html:label>
       <html:input
         type="text"
+        class="dsat-pref-input"
         preference="provider.libretranslate.endpoint"
-        style="min-width: 20em"
       ></html:input>
     </hbox>
-    <hbox align="center">
+    <hbox align="center" class="dsat-pref-row">
       <html:label
+        class="dsat-pref-label-wide"
         data-l10n-id="pref-provider-mtranserver-endpoint"
       ></html:label>
       <html:input
         type="text"
+        class="dsat-pref-input"
         preference="provider.mtranserver.endpoint"
-        style="min-width: 20em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-deeplx-endpoint"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-deeplx-endpoint"
+      ></html:label>
       <html:input
         type="text"
+        class="dsat-pref-input"
         preference="provider.deeplx.endpoint"
-        style="min-width: 20em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-deepl-key"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-deepl-key"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.deepl.key"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-microsoft-key"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-microsoft-key"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.microsoft.key"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-microsoft-region"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-microsoft-region"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.microsoft.region"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-google-key"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-google-key"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.google.key"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-baidu-appid"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-baidu-appid"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.baidu.appid"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-baidu-key"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-baidu-key"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.baidu.key"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-youdao-appkey"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-youdao-appkey"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.youdaoapi.appkey"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-youdao-secret"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-youdao-secret"
+      ></html:label>
       <html:input
         type="password"
+        class="dsat-pref-input"
         preference="provider.youdaoapi.secret"
-        style="min-width: 18em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-lingva-endpoint"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-lingva-endpoint"
+      ></html:label>
       <html:input
         type="text"
+        class="dsat-pref-input"
         preference="provider.lingva.endpoint"
-        style="min-width: 20em"
       ></html:input>
     </hbox>
-    <hbox align="center">
-      <html:label data-l10n-id="pref-provider-mymemory-email"></html:label>
+    <hbox align="center" class="dsat-pref-row">
+      <html:label
+        class="dsat-pref-label-wide"
+        data-l10n-id="pref-provider-mymemory-email"
+      ></html:label>
       <html:input
         type="text"
+        class="dsat-pref-input"
         preference="provider.mymemory.email"
-        style="min-width: 20em"
       ></html:input>
     </hbox>
   </html:details>
 </groupbox>
-<groupbox>
+
+<groupbox class="dsat-pref-group">
   <label><html:h2 data-l10n-id="pref-maintenance-header"></html:h2></label>
-  <hbox align="center">
+  <html:div class="dsat-pref-grid-2">
     <checkbox
       id="zotero-prefpane-__addonRef__-autotranslate"
       preference="translate.auto"
@@ -294,10 +378,19 @@
       preference="translate.thinkingEnabled"
       data-l10n-id="pref-thinking-enabled"
     />
-  </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-source-lang"></html:label>
-    <menulist preference="translate.sourceLang">
+    <checkbox
+      id="zotero-prefpane-__addonRef__-cacheenabled"
+      preference="cache.enabled"
+      data-l10n-id="pref-cache-enabled"
+    />
+  </html:div>
+
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-source-lang"
+    ></html:label>
+    <menulist preference="translate.sourceLang" style="min-width: 10em">
       <menupopup>
         <menuitem value="auto" data-l10n-id="pref-lang-auto" />
         <menuitem value="en" label="English" />
@@ -307,8 +400,12 @@
         <menuitem value="fr" label="Français" />
       </menupopup>
     </menulist>
-    <html:label data-l10n-id="pref-target-lang"></html:label>
-    <menulist preference="translate.targetLang">
+    <html:label
+      class="dsat-pref-label"
+      style="margin-left: 16px"
+      data-l10n-id="pref-target-lang"
+    ></html:label>
+    <menulist preference="translate.targetLang" style="min-width: 12em">
       <menupopup>
         <menuitem value="zh-CN" label="简体中文 (zh-CN)" />
         <menuitem value="zh-TW" label="繁體中文 (zh-TW)" />
@@ -317,40 +414,48 @@
       </menupopup>
     </menulist>
   </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-concurrency"></html:label>
+
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-concurrency"
+    ></html:label>
     <html:input
       type="number"
+      class="dsat-pref-number"
       preference="perf.concurrency"
       min="1"
       max="10"
-      style="max-width: 5em"
     ></html:input>
-    <html:label data-l10n-id="pref-prefetch-radius"></html:label>
+    <html:label
+      class="dsat-pref-label"
+      style="margin-left: 16px"
+      data-l10n-id="pref-prefetch-radius"
+    ></html:label>
     <html:input
       type="number"
+      class="dsat-pref-number"
       preference="prefetch.radius"
       min="0"
       max="10"
-      style="max-width: 5em"
     ></html:input>
-    <html:label data-l10n-id="pref-cache-enabled"></html:label>
-    <checkbox
-      id="zotero-prefpane-__addonRef__-cacheenabled"
-      preference="cache.enabled"
-    />
   </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-log-lines"></html:label>
+
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-log-lines"
+    ></html:label>
     <html:input
       type="number"
+      class="dsat-pref-number"
       preference="ui.logLines"
       min="1"
       max="15"
-      style="max-width: 5em"
     ></html:input>
   </hbox>
-  <hbox align="center">
+
+  <hbox align="center" class="dsat-pref-actions">
     <button
       id="zotero-prefpane-__addonRef__-clearcache"
       data-l10n-id="pref-cache-clear"
@@ -364,14 +469,19 @@
       class="pref-description"
     ></description>
   </hbox>
-  <hbox align="center">
-    <html:label data-l10n-id="pref-usage-title"></html:label>
+
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-usage-title"
+    ></html:label>
     <description
       id="zotero-prefpane-__addonRef__-usagestatus"
       class="pref-description"
     ></description>
   </hbox>
-  <hbox>
+
+  <hbox align="center" class="dsat-pref-actions">
     <button
       id="zotero-prefpane-__addonRef__-diagnostics"
       data-l10n-id="pref-run-diagnostics"
@@ -384,11 +494,12 @@
     />
   </hbox>
   <description
-    class="pref-description"
+    class="pref-description dsat-pref-desc"
     data-l10n-id="pref-reset-defaults-desc"
   ></description>
 </groupbox>
-<vbox>
+
+<vbox class="dsat-pref-footer">
   <html:label
     data-l10n-id="pref-build-info"
     data-l10n-args='{"name": "__addonName__", "version": "__buildVersion__", "time": "__buildTime__"}'

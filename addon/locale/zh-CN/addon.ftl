@@ -15,6 +15,7 @@ item-status-idle = 尚未提取文本。
 item-status-extracted = 已提取 { $pages } 页。
 item-open-workspace = 打开翻译工作区
 sidebar-toggle-tooltip = 显示或隐藏侧栏
+workspace-open-preferences-tooltip = 打开插件设置
 
 # 翻译工作区
 workspace-prev = 上一页

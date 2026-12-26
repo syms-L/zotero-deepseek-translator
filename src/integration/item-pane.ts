@@ -16,6 +16,7 @@ import {
 import { createHtmlElement } from "../utils/dom";
 
 import { getLocaleID, getString } from "../utils/locale";
+import { openPluginPreferences } from "./sidebar";
 import { openWorkspace } from "./workspace-manager";
 
 /**
@@ -36,10 +37,6 @@ const PANE_ID = `${config.addonRef}-item-pane`;
 const HEADER_ICON = `chrome://${config.addonRef}/content/icons/section-16.svg`;
 const SIDENAV_ICON = `chrome://${config.addonRef}/content/icons/section-20.svg`;
 const LEGACY_SIDEBAR_TOGGLE_ID = `${config.addonRef}-sidebar-toggle`;
-const SIDENAV_IDS = [
-  "zotero-view-item-sidenav",
-  "zotero-context-pane-sidenav",
-] as const;
 
 type SectionHookArgs = _ZoteroTypes.ItemPaneManagerSection.SectionHookArgs;
 
@@ -58,29 +55,46 @@ interface PdfContext {
  */
 let registeredPaneID: string | null = null;
 
-type SidenavListener = {
-  click: (event: Event) => void;
-  keydown: (event: Event) => void;
-};
-
-const sidenavListeners = new WeakMap<Element, SidenavListener>();
-
 /**
- * Wakes the statistics line and the log strip whenever translation state moves.
- * Registered once per plugin lifetime; `refreshStatsLine` / `refreshLogLine`
- * are swapped on every section render, so a stale render never updates a
- * detached DOM node.
+ * Wakes the statistics line, quick toggles, and log strip whenever translation
+ * state or preferences move.
  */
 let disposeStatsWatchers: Array<() => void> = [];
+let refreshQuickToggles: (() => void) | null = null;
 
 function installStatsWatchers(): void {
   if (disposeStatsWatchers.length) {
     return;
   }
+  const prefKeys = [
+    `${config.prefsPrefix}.translate.auto`,
+    `${config.prefsPrefix}.prefetch.enabled`,
+    `${config.prefsPrefix}.translate.translateReferences`,
+  ];
+  const prefUnregisters: Array<() => void> = [];
+  if (typeof Zotero.Prefs?.registerObserver === "function") {
+    for (const key of prefKeys) {
+      const symbol = Zotero.Prefs.registerObserver(
+        key,
+        () => {
+          refreshQuickToggles?.();
+        },
+        true,
+      );
+      prefUnregisters.push(() => {
+        try {
+          Zotero.Prefs.unregisterObserver(symbol);
+        } catch {
+          /* ignore during shutdown */
+        }
+      });
+    }
+  }
   disposeStatsWatchers = [
     onQueueChanged(() => refreshStatsLine?.()),
     onPageUpdated(() => refreshStatsLine?.()),
     onViewLog(() => refreshLogLine?.()),
+    ...prefUnregisters,
   ];
 }
 
@@ -91,6 +105,7 @@ function uninstallStatsWatchers(): void {
   disposeStatsWatchers = [];
   refreshStatsLine = null;
   refreshLogLine = null;
+  refreshQuickToggles = null;
 }
 
 export function registerItemPane(): void {
@@ -148,102 +163,18 @@ export function unregisterItemPane(): void {
 }
 
 /**
- * Replaces the two side-panel entry points without changing Zotero's section
- * API:
- *
- * - the section's vertical icon opens the workspace directly;
- * - the gear button in the workspace header controls the sidebar instead.
- *
- * The click is captured on the sidenav parent so Zotero's own handler can be
- * stopped before it expands the section, while context menus and keyboard
- * focus behavior stay untouched.
+ * Cleans up the legacy tab-bar toggle while keeping Zotero's native sidenav
+ * whale icon untouched so clicking it smoothly scrolls the right sidebar down
+ * to this plugin's section like every other Zotero plugin.
  */
 export function installItemPaneEntrypoints(win: _ZoteroTypes.MainWindow): void {
-  const doc = win.document;
-  // Remove the top-tab-bar button installed by the previous layout.
-  doc.getElementById(LEGACY_SIDEBAR_TOGGLE_ID)?.remove();
-  for (const id of SIDENAV_IDS) {
-    const sidenav = doc.getElementById(id);
-    if (!sidenav || sidenavListeners.has(sidenav)) {
-      continue;
-    }
-    const listener: SidenavListener = {
-      click: (event) => handleSidenavWorkspaceOpen(event),
-      keydown: (event) => {
-        const keyboardEvent = event as KeyboardEvent;
-        if (keyboardEvent.key !== "Enter" && keyboardEvent.key !== " ") {
-          return;
-        }
-        handleSidenavWorkspaceOpen(event);
-      },
-    };
-    sidenav.addEventListener("click", listener.click, true);
-    sidenav.addEventListener("keydown", listener.keydown, true);
-    sidenavListeners.set(sidenav, listener);
-  }
+  win.document.getElementById(LEGACY_SIDEBAR_TOGGLE_ID)?.remove();
 }
 
 export function uninstallItemPaneEntrypoints(
-  win: _ZoteroTypes.MainWindow,
+  _win: _ZoteroTypes.MainWindow,
 ): void {
-  const doc = win.document;
-  for (const id of SIDENAV_IDS) {
-    const sidenav = doc.getElementById(id);
-    const listener = sidenav ? sidenavListeners.get(sidenav) : undefined;
-    if (!sidenav || !listener) {
-      continue;
-    }
-    sidenav.removeEventListener("click", listener.click, true);
-    sidenav.removeEventListener("keydown", listener.keydown, true);
-    sidenavListeners.delete(sidenav);
-  }
-}
-
-function handleSidenavWorkspaceOpen(event: Event): void {
-  if (event.type === "click" && (event as MouseEvent).button !== 0) {
-    return;
-  }
-  const target = event.target as Element | null;
-  const button = target?.closest?.(".btn[data-pane]");
-  if (!button || button.getAttribute("data-pane") !== registeredPaneID) {
-    return;
-  }
-
-  const currentTarget = event.currentTarget as Element | null;
-  const doc = currentTarget?.ownerDocument;
-  if (!doc) {
-    return;
-  }
-  const attachment = resolveCurrentPdf(doc);
-  if (!attachment) {
-    return;
-  }
-
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  void openWorkspace(attachment.id).catch((error: unknown) => {
-    logger.error("item-pane", "could not open translation workspace", error);
-  });
-}
-
-function resolveCurrentPdf(doc: Document): Zotero.Item | null {
-  const win = doc.defaultView as unknown as DsatMainWindowLike | null;
-  const tabs = win?.Zotero_Tabs;
-
-  if (tabs?.selectedType === "library") {
-    const selected = win?.ZoteroPane?.getSelectedItems() ?? [];
-    if (selected.length !== 1) {
-      return null;
-    }
-    return resolvePdfContext(selected[0]).attachment;
-  }
-
-  const itemID = tabs?.getTabInfo().data?.itemID;
-  if (typeof itemID !== "number") {
-    return null;
-  }
-  const item = Zotero.Items.get(itemID);
-  return item ? resolvePdfContext(item).attachment : null;
+  // No custom sidenav listeners to remove.
 }
 
 /**
@@ -599,28 +530,8 @@ function renderSection(props: SectionHookArgs): void {
     attrs: { type: "button" },
   });
   prefsButton.addEventListener("click", () => {
-    const win = doc.defaultView as unknown as {
-      Zotero?: {
-        Utilities?: {
-          Internal?: { openPreferences?: (paneID?: string) => void };
-        };
-      };
-      openPreferences?: (paneID?: string) => void;
-    } | null;
     try {
-      if (win?.Zotero?.Utilities?.Internal?.openPreferences) {
-        win.Zotero.Utilities.Internal.openPreferences(config.addonID);
-      } else if (win?.openPreferences) {
-        win.openPreferences(config.addonID);
-      } else {
-        (
-          Zotero as unknown as {
-            Utilities?: {
-              Internal?: { openPreferences?: (paneID?: string) => void };
-            };
-          }
-        ).Utilities?.Internal?.openPreferences?.(config.addonID);
-      }
+      openPluginPreferences(doc);
     } catch (error) {
       logger.warn(
         MODULE,
@@ -634,21 +545,25 @@ function renderSection(props: SectionHookArgs): void {
   root.append(actions);
 
   /**
-   * Everyday reading switches kept in sync with the plugin's Preferences pane.
+   * Everyday reading switches kept in sync with the workspace toolbar and the
+   * plugin's Preferences pane via preference observers.
    */
   const toggles = createHtmlElement(doc, "div", {
     className: "dsat-quick-toggles",
   });
-  const settings = getTranslationSettings();
+  const toggleInputs: Array<{
+    input: HTMLInputElement;
+    read: () => boolean;
+  }> = [];
   const addQuickToggle = (
     prefKey: string,
-    checked: boolean,
+    read: () => boolean,
     labelText: string,
   ): void => {
     const input = createHtmlElement(doc, "input", {
       attrs: { type: "checkbox" },
     });
-    input.checked = checked;
+    input.checked = read();
     input.addEventListener("change", () => {
       Zotero.Prefs.set(`${config.prefsPrefix}.${prefKey}`, input.checked, true);
       logger.info(
@@ -661,22 +576,28 @@ function renderSection(props: SectionHookArgs): void {
     });
     label.append(input, createHtmlElement(doc, "span", { text: labelText }));
     toggles.append(label);
+    toggleInputs.push({ input, read });
   };
   addQuickToggle(
     "translate.auto",
-    settings.autoTranslatePage,
+    () => getTranslationSettings().autoTranslatePage,
     getString("item-auto-translate-toggle"),
   );
   addQuickToggle(
     "prefetch.enabled",
-    settings.prefetchEnabled,
+    () => getTranslationSettings().prefetchEnabled,
     getString("item-prefetch-toggle"),
   );
   addQuickToggle(
     "translate.translateReferences",
-    settings.translateReferences,
+    () => getTranslationSettings().translateReferences,
     getString("item-translate-references-toggle"),
   );
+  refreshQuickToggles = () => {
+    for (const entry of toggleInputs) {
+      entry.input.checked = entry.read();
+    }
+  };
   root.append(toggles);
 
   renderCommonActions(doc, root, context.attachment?.id);

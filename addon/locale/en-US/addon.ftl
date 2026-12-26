@@ -15,6 +15,7 @@ item-status-idle = Text not extracted yet.
 item-status-extracted = { $pages } page(s) extracted.
 item-open-workspace = Open the translation workspace
 sidebar-toggle-tooltip = Show or hide the sidebar
+workspace-open-preferences-tooltip = Open plugin settings
 
 # Translation workspace
 workspace-prev = Previous page
