@@ -53,6 +53,8 @@ export interface PageBlock {
   fontSize: number;
   /** True for a standalone bold subheading. */
   bold?: boolean;
+  /** True when the paragraph opens with a run-in bold lead-in phrase. */
+  leadInBold?: boolean;
   /** A detected full-width caption whose rectangle must not be clamped. */
   fullWidth?: boolean;
   /** First-line indent in PDF points, relative to `rect.x`. */
@@ -119,6 +121,8 @@ interface Line {
    * reliable formula signal the text alone cannot give.
    */
   mixedSizes: boolean;
+  /** Non-empty when the line opens with a run-in bold/distinct lead-in phrase ending with '.' or ':'. */
+  leadInFont?: string;
   inlineFormulas: InlineFormulaRun[];
 }
 
@@ -1083,6 +1087,30 @@ function buildLines(
       const index = splitIndexAt(cleanedRow, corridor);
       if (index > 0) {
         cutSet.add(index);
+      }
+    }
+    // Split left-margin journal badges ("OPEN", "OPEN ACCESS", "ARTICLE",
+    // "REVIEW", "LETTER", etc.) from an adjacent larger title on the same row
+    // so the badge stays independent in its margin instead of merging into the
+    // title text.
+    if (cleanedRow.length >= 2) {
+      const MARGIN_BADGE =
+        /^(?:OPEN(?:\s+ACCESS)?|ARTICLE|LETTER|REVIEW|RESEARCH|COMMUNICATION|BRIEF\s+COMMUNICATION|PERSPECTIVE|REPORT|EDITORIAL)$/i;
+      let prefixText = "";
+      for (let idx = 0; idx < Math.min(4, cleanedRow.length - 1); idx++) {
+        prefixText =
+          (prefixText ? `${prefixText} ` : "") + cleanedRow[idx].str.trim();
+        const nextChar = cleanedRow[idx + 1];
+        const gap = nextChar.x - cleanedRow[idx].x1;
+        if (
+          gap >= 10 &&
+          MARGIN_BADGE.test(prefixText.trim()) &&
+          (nextChar.fontSize >= cleanedRow[idx].fontSize * 1.15 ||
+            nextChar.fontName !== cleanedRow[idx].fontName)
+        ) {
+          cutSet.add(idx + 1);
+          break;
+        }
       }
     }
     // Split side-by-side margin captions or prose that share a baseline with a
@@ -2623,6 +2651,45 @@ function makeLine(
       dominantFont = name;
     }
   }
+  // Detect run-in bold lead-in headings at the start of a paragraph line, e.g.
+  // "Active Ornstein–Uhlenbeck particle. Differing from..." where the opening
+  // phrase uses a distinct font from the rest of the line and ends with '.' or ':'.
+  let leadInFont: string | undefined;
+  if (
+    chars.length >= 2 &&
+    chars[0].fontName &&
+    chars[0].fontName !== dominantFont
+  ) {
+    const startFont = chars[0].fontName;
+    let leadText = "";
+    let endsLead = false;
+    for (let i = 0; i < chars.length; i++) {
+      const c = chars[i];
+      if (c.fontName === startFont) {
+        leadText += c.str;
+        if (/[.:]\s*$/.test(leadText)) {
+          const restText = chars
+            .slice(i + 1)
+            .map((x) => x.str)
+            .join("")
+            .trim();
+          if (
+            restText.length >= 6 &&
+            leadText.trim().length >= 3 &&
+            leadText.trim().length <= 64
+          ) {
+            endsLead = true;
+          }
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    if (endsLead) {
+      leadInFont = startFont;
+    }
+  }
   return {
     top: Math.min(...chars.map((c) => c.top)),
     bottom: Math.max(...chars.map((c) => c.bottom)),
@@ -2636,6 +2703,7 @@ function makeLine(
     // mixed prose (e.g. a footnote marker) does not cluster enough small
     // glyphs to trip this.
     mixedSizes: maxSize > 0 && minSize < maxSize * 0.72,
+    leadInFont,
     inlineFormulas: findInlineFormulaRuns(chars),
   };
 }
@@ -2803,6 +2871,11 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
     if (!text) {
       continue;
     }
+    // Never extract plain English acronyms/words (e.g. "AOUP", "AOUPs",
+    // "LSTM", "GAT", "MLP") as raster formula patches.
+    if (/^[A-Za-z]{2,12}$/.test(text) && !runChars.some((c) => isSmall(c))) {
+      continue;
+    }
     const left = Math.min(...runChars.map((char) => char.x));
     const top = Math.min(...runChars.map((char) => char.top));
     const right = Math.max(...runChars.map((char) => char.x1));
@@ -2822,10 +2895,10 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
         width: Math.round((char.x1 - char.x) * 100) / 100,
       })),
       rect: {
-        x: Math.max(0, left - 1),
-        y: Math.max(0, top - 1),
-        width: right - left + 2,
-        height: bottom - top + 2,
+        x: Math.max(0, left - 0.4),
+        y: Math.max(0, top - 0.6),
+        width: right - left + 0.8,
+        height: bottom - top + 1.2,
       },
     });
     for (const char of runChars) {
@@ -3446,6 +3519,10 @@ function groupBlocks(
         rect,
         fontSize: Math.max(...pending.map((line) => line.fontSize)),
         bold,
+        leadInBold:
+          !bold &&
+          !!pending[0]?.leadInFont &&
+          pending[0].leadInFont !== pageBodyFont,
         /**
          * Measured against the final rectangle, so a block clamped to its column
          * cannot also gain an indent it never had.

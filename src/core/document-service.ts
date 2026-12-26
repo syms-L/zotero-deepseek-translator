@@ -247,6 +247,7 @@ function buildPage(
       rect: block.rect,
       fontSize: block.fontSize,
       bold: block.bold,
+      leadInBold: block.leadInBold,
       indent: block.indent,
       column: block.column,
       inlineFormulas: block.inlineFormulas ?? [],

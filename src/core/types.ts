@@ -171,6 +171,8 @@ export interface SegmentRecord {
   fontSize: number;
   /** True when the source block is a standalone bold subheading. */
   bold?: boolean;
+  /** True when the paragraph opens with a run-in bold lead-in phrase. */
+  leadInBold?: boolean;
   /**
    * First-line indent in PDF points, relative to the block's own left edge.
    *

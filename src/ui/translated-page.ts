@@ -384,6 +384,111 @@ export function sampleBlockBackground(
   return `#${toHexByte(picked.r)}${toHexByte(picked.g)}${toHexByte(picked.b)}`;
 }
 
+/**
+ * Samples the original foreground ink color inside a block on the themed
+ * source canvas. Preserves intentional accent colors (such as orange "OPEN"
+ * badges, blue IEEE titles, or green Frontiers headings) while keeping normal
+ * neutral black/dark-gray prose at the soft readable theme ink color.
+ */
+export function sampleBlockForeground(
+  sourceCanvas: HTMLCanvasElement | null,
+  page: Pick<PageRecord, "width" | "height">,
+  rect: BlockRect,
+  theme: ReaderThemePalette,
+  sourceRevision = 0,
+): string {
+  const fallback = resolveReadableInkColor(theme.foreground);
+  if (!sourceCanvas || sourceCanvas.width <= 0 || page.width <= 0) {
+    return fallback;
+  }
+  const bgRgb = parseHexColor(theme.background);
+  const fgRgb = parseHexColor(theme.foreground);
+  const isDarkTheme =
+    bgRgb &&
+    fgRgb &&
+    0.2126 * bgRgb[0] + 0.7152 * bgRgb[1] + 0.0722 * bgRgb[2] <
+      0.2126 * fgRgb[0] + 0.7152 * fgRgb[1] + 0.0722 * fgRgb[2];
+  // Only preserve accent colors on light/sepia pages; dark mode remaps ink.
+  if (isDarkTheme) {
+    return fallback;
+  }
+  const pixels = getThemedSourcePixels(sourceCanvas, theme, sourceRevision);
+  if (!pixels) {
+    return fallback;
+  }
+  const scaleX = pixels.width / page.width;
+  const scaleY = pixels.height / page.height;
+  const x0 = Math.max(
+    0,
+    Math.min(pixels.width - 1, Math.floor(rect.x * scaleX)),
+  );
+  const y0 = Math.max(
+    0,
+    Math.min(pixels.height - 1, Math.floor(rect.y * scaleY)),
+  );
+  const x1 = Math.max(
+    x0,
+    Math.min(pixels.width - 1, Math.ceil((rect.x + rect.width) * scaleX)),
+  );
+  const y1 = Math.max(
+    y0,
+    Math.min(pixels.height - 1, Math.ceil((rect.y + rect.height) * scaleY)),
+  );
+
+  const coloredInk: Array<{ r: number; g: number; b: number; chroma: number }> =
+    [];
+  let totalInk = 0;
+  const stepX = Math.max(1, Math.floor((x1 - x0) / 14));
+  const stepY = Math.max(1, Math.floor((y1 - y0) / 8));
+  for (let sy = y0; sy <= y1; sy += stepY) {
+    for (let sx = x0; sx <= x1; sx += stepX) {
+      const offset = (sy * pixels.width + sx) * 4;
+      const r = pixels.data[offset];
+      const g = pixels.data[offset + 1];
+      const b = pixels.data[offset + 2];
+      const a = pixels.data[offset + 3];
+      if (a < 200) {
+        continue;
+      }
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (lum > 205) {
+        continue;
+      }
+      totalInk++;
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      if (chroma >= 38) {
+        coloredInk.push({ r, g, b, chroma });
+      }
+    }
+  }
+  if (totalInk < 3 || coloredInk.length < Math.max(2, totalInk * 0.45)) {
+    return fallback;
+  }
+  coloredInk.sort((a, b) => b.chroma - a.chroma);
+  const picked = coloredInk[Math.floor(coloredInk.length * 0.25)];
+  return `#${toHexByte(picked.r)}${toHexByte(picked.g)}${toHexByte(picked.b)}`;
+}
+
+/**
+ * Returns the character length of a translated run-in bold lead-in phrase
+ * (e.g. "主动 Ornstein–Uhlenbeck 粒子。" -> 26), or 0 if no clear boundary.
+ */
+export function findLeadInBoundary(text: string): number {
+  const trimmed = text.trimStart();
+  const leadingSpaces = text.length - trimmed.length;
+  const maxScan = Math.min(trimmed.length, 44);
+  for (let i = 2; i < maxScan; i++) {
+    const ch = trimmed[i];
+    if (ch === "。" || ch === "：" || ch === ":") {
+      return leadingSpaces + i + 1;
+    }
+    if (ch === "." && (i + 1 >= trimmed.length || /\s/.test(trimmed[i + 1]))) {
+      return leadingSpaces + i + 1;
+    }
+  }
+  return 0;
+}
+
 function toHexByte(value: number): string {
   return Math.max(0, Math.min(255, Math.round(value)))
     .toString(16)
@@ -506,6 +611,13 @@ export function resolveTranslationTop(
       }
       const regionTop = region.y * scale;
       const regionBottom = (region.y + region.height) * scale;
+      const sourceBottom = (segment.rect.y + segment.rect.height) * scale;
+      // Never teleport a paragraph that originally sat strictly above a display
+      // equation or figure to below it: preserving reading order around equations
+      // is far more important than a few pixels of vertical slack.
+      if (sourceBottom <= regionTop + 4 && top < regionTop) {
+        continue;
+      }
       if (top < regionBottom + 2 && top + blockHeight > regionTop) {
         pushedTop = Math.max(pushedTop, regionBottom + 2);
       }
@@ -696,20 +808,65 @@ export function renderTranslatedPage(
     }
     context.font = fontFor(block.fontSize, block.segment.bold);
     context.textBaseline = "top";
-    context.fillStyle = translatedText;
+    context.fillStyle = sampleBlockForeground(
+      sourceCanvas,
+      page,
+      block.segment.rect,
+      theme,
+      sourceRevision,
+    );
+    const fullText = block.segment.renderText ?? block.segment.targetText ?? "";
+    let boldCharsRemaining =
+      block.segment.leadInBold && !block.segment.bold
+        ? findLeadInBoundary(fullText)
+        : 0;
     block.lines.forEach((line, lineIndex) => {
       let x = lineIndex === 0 ? block.left + block.indent : block.left;
       const lineTop = block.top + lineIndex * block.lineHeight;
       for (const token of line.tokens) {
         if (token.kind === "text") {
-          context.fillText(
-            token.text,
-            snapToGrid(x, dpr),
-            snapToGrid(lineTop, dpr),
-          );
+          if (boldCharsRemaining > 0) {
+            if (token.text.length <= boldCharsRemaining) {
+              context.font = fontFor(block.fontSize, true);
+              context.fillText(
+                token.text,
+                snapToGrid(x, dpr),
+                snapToGrid(lineTop, dpr),
+              );
+              boldCharsRemaining -= token.text.length;
+              if (boldCharsRemaining <= 0) {
+                context.font = fontFor(block.fontSize, block.segment.bold);
+              }
+            } else {
+              const head = token.text.slice(0, boldCharsRemaining);
+              const tail = token.text.slice(boldCharsRemaining);
+              context.font = fontFor(block.fontSize, true);
+              context.fillText(
+                head,
+                snapToGrid(x, dpr),
+                snapToGrid(lineTop, dpr),
+              );
+              const headWidth = context.measureText(head).width;
+              context.font = fontFor(block.fontSize, block.segment.bold);
+              context.fillText(
+                tail,
+                snapToGrid(x + headWidth, dpr),
+                snapToGrid(lineTop, dpr),
+              );
+              boldCharsRemaining = 0;
+            }
+          } else {
+            context.fillText(
+              token.text,
+              snapToGrid(x, dpr),
+              snapToGrid(lineTop, dpr),
+            );
+          }
           x += token.width;
           continue;
         }
+        boldCharsRemaining = 0;
+        context.font = fontFor(block.fontSize, block.segment.bold);
         const formulaTop =
           lineTop +
           block.fontSize * 0.8 -
@@ -893,9 +1050,11 @@ function layoutBlocks(
       fontFor(fontSize, segment.bold),
       indent,
     );
+    const minScaleForBlock = followingFixedTop !== null ? 0.78 : MIN_FONT_SCALE;
+    const minLeadingForBlock = followingFixedTop !== null ? 1.22 : MIN_LEADING;
     while (
-      lines.length * fontSize * MIN_LEADING > layoutHeight &&
-      fontSize > maxFont * MIN_FONT_SCALE
+      lines.length * fontSize * minLeadingForBlock > layoutHeight &&
+      fontSize > maxFont * minScaleForBlock
     ) {
       const next = snapToGrid(fontSize * 0.93, dpr);
       if (next >= fontSize) {
@@ -941,9 +1100,9 @@ function layoutBlocks(
     let height = lines.length * lineHeight;
     if (height > layoutHeight + 1) {
       // Did not fit even at the smallest type size: keep the block in place and
-      // let it use the space below.
+      // tighten leading slightly when bounded by a following equation/figure.
       overflowed = true;
-      lineHeight = fontSize * MIN_LEADING;
+      lineHeight = fontSize * minLeadingForBlock;
       height = lines.length * lineHeight;
     }
 
@@ -1361,7 +1520,7 @@ export function buildRichTokens(
   }
   if (hasMarkers) {
     appendText(text.slice(cursor));
-    return tokens;
+    return tightenFormulaTokenSpacing(tokens);
   }
   cursor = 0;
   for (const formula of formulas) {
@@ -1374,7 +1533,46 @@ export function buildRichTokens(
     cursor = index + formula.text.length;
   }
   appendText(text.slice(cursor));
-  return tokens;
+  return tightenFormulaTokenSpacing(tokens);
+}
+
+const TIGHT_PUNCT = /^[，。、；：！？（）()【】《》「」『』,.;:!?[\]]+$/;
+
+/**
+ * Collapses bloated ASCII whitespace tokens immediately before/after inline
+ * formula raster patches so symbols sit naturally inside CJK prose instead of
+ * leaving wide empty gaps on both sides.
+ */
+function tightenFormulaTokenSpacing(tokens: RichToken[]): RichToken[] {
+  const out: RichToken[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i];
+    if (cur.kind === "text" && isBlankTextToken(cur)) {
+      const prev = out[out.length - 1];
+      const next = tokens[i + 1];
+      const touchesFormula =
+        prev?.kind === "formula" || next?.kind === "formula";
+      if (touchesFormula) {
+        const other = prev?.kind === "formula" ? next : prev;
+        if (
+          !other ||
+          (other.kind === "text" && TIGHT_PUNCT.test(other.text.trim()))
+        ) {
+          // Drop whitespace right between a formula and punctuation/edge.
+          continue;
+        }
+        // Keep only a hairline 1.5px breather between CJK prose and a formula.
+        out.push({
+          kind: "text",
+          text: "",
+          width: Math.min(cur.width, 1.5),
+        });
+        continue;
+      }
+    }
+    out.push(cur);
+  }
+  return out;
 }
 
 function isBlankTextToken(token: RichToken): boolean {

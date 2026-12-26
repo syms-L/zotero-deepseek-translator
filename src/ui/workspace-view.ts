@@ -63,13 +63,14 @@ import {
 } from "./text-layer";
 import {
   collectFixedLayoutRegions,
+  findLeadInBoundary,
   finalizeBlockTop,
   hasVisibleTranslation,
   nextFixedTop,
   proposeBlockTop,
   renderTranslatedPage,
-  resolveReadableInkColor,
   sampleBlockBackground,
+  sampleBlockForeground,
 } from "./translated-page";
 import type { PlacedBlockBox, TranslatedMathItem } from "./translated-page";
 
@@ -3686,7 +3687,13 @@ export function renderRichTranslationLayer(
       readerTheme,
       sourceRevision,
     );
-    const inkColor = resolveReadableInkColor(readerTheme.foreground);
+    const inkColor = sampleBlockForeground(
+      sourceCanvas,
+      page,
+      segment.rect,
+      readerTheme,
+      sourceRevision,
+    );
     const isMultiLineBody =
       !segment.bold &&
       width >= 140 &&
@@ -3716,7 +3723,29 @@ export function renderRichTranslationLayer(
     if (isMultiLineBody) {
       block.style.setProperty("text-justify", "inter-ideograph");
     }
-    appendRichText(doc, block, richText, segment.attachmentID);
+    const leadInEnd =
+      segment.leadInBold && !segment.bold ? findLeadInBoundary(richText) : 0;
+    if (leadInEnd > 0) {
+      const strong = createHtmlElement(doc, "strong", {
+        className: "dsat-ws-leadin",
+      });
+      strong.style.fontWeight = "700";
+      appendRichText(
+        doc,
+        strong,
+        richText.slice(0, leadInEnd),
+        segment.attachmentID,
+      );
+      block.append(strong);
+      appendRichText(
+        doc,
+        block,
+        richText.slice(leadInEnd),
+        segment.attachmentID,
+      );
+    } else {
+      appendRichText(doc, block, richText, segment.attachmentID);
+    }
     layer.append(block);
     fitRichBlock(
       block,
@@ -3800,6 +3829,13 @@ function fitRichBlock(
   }
   if (
     availableHeight !== undefined &&
+    measuredHeight > fitHeight * fitTolerance
+  ) {
+    block.style.lineHeight = "1.22";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+  if (
+    availableHeight !== undefined &&
     targetHeight <= baseFont * 1.8 &&
     measuredHeight > fitHeight * fitTolerance
   ) {
@@ -3811,7 +3847,9 @@ function fitRichBlock(
   const minFontRatio =
     availableHeight !== undefined && targetHeight <= baseFont * 1.8
       ? 0.72
-      : 0.86;
+      : availableHeight !== undefined
+        ? 0.78
+        : 0.86;
   for (let attempt = 0; attempt < 12; attempt++) {
     if (measuredHeight <= fitHeight * fitTolerance) {
       break;
@@ -3995,11 +4033,19 @@ export function appendRichText(
     }
 
     if (match.index > cursor) {
-      root.append(
-        doc.createTextNode(
-          safeText.slice(cursor, match.index).replaceAll(ESCAPED_DOLLAR, "$"),
-        ),
-      );
+      let beforeText = safeText
+        .slice(cursor, match.index)
+        .replaceAll(ESCAPED_DOLLAR, "$");
+      if (!display) {
+        // Trim redundant spaces between CJK punctuation/text and inline math.
+        beforeText = beforeText.replace(
+          /([\u4e00-\u9fff，。、；：！？（(【《「『])\s+$/,
+          "$1",
+        );
+      }
+      if (beforeText) {
+        root.append(doc.createTextNode(beforeText));
+      }
     }
 
     const formula = normalizeFormulaForKatex(
