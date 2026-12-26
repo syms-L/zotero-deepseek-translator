@@ -7,6 +7,21 @@
  * available so light and dark themes both work.
  */
 
+html.dsat-reader-theme-root[data-color-scheme="dark"] {
+  color-scheme: dark;
+  --material-background: #1f1f22;
+  --material-menu: #2b2b2f;
+  --material-panedivider: #505056;
+  --material-sidepane: #262629;
+  --fill-primary: #f2f2f4;
+  --fill-secondary: #b8b8bd;
+  --fill-quaternary: #303034;
+  --fill-quinary: #48484e;
+  --accent-blue: #78a9ff;
+  --accent-green: #75d38c;
+  --tag-red: #ff8585;
+}
+
 .dsat-section {
   display: flex;
   flex-direction: column;
@@ -31,9 +46,7 @@
   padding: 0;
   border: 0;
   border-radius: 5px;
-  background: transparent
-    url("chrome://deepseek-translator/content/icons/gear-16.svg") center / 16px
-    16px no-repeat;
+  background: transparent;
   color: inherit;
   cursor: pointer;
   -moz-context-properties: fill;
@@ -237,6 +250,44 @@
  * Translation workspace (stage 2): dual-pane page reader.
  * ------------------------------------------------------------------------ */
 
+.dsat-reader-pane-body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+.dsat-reader-hybrid-browser {
+  min-width: 220px;
+  min-height: 0;
+  border: 0;
+}
+
+.dsat-reader-hybrid-splitter {
+  flex: 0 0 5px;
+  width: 5px;
+  min-width: 5px;
+  cursor: col-resize;
+  background: var(--material-panedivider, #aaa);
+}
+
+.dsat-reader-translation-toolbar[data-open="true"] {
+  background: var(--fill-quinary, rgba(0, 0, 0, 0.1));
+}
+
+.dsat-ws-translated-page {
+  background: var(--reader-page-background, #fff);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.24);
+}
+
+.dsat-ws-translated-canvas {
+  background: var(--reader-page-background, #fff) !important;
+}
+
+html.dsat-reader-theme-root[data-color-scheme="dark"] .dsat-ws-translated-page {
+  box-shadow: 0 1px 8px rgba(0, 0, 0, 0.72);
+}
+
 /* The tab deck creates a bare <tab-content> per tab; make ours fill it. */
 #tabs-deck > tab-content[id^="deepseek-translator-ws-"] {
   display: block;
@@ -260,8 +311,67 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  overflow-x: auto;
+  overflow-x: hidden;
   border-bottom: 1px solid var(--fill-quinary, #d7d7d7);
+}
+
+.dsat-ws-icon-button {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fill-primary, #222);
+  cursor: pointer;
+}
+
+.dsat-ws-icon-button:hover {
+  border-color: var(--fill-quinary, #d7d7d7);
+  background: var(--fill-quaternary, rgba(0, 0, 0, 0.06));
+}
+
+.dsat-ws-icon-button-active {
+  border-color: color-mix(
+    in srgb,
+    var(--accent-blue, #4072e5) 55%,
+    transparent
+  );
+  background: color-mix(in srgb, var(--accent-blue, #4072e5) 18%, transparent);
+  color: var(--accent-blue, #4072e5);
+}
+
+.dsat-ws-icon {
+  width: 17px;
+  height: 17px;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.45;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.dsat-ws-icon-log {
+  width: 22px;
+  height: 22px;
+}
+
+.dsat-ws-icon [fill="currentColor"] {
+  fill: currentColor;
+}
+
+.dsat-ws-icon [stroke="none"] {
+  stroke: none;
+}
+
+.dsat-ws-icon-button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .dsat-ws-toolbar > :not(.dsat-ws-status-right) {

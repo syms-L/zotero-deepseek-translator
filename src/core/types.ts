@@ -73,6 +73,29 @@ export interface BlockRect {
   height: number;
 }
 
+/** An inline formula and the exact source-page region that renders it. */
+export interface InlineFormulaRun {
+  text: string;
+  rect: BlockRect;
+  /** Source baseline in PDF points, used to align the patch with translated text. */
+  baseline: number;
+  /** Compact per-run typography supplied to prompt-driven models. */
+  glyphs?: InlineFormulaGlyph[];
+  /** Structured formula returned by the model; rendered over the source patch. */
+  mathml?: string;
+  /** Placeholder index assigned after source-text protection. */
+  placeholder?: number;
+}
+
+export interface InlineFormulaGlyph {
+  text: string;
+  font: string;
+  size: number;
+  x: number;
+  y: number;
+  width: number;
+}
+
 /**
  * What a segment is made of. Formulas and other non-prose blocks are kept
  * verbatim: translating them would corrupt meaning, and a model asked to
@@ -146,6 +169,8 @@ export interface SegmentRecord {
   rect: BlockRect;
   /** Estimated type size in PDF points. */
   fontSize: number;
+  /** True when the source block is a standalone bold subheading. */
+  bold?: boolean;
   /**
    * First-line indent in PDF points, relative to the block's own left edge.
    *
@@ -156,9 +181,15 @@ export interface SegmentRecord {
   indent: number;
   /** 0 = left column, 1 = right column, -1 = full width. */
   column: number;
+  /** Inline formulas whose original glyphs should be reused when drawing. */
+  inlineFormulas?: InlineFormulaRun[];
   sourceText: string;
   sourceHash: string;
   targetText: string | null;
+  /** Translation with formula placeholders retained, used for exact placement. */
+  renderText?: string | null;
+  /** True only when an LLM returned the complete formula-aware rich text. */
+  richTextMode?: boolean;
   status: TranslationStatus;
   attempts: number;
   errorCode: TranslationErrorCode | null;

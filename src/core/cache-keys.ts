@@ -43,7 +43,9 @@ export function segmentCacheKey(
     sourceHash: segment.sourceHash,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
-    model: isLlm ? getModel() : "",
+    // Separate LLM rich-text cache entries from MT plain-text entries and keep
+    // explicit provider switches from silently serving a different engine's output.
+    model: isLlm ? `deepseek:${getModel()}` : settings.providerId,
     baseUrl: isLlm ? getBaseUrl() : "",
     // The version is folded in so that a prompt change invalidates cached
     // translations even for readers who supplied their own prompt: their text

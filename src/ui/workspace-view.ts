@@ -1,3 +1,4 @@
+import katex from "katex";
 import { ExtractionError } from "../adapters/pdf-extractor";
 import {
   annotationsSupported,
@@ -16,9 +17,13 @@ import { config } from "../../package.json";
 import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { getTranslationSettings } from "../core/settings";
+import { stripLatexMarkup } from "../core/text-segmenter";
+import type { ReaderThemePalette } from "../core/reader-layout";
+import { appendViewLog } from "../core/view-log";
 import {
   cancelPrefetch,
   cancelPageTranslation,
+  cancelStaleCurrent,
   enqueuePageTranslation,
   isTranslating,
   onPageUpdated,
@@ -35,9 +40,11 @@ import type {
   SegmentRecord,
 } from "../core/types";
 import { createHtmlElement } from "../utils/dom";
+import { setWorkspaceIcon } from "./workspace-icons";
 import { getString } from "../utils/locale";
 import { SerialExecutor } from "../utils/serial-executor";
-import { toggleZoteroSidebar } from "../integration/sidebar";
+import { showZoteroSidebar } from "../integration/sidebar";
+import { showLogDialog } from "./log-dialog";
 import {
   buildAnnotationOverlay,
   buildTextLayer,
@@ -46,7 +53,17 @@ import {
   selectionAnchor,
   selectionRects,
 } from "./text-layer";
-import { renderTranslatedPage } from "./translated-page";
+import {
+  collectFixedLayoutRegions,
+  finalizeBlockTop,
+  hasVisibleTranslation,
+  nextFixedTop,
+  proposeBlockTop,
+  renderTranslatedPage,
+  resolveReadableInkColor,
+  sampleBlockBackground,
+} from "./translated-page";
+import type { PlacedBlockBox, TranslatedMathItem } from "./translated-page";
 
 /**
  * Dual-pane translation workspace.
@@ -86,7 +103,49 @@ function applyLayout(
 export interface WorkspaceView {
   readonly attachmentID: number;
   destroy(): void;
+  ensureLoaded(): Promise<void>;
   goToPage(pageIndex: number): void;
+  currentPageIndex(): number;
+  setPageNavigationVisible(visible: boolean): void;
+  currentScrollPosition(): WorkspaceScrollPosition;
+  setScrollPosition(position: WorkspaceScrollPosition): void;
+  setScrollRatio(ratio: number): void;
+  zoomBy(factor: number): void;
+  setReaderTheme(theme: ReaderThemePalette): void;
+}
+
+export interface WorkspaceScrollPosition {
+  verticalRatio: number;
+  horizontalRatio: number;
+}
+
+export interface WorkspaceViewOptions {
+  /**
+   * `translation-only` keeps the source canvas as an internal rendering source
+   * but projects only the translated page. It is used beside Zotero's native
+   * Reader, which already owns the original page and all PDF interactions.
+   */
+  presentation?: "classic" | "translation-only";
+  initialPageIndex?: number;
+  /** Hide local page controls; the native Reader owns navigation. */
+  externalPageNavigation?: boolean;
+  /** Do not extract the document until translation is first requested. */
+  deferExtraction?: boolean;
+  /** Total pages already known from the native Reader while extraction is deferred. */
+  totalPages?: number;
+  /**
+   * Hybrid mode only: hide the native Reader and let the translated page use
+   * the whole tab. Returns true when only the translation is visible.
+   */
+  onToggleNativeReader?: () => boolean;
+  onToggleSynchronizedZoom?: () => boolean;
+  /** Called when the user scrolls the translated page. */
+  onTranslationScroll?: (position: WorkspaceScrollPosition) => void;
+  /** Called when the user Ctrl/Command-wheel zooms the translated page. */
+  onTranslationZoom?: (factor: number) => void;
+  readerTheme?: ReaderThemePalette;
+  /** Cap high-DPI canvas work; hybrid mode uses a slightly lower cap. */
+  maxDevicePixelRatio?: number;
 }
 
 interface ViewElements {
@@ -96,11 +155,12 @@ interface ViewElements {
   pageInput: HTMLInputElement;
   prevButton: HTMLButtonElement;
   nextButton: HTMLButtonElement;
-  autoTranslateToggle: HTMLInputElement;
+  autoTranslateButton: HTMLButtonElement;
   translationOnlyButton: HTMLButtonElement;
   syncLabel: HTMLElement;
   syncToggle: HTMLInputElement;
   fitPageButton: HTMLButtonElement;
+  syncZoomButton: HTMLButtonElement;
   /**
    * Toggles between "translate this page" and "cancel": while a page is being
    * translated the button *is* the cancel control, so there is never a second,
@@ -145,10 +205,14 @@ interface ViewElements {
   noteSaveButton: HTMLButtonElement;
   /** Scroll container holding the layout-matched translation. */
   targetBody: HTMLElement;
+  targetPane: HTMLElement;
   targetCanvas: HTMLCanvasElement;
+  targetRichLayer: HTMLElement;
   /** Positioning context for the translated canvas and the edit overlay. */
   targetPage: HTMLElement;
   targetTextLayer: HTMLElement;
+  /** MathML formulas returned by the model, positioned over the canvas. */
+  targetMathLayer: HTMLElement;
   /** Dashed block rectangles, drawn in edit mode only. */
   targetEditLayer: HTMLElement;
 }
@@ -157,6 +221,7 @@ export function createWorkspaceView(
   container: Element,
   attachmentID: number,
   doc: Document,
+  options: WorkspaceViewOptions = {},
 ): WorkspaceView {
   const autoTranslateResetKey = `${config.prefsPrefix}.ui.autoTranslateResetV1`;
   if (!Zotero.Prefs.get(autoTranslateResetKey, true)) {
@@ -175,17 +240,33 @@ export function createWorkspaceView(
   });
   container.replaceChildren();
 
-  const elements = buildSkeleton(container, doc);
+  const elements = buildSkeleton(container, doc, attachmentID);
   const disposers: Array<() => void> = [];
 
   let document_: AttachmentDocument | null = getDocument(attachmentID);
-  let pageIndex = 0;
+  let pageIndex = Math.max(0, Math.floor(options.initialPageIndex ?? 0));
+  let pendingPageIndex: number | null = null;
+  let pendingScrollRatio: number | null = null;
+  let pendingHorizontalRatio = 0;
+  let readerTheme = options.readerTheme ?? defaultReaderTheme(doc);
+  let colorScheme = colorSchemeForTheme(readerTheme);
+  const maxDevicePixelRatio = Math.min(
+    2,
+    Math.max(1, options.maxDevicePixelRatio ?? 2),
+  );
+  applyReaderTheme(doc, readerTheme);
   let syncScroll = true;
-  let translationOnly = false;
+  const externalPageNavigation = options.externalPageNavigation === true;
+  let pageNavigationVisible = !externalPageNavigation;
+  let loadPromise: Promise<void> | null = null;
+  let translationOnly = options.presentation === "translation-only";
   let sourceZoom = 1;
   let targetZoom = 1;
   let lastTranslatedScale = 0;
+  let sourceRevision = 0;
   let zoomCommitTimer: ReturnType<typeof setTimeout> | null = null;
+  let pdfRenderDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let bgTranslateTimer: ReturnType<typeof setTimeout> | null = null;
   let zoomSourceDirty = false;
   let zoomTargetDirty = false;
   let zoomPreviewFrame: number | null = null;
@@ -229,8 +310,12 @@ export function createWorkspaceView(
     elements.status.classList.toggle("dsat-ws-status-error", kind === "error");
   }
 
+  function knownPageCount(): number {
+    return document_?.pageCount ?? options.totalPages ?? 0;
+  }
+
   function updateToolbar(): void {
-    const total = document_?.pageCount ?? 0;
+    const total = knownPageCount();
     elements.pageInput.value = String(toPhysicalPageNumber(pageIndex));
     elements.pageInput.max = String(Math.max(total, 1));
     elements.pageInput.disabled = total === 0;
@@ -241,13 +326,72 @@ export function createWorkspaceView(
     elements.nextButton.disabled = total === 0 || pageIndex >= total - 1;
   }
 
-  function renderPage(): void {
-    updateToolbar();
-    // The left pane renders the real PDF page and does not need the extracted
-    // text, so it is driven independently of the extraction pipeline.
-    requestPdfRender(pageIndex);
+  function setPageNavigationVisible(visible: boolean): void {
+    pageNavigationVisible = visible;
+    const display = visible ? "" : "none";
+    elements.prevButton.style.display = display;
+    elements.nextButton.style.display = display;
+    elements.pageInput.style.display = display;
+  }
 
+  function setTranslatedScrollPosition(
+    position: WorkspaceScrollPosition,
+  ): void {
+    const verticalRatio = Math.min(1, Math.max(0, position.verticalRatio));
+    const horizontalRatio = Math.min(1, Math.max(0, position.horizontalRatio));
+    if (
+      document_?.pages[pageIndex] &&
+      lastRendered?.pageIndex === pageIndex &&
+      elements.targetBody.contains(elements.targetPage)
+    ) {
+      restoreScrollPosition(elements.targetBody, {
+        verticalRatio,
+        horizontalRatio,
+      });
+    } else {
+      pendingScrollRatio = verticalRatio;
+      pendingHorizontalRatio = horizontalRatio;
+    }
+  }
+
+  function renderPage(options_: { immediateRender?: boolean } = {}): void {
+    updateToolbar();
     const page = document_?.pages[pageIndex];
+    const settings = getTranslationSettings();
+    const hasTranslation =
+      page?.segments.some(
+        (segment) =>
+          segment.status === "done" ||
+          segment.status === "translating" ||
+          segment.status === "failed" ||
+          !!segment.targetText,
+      ) ?? false;
+    if (
+      page &&
+      options.deferExtraction &&
+      !settings.autoTranslatePage &&
+      !hasTranslation
+    ) {
+      elements.targetBody.replaceChildren(
+        createHtmlElement(doc, "p", {
+          className: "dsat-ws-message",
+          text: getString("workspace-translation-not-loaded"),
+        }),
+      );
+      updateTranslateButton();
+      updateProgress();
+      return;
+    }
+
+    // The source canvas is kept hidden in hybrid mode, but still supplies page
+    // geometry and figure pixels to the translation renderer. Debounce during
+    // rapid scrolling so main-thread pdf.js rasterization never stutters on
+    // intermediate pages the reader is flying past.
+    if (options_.immediateRender) {
+      void requestPdfRender(pageIndex);
+    } else {
+      schedulePdfRender(pageIndex);
+    }
     if (!page) {
       elements.targetBody.replaceChildren(elements.targetPage);
       return;
@@ -255,6 +399,7 @@ export function createWorkspaceView(
     // A new page starts at its top; marked as a programmatic write so the sync
     // handler does not treat it as the reader scrolling.
     setScrollTop(elements.targetBody, 0);
+    setScrollLeft(elements.targetBody, 0);
     setScrollTop(elements.sourceBody, 0);
     scheduleTranslatedPageRender();
     updateTranslateButton();
@@ -270,46 +415,61 @@ export function createWorkspaceView(
   /**
    * The page on screen first, then its neighbours.
    *
-   * Requirement 6.1: entering a page uses the cache if it can, and otherwise puts
-   * the page at the head of the queue; while it is being translated the pages
-   * around it are pre-translated at the lowest priority (requirement 6.2, radius
-   * configurable, default two each way). Everything goes through the global queue,
-   * so a prefetch never delays the page the reader is looking at.
+   * Immediately cancels any stale `current`-page and `prefetch` tasks left
+   * behind on pages the reader scrolled away from, then waits briefly (260ms)
+   * before enqueuing the new page so rapid scrolling from the middle back to
+   * page 1 never floods the queue with intermediate pages.
    */
   function scheduleBackgroundTranslation(): void {
+    if (bgTranslateTimer !== null) {
+      clearTimeout(bgTranslateTimer);
+      bgTranslateTimer = null;
+    }
     const page = document_?.pages[pageIndex];
     if (!page) {
       return;
     }
     const settings = getTranslationSettings();
+    cancelPrefetch(attachmentID);
+    cancelStaleCurrent(attachmentID, pageIndex);
     if (!settings.autoTranslatePage) {
-      cancelPrefetch(attachmentID);
       updateQueueStatus();
       return;
     }
-    if (page.status !== "done") {
-      void enqueuePageTranslation(attachmentID, pageIndex, {
-        priority: "current",
-      }).catch((error: unknown) => {
-        logger.debug(
-          MODULE,
-          `automatic translation of page ${pageIndex + 1} did not run: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
-      });
-    }
-    if (settings.prefetchEnabled && settings.prefetchRadius > 0) {
-      /**
-       * Drop the previous page's prefetches first (requirement 6.2: switching
-       * pages re-prioritises the work). Without this, flipping through a paper
-       * queues every page it passed and the queue becomes a backlog of work the
-       * reader has already moved past.
-       */
-      cancelPrefetch(attachmentID);
-      prefetchAround(attachmentID, pageIndex, settings.prefetchRadius);
-    }
+    const targetPageIndex = pageIndex;
     updateQueueStatus();
+    bgTranslateTimer = setTimeout(() => {
+      bgTranslateTimer = null;
+      if (destroyed || pageIndex !== targetPageIndex) {
+        return;
+      }
+      const activePage = document_?.pages[targetPageIndex];
+      if (!activePage || !getTranslationSettings().autoTranslatePage) {
+        return;
+      }
+      if (activePage.status !== "done") {
+        void enqueuePageTranslation(attachmentID, targetPageIndex, {
+          priority: "current",
+        }).catch((error: unknown) => {
+          logger.debug(
+            MODULE,
+            `automatic translation of page ${targetPageIndex + 1} did not run: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+          );
+        });
+      }
+      const latestSettings = getTranslationSettings();
+      if (latestSettings.prefetchEnabled && latestSettings.prefetchRadius > 0) {
+        cancelPrefetch(attachmentID);
+        prefetchAround(
+          attachmentID,
+          targetPageIndex,
+          latestSettings.prefetchRadius,
+        );
+      }
+      updateQueueStatus();
+    }, 260);
   }
 
   /** One line under the toolbar: what the background is doing right now. */
@@ -348,9 +508,13 @@ export function createWorkspaceView(
 
   function updateTranslateButton(): void {
     const translating = isTranslating(attachmentID, pageIndex);
-    elements.translateButton.textContent = translating
-      ? getString("workspace-cancel")
-      : getString("workspace-translate-page");
+    setWorkspaceIcon(
+      elements.translateButton,
+      translating ? "stop" : "translate",
+      getString(
+        translating ? "workspace-cancel" : "workspace-translate-page-tooltip",
+      ),
+    );
     updateRetryButton();
   }
 
@@ -415,12 +579,20 @@ export function createWorkspaceView(
       cancelPageTranslation(attachmentID, pageIndex);
       return;
     }
+    await ensureLoaded();
+    if (destroyed) {
+      return;
+    }
     const page = document_?.pages[pageIndex];
     if (!page) {
       return;
     }
     /** Callbacks must not touch the toolbar once the reader moved on. */
     const requestedPage = pageIndex;
+    await requestPdfRender(requestedPage);
+    if (destroyed || pageIndex !== requestedPage) {
+      return;
+    }
     updateTranslateButton();
     try {
       await translatePage(
@@ -560,24 +732,57 @@ export function createWorkspaceView(
       return;
     }
     const scale = fitScale * targetZoom;
-    const targetScrollRatio = scrollRatio(elements.targetBody);
+    const targetScrollPosition = readScrollPosition(elements.targetBody);
     const result = renderTranslatedPage({
       page,
       sourceCanvas: elements.sourceCanvas,
       canvas: elements.targetCanvas,
       scale,
-      devicePixelRatio: Zotero.getMainWindow()?.devicePixelRatio ?? 1,
+      devicePixelRatio: Math.min(
+        maxDevicePixelRatio,
+        Zotero.getMainWindow()?.devicePixelRatio ?? 1,
+      ),
       hiddenSegments,
+      readerTheme,
+      sourceRevision,
     });
     lastTranslatedScale = scale;
     elements.targetPage.style.transform = "";
     buildTranslatedTextLayer(doc, elements.targetTextLayer, result.textItems);
+    renderMathLayer(doc, elements.targetMathLayer, result.mathItems);
+    const richBottom = renderRichTranslationLayer(
+      doc,
+      elements.targetRichLayer,
+      page,
+      hiddenSegments,
+      scale,
+      readerTheme,
+      elements.sourceCanvas,
+      sourceRevision,
+    );
+    const canvasCssHeight =
+      Number.parseFloat(elements.targetCanvas.style.height) || 0;
+    if (richBottom > canvasCssHeight + 4) {
+      elements.targetPage.style.minHeight = `${Math.ceil(richBottom + 8)}px`;
+      elements.targetPage.style.background = readerTheme.background;
+    } else {
+      elements.targetPage.style.minHeight = "";
+      elements.targetPage.style.background = "";
+    }
     /**
      * The canvas changed height with this render (translations stretch or push
      * blocks), so the pane's pixel offset now points somewhere else. Keep the
      * reader where they were.
      */
-    restoreScrollRatio(elements.targetBody, targetScrollRatio);
+    restoreScrollPosition(elements.targetBody, targetScrollPosition);
+    if (pendingScrollRatio !== null) {
+      restoreScrollPosition(elements.targetBody, {
+        verticalRatio: pendingScrollRatio,
+        horizontalRatio: pendingHorizontalRatio,
+      });
+      pendingScrollRatio = null;
+      pendingHorizontalRatio = 0;
+    }
     // Rebuilt with the canvas: a redraw follows every translation update and every
     // resize, and the overlay has to track the same scale the canvas was drawn at.
     buildEditLayer();
@@ -588,8 +793,26 @@ export function createWorkspaceView(
     );
   }
 
+  /** Debounces rapid scroll-driven page flips before rasterizing on main thread. */
+  function schedulePdfRender(index: number): void {
+    lastRequestedPage = index;
+    if (pdfRenderDebounceTimer !== null) {
+      clearTimeout(pdfRenderDebounceTimer);
+    }
+    pdfRenderDebounceTimer = setTimeout(() => {
+      pdfRenderDebounceTimer = null;
+      if (!destroyed && lastRequestedPage === index) {
+        void requestPdfRender(index);
+      }
+    }, 70);
+  }
+
   /** Queues a render behind every other operation using the pdf.js document. */
   function requestPdfRender(index: number): Promise<void> {
+    if (pdfRenderDebounceTimer !== null) {
+      clearTimeout(pdfRenderDebounceTimer);
+      pdfRenderDebounceTimer = null;
+    }
     lastRequestedPage = index;
     return pdfWork
       .run(async () => {
@@ -628,6 +851,7 @@ export function createWorkspaceView(
         index,
         elements.sourceCanvas,
         width,
+        maxDevicePixelRatio,
       );
       if (destroyed || lastRequestedPage !== index) {
         return;
@@ -721,8 +945,11 @@ export function createWorkspaceView(
       pageHeight:
         rendered.scale > 0 ? rendered.height / rendered.scale : rendered.height,
     };
-    void pdfWork.run(() => refreshTextLayer(index, rendered.scale));
-    refreshAnnotationLayer(index, rendered.scale);
+    sourceRevision++;
+    if (!translationOnly) {
+      void pdfWork.run(() => refreshTextLayer(index, rendered.scale));
+      refreshAnnotationLayer(index, rendered.scale);
+    }
   }
 
   /**
@@ -750,7 +977,12 @@ export function createWorkspaceView(
   /** Draws the library's annotations for the page over the text layer. */
   function refreshAnnotationLayer(index: number, scale: number): void {
     const rendered = lastRendered;
-    if (destroyed || !rendered || rendered.pageIndex !== index) {
+    if (
+      destroyed ||
+      translationOnly ||
+      !rendered ||
+      rendered.pageIndex !== index
+    ) {
       return;
     }
     // Stored rects are bottom-left origin; the overlay is top-left origin.
@@ -781,16 +1013,29 @@ export function createWorkspaceView(
   }
 
   function goToPage(next: number): void {
-    const total = document_?.pageCount ?? 0;
+    const total = knownPageCount();
     if (!total) {
+      pendingPageIndex = Math.max(0, Math.floor(next));
+      pendingScrollRatio = null;
+      pendingHorizontalRatio = 0;
       return;
     }
     const clamped = Math.max(0, Math.min(total - 1, next));
+    if (!document_) {
+      pageIndex = clamped;
+      pendingPageIndex = clamped;
+      pendingScrollRatio = null;
+      pendingHorizontalRatio = 0;
+      updateToolbar();
+      return;
+    }
     if (clamped === pageIndex) {
       return;
     }
     pageIndex = clamped;
-    renderPage();
+    pendingScrollRatio = null;
+    pendingHorizontalRatio = 0;
+    renderPage({ immediateRender: true });
   }
 
   function renderDocument(): void {
@@ -810,9 +1055,9 @@ export function createWorkspaceView(
         }),
       );
     } else {
-      setStatus(getString("workspace-status-ready"));
+      setStatus("");
     }
-    renderPage();
+    renderPage({ immediateRender: true });
   }
 
   async function load(): Promise<void> {
@@ -838,6 +1083,11 @@ export function createWorkspaceView(
       if (destroyed) {
         return;
       }
+      if (pendingPageIndex !== null) {
+        pageIndex = pendingPageIndex;
+        pendingPageIndex = null;
+      }
+      pageIndex = Math.max(0, Math.min(document_.pageCount - 1, pageIndex));
       renderDocument();
     } catch (error) {
       if (destroyed) {
@@ -845,6 +1095,20 @@ export function createWorkspaceView(
       }
       renderExtractionError(error);
     }
+  }
+
+  function ensureLoaded(): Promise<void> {
+    if (document_) {
+      return Promise.resolve();
+    }
+    if (!loadPromise) {
+      loadPromise = load().finally(() => {
+        if (!document_) {
+          loadPromise = null;
+        }
+      });
+    }
+    return loadPromise;
   }
 
   /**
@@ -959,9 +1223,12 @@ export function createWorkspaceView(
 
   function setEditMode(on: boolean): void {
     editMode = on;
-    elements.editButton.textContent = on
-      ? getString("workspace-edit-done")
-      : getString("workspace-edit");
+    setWorkspaceIcon(
+      elements.editButton,
+      on ? "edit-active" : "edit",
+      getString(on ? "workspace-edit-done-tooltip" : "workspace-edit-tooltip"),
+      on,
+    );
     elements.targetEditLayer.style.display = on ? "block" : "none";
     buildEditLayer();
   }
@@ -1034,7 +1301,7 @@ export function createWorkspaceView(
     }
     editSelection.clear();
     setEditMode(false);
-    setStatus(getString("workspace-status-ready"));
+    setStatus("");
     updateProgress();
     scheduleTranslatedPageRender();
     if (added > 0) {
@@ -1098,11 +1365,22 @@ export function createWorkspaceView(
       mirrorScroll(elements.sourceBody, elements.targetBody);
     }
   });
-  on(elements.autoTranslateToggle, "change", () => {
-    const enabled = elements.autoTranslateToggle.checked;
+  on(elements.autoTranslateButton, "click", () => {
+    const enabled =
+      elements.autoTranslateButton.getAttribute("aria-pressed") !== "true";
     Zotero.Prefs.set(`${config.prefsPrefix}.translate.auto`, enabled, true);
+    setWorkspaceIcon(
+      elements.autoTranslateButton,
+      enabled ? "auto-active" : "auto",
+      getString("workspace-auto-translate-tooltip"),
+      enabled,
+    );
     if (enabled) {
-      scheduleBackgroundTranslation();
+      void ensureLoaded().then(() => {
+        if (!destroyed) {
+          scheduleBackgroundTranslation();
+        }
+      });
     } else {
       const cancelled = cancelPrefetch(attachmentID);
       logger.debug(MODULE, `automatic translation off; cancelled ${cancelled}`);
@@ -1110,11 +1388,38 @@ export function createWorkspaceView(
     }
   });
   on(elements.translationOnlyButton, "click", () => {
+    if (options.onToggleNativeReader) {
+      const onlyTranslation = options.onToggleNativeReader();
+      setWorkspaceIcon(
+        elements.translationOnlyButton,
+        onlyTranslation ? "only-active" : "only",
+        getString(
+          onlyTranslation
+            ? "workspace-side-by-side-tooltip"
+            : "workspace-only-translation-tooltip",
+        ),
+        onlyTranslation,
+      );
+      return;
+    }
     translationOnly = !translationOnly;
     elements.sourcePane.style.display = translationOnly ? "none" : "flex";
     elements.syncLabel.style.display = translationOnly ? "none" : "flex";
-    elements.translationOnlyButton.textContent = getString(
-      translationOnly ? "workspace-side-by-side" : "workspace-only-translation",
+    const targetHeader = elements.targetPane.querySelector(
+      ".dsat-ws-pane-header",
+    ) as HTMLElement | null;
+    if (targetHeader) {
+      targetHeader.style.display = translationOnly ? "none" : "";
+    }
+    setWorkspaceIcon(
+      elements.translationOnlyButton,
+      translationOnly ? "only-active" : "only",
+      getString(
+        translationOnly
+          ? "workspace-side-by-side-tooltip"
+          : "workspace-only-translation-tooltip",
+      ),
+      translationOnly,
     );
     requestPdfRender(pageIndex);
   });
@@ -1148,7 +1453,7 @@ export function createWorkspaceView(
     const clamp = (value: number) => Math.min(5, Math.max(0.1, value));
     const oldSourceZoom = sourceZoom;
     const oldTargetZoom = targetZoom;
-    if (syncScroll) {
+    if (syncScroll && !options.onTranslationZoom) {
       const next = clamp(
         (pane === "source" ? sourceZoom : targetZoom) * factor,
       );
@@ -1161,6 +1466,9 @@ export function createWorkspaceView(
     }
     if (sourceZoom === oldSourceZoom && targetZoom === oldTargetZoom) {
       return;
+    }
+    if (pane === "target" && targetZoom !== oldTargetZoom) {
+      options.onTranslationZoom?.(targetZoom / oldTargetZoom);
     }
     if (sourceZoom !== oldSourceZoom) {
       zoomSourceDirty = true;
@@ -1226,6 +1534,7 @@ export function createWorkspaceView(
     }
   });
   on(elements.fitPageButton, "click", () => {
+    const previousTargetZoom = targetZoom;
     if (zoomCommitTimer !== null) {
       clearTimeout(zoomCommitTimer);
       zoomCommitTimer = null;
@@ -1236,7 +1545,22 @@ export function createWorkspaceView(
     targetZoom = 1;
     elements.sourcePage.style.transform = "";
     elements.targetPage.style.transform = "";
+    if (previousTargetZoom !== targetZoom) {
+      options.onTranslationZoom?.(targetZoom / previousTargetZoom);
+    }
     requestPdfRender(pageIndex);
+  });
+  on(elements.syncZoomButton, "click", () => {
+    if (!options.onToggleSynchronizedZoom) {
+      return;
+    }
+    const enabled = options.onToggleSynchronizedZoom();
+    setWorkspaceIcon(
+      elements.syncZoomButton,
+      enabled ? "zoom-sync-active" : "zoom-sync",
+      getString("workspace-sync-zoom-tooltip"),
+      enabled,
+    );
   });
 
   // --- source picker and source test ---------------------------------------
@@ -1567,54 +1891,56 @@ export function createWorkspaceView(
    * enough - no coupling to the native reader's internal objects is needed.
    * Coalesced, because editing a note fires a notification per keystroke.
    */
-  let annotationRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  const scheduleAnnotationRefresh = (): void => {
-    if (destroyed || annotationRefreshTimer !== null) {
-      return;
-    }
-    annotationRefreshTimer = setTimeout(() => {
-      annotationRefreshTimer = null;
-      const rendered = lastRendered;
-      if (!destroyed && rendered) {
-        refreshAnnotationLayer(rendered.pageIndex, rendered.scale);
-      }
-    }, 250);
-  };
-  const annotationObserver = {
-    notify: (
-      event: string,
-      type: string,
-      ids: Array<string | number>,
-    ): void => {
-      if (destroyed || type !== "item") {
+  if (options.presentation !== "translation-only") {
+    let annotationRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleAnnotationRefresh = (): void => {
+      if (destroyed || annotationRefreshTimer !== null) {
         return;
       }
-      const relevant = ids.some((id) =>
-        isAnnotationOf(Number(id), attachmentID),
-      );
-      // A deleted item can no longer be attributed to an attachment, so a
-      // deletion or a move to the trash always refreshes.
-      if (relevant || event === "delete" || event === "trash") {
-        scheduleAnnotationRefresh();
+      annotationRefreshTimer = setTimeout(() => {
+        annotationRefreshTimer = null;
+        const rendered = lastRendered;
+        if (!destroyed && rendered) {
+          refreshAnnotationLayer(rendered.pageIndex, rendered.scale);
+        }
+      }, 250);
+    };
+    const annotationObserver = {
+      notify: (
+        event: string,
+        type: string,
+        ids: Array<string | number>,
+      ): void => {
+        if (destroyed || type !== "item") {
+          return;
+        }
+        const relevant = ids.some((id) =>
+          isAnnotationOf(Number(id), attachmentID),
+        );
+        // A deleted item can no longer be attributed to an attachment, so a
+        // deletion or a move to the trash always refreshes.
+        if (relevant || event === "delete" || event === "trash") {
+          scheduleAnnotationRefresh();
+        }
+      },
+    };
+    const observerID = Zotero.Notifier.registerObserver(
+      annotationObserver,
+      ["item"],
+      /**
+       * Per attachment, not per plugin: Zotero's `unregisterObserver` removes
+       * *every* observer registered under an id, so a shared id meant closing
+       * one workspace silently stopped annotation syncing in all the others.
+       */
+      `${config.addonRef}-annotations-${attachmentID}`,
+    );
+    disposers.push(() => {
+      if (annotationRefreshTimer !== null) {
+        clearTimeout(annotationRefreshTimer);
       }
-    },
-  };
-  const observerID = Zotero.Notifier.registerObserver(
-    annotationObserver,
-    ["item"],
-    /**
-     * Per attachment, not per plugin: Zotero's `unregisterObserver` removes
-     * *every* observer registered under an id, so a shared id meant closing one
-     * workspace silently stopped annotation syncing in all the others.
-     */
-    `${config.addonRef}-annotations-${attachmentID}`,
-  );
-  disposers.push(() => {
-    if (annotationRefreshTimer !== null) {
-      clearTimeout(annotationRefreshTimer);
-    }
-    Zotero.Notifier.unregisterObserver(observerID);
-  });
+      Zotero.Notifier.unregisterObserver(observerID);
+    });
+  }
 
   /**
    * Background prefetches are visible and interruptible on their own: the
@@ -1669,7 +1995,11 @@ export function createWorkspaceView(
     mirrorScroll(elements.sourceBody, elements.targetBody);
   };
   const onTargetScroll = () => {
-    if (!syncScroll || isOwnScroll(elements.targetBody)) {
+    if (isOwnScroll(elements.targetBody)) {
+      return;
+    }
+    options.onTranslationScroll?.(readScrollPosition(elements.targetBody));
+    if (!syncScroll || options.onTranslationScroll) {
       return;
     }
     mirrorScroll(elements.targetBody, elements.sourceBody);
@@ -1770,7 +2100,7 @@ export function createWorkspaceView(
         left: event.key === "ArrowLeft" ? -step : step,
         behavior: "smooth",
       });
-    } else {
+    } else if (!externalPageNavigation || pageNavigationVisible) {
       event.preventDefault();
       goToPage(pageIndex + (event.key === "ArrowLeft" ? -1 : 1));
     }
@@ -1786,12 +2116,57 @@ export function createWorkspaceView(
     viewWindow?.removeEventListener("resize", scheduleResizeRender);
   });
 
-  void load();
+  if (translationOnly) {
+    elements.sourcePane.style.display = "none";
+    elements.syncLabel.style.display = "none";
+    const targetHeader = elements.targetPane.querySelector(
+      ".dsat-ws-pane-header",
+    ) as HTMLElement | null;
+    if (targetHeader) {
+      targetHeader.style.display = "none";
+    }
+    elements.translationOnlyButton.style.display = options.onToggleNativeReader
+      ? ""
+      : "none";
+  }
+  if (externalPageNavigation) {
+    elements.pageLabel.style.display = "none";
+  }
+  elements.syncZoomButton.style.display = options.onToggleSynchronizedZoom
+    ? ""
+    : "none";
+  setPageNavigationVisible(pageNavigationVisible);
+
+  if (options.deferExtraction) {
+    updateToolbar();
+    showTargetMessage(getString("workspace-translation-not-loaded"));
+    if (getTranslationSettings().autoTranslatePage) {
+      setTimeout(() => {
+        if (!destroyed) {
+          void ensureLoaded();
+        }
+      }, 750);
+    }
+  } else {
+    void ensureLoaded();
+  }
 
   return {
     attachmentID,
     destroy(): void {
       destroyed = true;
+      if (pdfRenderDebounceTimer !== null) {
+        clearTimeout(pdfRenderDebounceTimer);
+        pdfRenderDebounceTimer = null;
+      }
+      if (bgTranslateTimer !== null) {
+        clearTimeout(bgTranslateTimer);
+        bgTranslateTimer = null;
+      }
+      if (translatedPageTimer !== null) {
+        clearTimeout(translatedPageTimer);
+        translatedPageTimer = null;
+      }
       for (const dispose of disposers) {
         dispose();
       }
@@ -1799,11 +2174,55 @@ export function createWorkspaceView(
       container.replaceChildren();
       logger.debug(MODULE, `workspace view for ${attachmentID} destroyed`);
     },
+    ensureLoaded,
     goToPage,
+    currentPageIndex(): number {
+      return pageIndex;
+    },
+    currentScrollPosition(): WorkspaceScrollPosition {
+      return readScrollPosition(elements.targetBody);
+    },
+    setPageNavigationVisible,
+    setScrollPosition(position: WorkspaceScrollPosition): void {
+      if (!destroyed) {
+        setTranslatedScrollPosition(position);
+      }
+    },
+    setScrollRatio(ratio: number): void {
+      if (!destroyed) {
+        setTranslatedScrollPosition({
+          verticalRatio: ratio,
+          horizontalRatio: 0,
+        });
+      }
+    },
+    zoomBy(factor: number): void {
+      if (!destroyed) {
+        setZoom("target", factor);
+      }
+    },
+    setReaderTheme(next: ReaderThemePalette): void {
+      if (
+        destroyed ||
+        (next.background === readerTheme.background &&
+          next.foreground === readerTheme.foreground &&
+          next.invertImages === readerTheme.invertImages)
+      ) {
+        return;
+      }
+      readerTheme = { ...next };
+      colorScheme = colorSchemeForTheme(readerTheme);
+      applyReaderTheme(doc, readerTheme);
+      scheduleTranslatedPageRender();
+    },
   };
 }
 
-function buildSkeleton(container: Element, doc: Document): ViewElements {
+function buildSkeleton(
+  container: Element,
+  doc: Document,
+  attachmentID: number,
+): ViewElements {
   const root = createHtmlElement(doc, "div", { className: "dsat-workspace" });
   applyLayout(root, {
     display: "flex",
@@ -1822,7 +2241,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     alignItems: "center",
     gap: "8px",
     padding: "6px 10px",
-    overflowX: "auto",
+    overflowX: "hidden",
   });
   const prevButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-nav",
@@ -1848,8 +2267,7 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     className: "dsat-ws-status",
   });
   const translateButton = createHtmlElement(doc, "button", {
-    className: "dsat-ws-translate",
-    text: getString("workspace-translate-page"),
+    className: "dsat-ws-translate dsat-ws-icon-button",
   });
   const retryButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-retry",
@@ -1857,29 +2275,23 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
   });
   retryButton.hidden = true;
   const editButton = createHtmlElement(doc, "button", {
-    className: "dsat-ws-edit",
-    text: getString("workspace-edit"),
+    className: "dsat-ws-edit dsat-ws-icon-button",
   });
   const translationOnlyButton = createHtmlElement(doc, "button", {
-    className: "dsat-ws-translation-only",
-    text: getString("workspace-only-translation"),
+    className: "dsat-ws-translation-only dsat-ws-icon-button",
   });
   const progressLabel = createHtmlElement(doc, "span", {
     className: "dsat-ws-progress",
   });
-  const autoTranslateLabel = createHtmlElement(doc, "label", {
-    className: "dsat-ws-option",
+  const autoTranslateButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-auto-translate dsat-ws-icon-button",
   });
-  const autoTranslateToggle = createHtmlElement(doc, "input", {
-    className: "dsat-ws-auto-translate",
-    attrs: { type: "checkbox" },
-  });
-  autoTranslateToggle.checked = getTranslationSettings().autoTranslatePage;
-  autoTranslateLabel.append(
-    autoTranslateToggle,
-    createHtmlElement(doc, "span", {
-      text: getString("workspace-auto-translate"),
-    }),
+  const autoTranslateEnabled = getTranslationSettings().autoTranslatePage;
+  setWorkspaceIcon(
+    autoTranslateButton,
+    autoTranslateEnabled ? "auto-active" : "auto",
+    getString("workspace-auto-translate-tooltip"),
+    autoTranslateEnabled,
   );
   const syncLabel = createHtmlElement(doc, "label", {
     className: "dsat-ws-sync",
@@ -1896,9 +2308,39 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     }),
   );
   const fitPageButton = createHtmlElement(doc, "button", {
-    className: "dsat-ws-fit",
-    text: getString("workspace-fit-page"),
+    className: "dsat-ws-fit dsat-ws-icon-button",
   });
+  const syncZoomButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-sync-zoom dsat-ws-icon-button",
+  });
+  setWorkspaceIcon(
+    translateButton,
+    "translate",
+    getString("workspace-translate-page-tooltip"),
+  );
+  setWorkspaceIcon(
+    editButton,
+    "edit",
+    getString("workspace-edit-tooltip"),
+    false,
+  );
+  setWorkspaceIcon(
+    translationOnlyButton,
+    "only",
+    getString("workspace-only-translation-tooltip"),
+    false,
+  );
+  setWorkspaceIcon(
+    fitPageButton,
+    "fit",
+    getString("workspace-fit-page-tooltip"),
+  );
+  setWorkspaceIcon(
+    syncZoomButton,
+    "zoom-sync",
+    getString("workspace-sync-zoom-tooltip"),
+    false,
+  );
   const status = createHtmlElement(doc, "span", {
     className: "dsat-ws-status dsat-ws-status-right",
   });
@@ -1941,8 +2383,13 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
       "aria-label": getString("sidebar-toggle-tooltip"),
     },
   });
+  setWorkspaceIcon(settingsButton, "log", getString("sidebar-toggle-tooltip"));
   settingsButton.addEventListener("click", () => {
-    toggleZoteroSidebar(doc);
+    void showZoteroSidebar(doc).then((shown) => {
+      if (!shown) {
+        showLogDialog(attachmentID);
+      }
+    });
   });
 
   toolbar.append(
@@ -1955,9 +2402,10 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     editButton,
     translationOnlyButton,
     progressLabel,
-    autoTranslateLabel,
+    autoTranslateButton,
     syncLabel,
     fitPageButton,
+    syncZoomButton,
     sourceSelect,
     cancelBackgroundButton,
     queueLabel,
@@ -2075,6 +2523,15 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     margin: "0 auto",
     background: "#ffffff",
   });
+  const targetRichLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-rich-layer",
+  });
+  applyLayout(targetRichLayer, {
+    position: "absolute",
+    inset: "0",
+    zIndex: "2",
+    contain: "layout style",
+  });
   /**
    * The translated page is wrapped so the edit overlay has a positioning context
    * that is exactly the canvas: the wrapper shrinks to the canvas (`fit-content`)
@@ -2101,6 +2558,15 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     lineHeight: "1",
     userSelect: "text",
   });
+  const targetMathLayer = createHtmlElement(doc, "div", {
+    className: "dsat-ws-math-layer",
+  });
+  applyLayout(targetMathLayer, {
+    position: "absolute",
+    inset: "0",
+    overflow: "hidden",
+    pointerEvents: "none",
+  });
   const targetEditLayer = createHtmlElement(doc, "div", {
     className: "dsat-ws-edit-layer",
   });
@@ -2109,8 +2575,15 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     inset: "0",
     overflow: "hidden",
     display: "none",
+    zIndex: "5",
   });
-  targetPage.append(targetCanvas, targetTextLayer, targetEditLayer);
+  targetPage.append(
+    targetCanvas,
+    targetRichLayer,
+    targetMathLayer,
+    targetTextLayer,
+    targetEditLayer,
+  );
   targetBody.append(targetPage);
 
   const sourcePane = buildPane(doc, "source", sourceBody);
@@ -2127,11 +2600,12 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     pageInput,
     prevButton,
     nextButton,
-    autoTranslateToggle,
+    autoTranslateButton,
     translationOnlyButton,
     syncLabel,
     syncToggle,
     fitPageButton,
+    syncZoomButton,
     translateButton,
     retryButton,
     editButton,
@@ -2152,11 +2626,570 @@ function buildSkeleton(container: Element, doc: Document): ViewElements {
     noteInput,
     noteSaveButton,
     targetBody,
+    targetPane,
     targetCanvas,
+    targetRichLayer,
     targetPage,
     targetTextLayer,
+    targetMathLayer,
     targetEditLayer,
   };
+}
+
+const MATHML_NS = "http://www.w3.org/1998/Math/MathML";
+const MATHML_ELEMENTS = new Set([
+  "math",
+  "mrow",
+  "mi",
+  "mo",
+  "mn",
+  "mtext",
+  "msup",
+  "msub",
+  "msubsup",
+  "mmultiscripts",
+  "mprescripts",
+  "none",
+  "mfrac",
+  "msqrt",
+  "mroot",
+  "munder",
+  "mover",
+  "munderover",
+  "mtable",
+  "mtr",
+  "mtd",
+  "mstyle",
+  "semantics",
+  "annotation",
+]);
+const MATHML_ATTRIBUTES = new Set([
+  "display",
+  "displaystyle",
+  "scriptlevel",
+  "mathvariant",
+  "stretchy",
+  "fence",
+  "separator",
+  "lspace",
+  "rspace",
+  "columnalign",
+  "rowalign",
+  "columnspan",
+  "rowspan",
+  "linethickness",
+  "accent",
+  "accentunder",
+  "maxsize",
+  "minsize",
+  "movablelimits",
+  "largeop",
+  "symmetric",
+  "form",
+  "notation",
+  "encoding",
+]);
+
+function renderMathLayer(
+  doc: Document,
+  layer: HTMLElement,
+  items: readonly TranslatedMathItem[],
+): void {
+  layer.replaceChildren();
+  for (const item of items) {
+    const math = sanitizeMathML(doc, item.mathml);
+    if (!math) {
+      continue;
+    }
+    const wrapper = createHtmlElement(doc, "span", {
+      className: "dsat-ws-math",
+    });
+    wrapper.style.position = "absolute";
+    wrapper.style.left = `${item.left}px`;
+    wrapper.style.top = `${item.top}px`;
+    wrapper.style.width = `${item.width}px`;
+    wrapper.style.height = `${item.height}px`;
+    wrapper.style.display = "flex";
+    wrapper.style.alignItems = "center";
+    wrapper.style.overflow = "hidden";
+    wrapper.style.background = "#ffffff";
+    wrapper.style.pointerEvents = "none";
+    wrapper.style.transformOrigin = "left top";
+    wrapper.style.fontSize = `${item.fontSize}px`;
+    wrapper.append(math);
+    layer.append(wrapper);
+    const naturalWidth = wrapper.scrollWidth;
+    const naturalHeight = wrapper.scrollHeight;
+    if (naturalWidth > item.width || naturalHeight > item.height) {
+      const scale = Math.min(
+        1,
+        item.width / Math.max(1, naturalWidth),
+        item.height / Math.max(1, naturalHeight),
+      );
+      wrapper.style.transform = `scale(${scale})`;
+      wrapper.style.transformOrigin = "left center";
+    }
+  }
+}
+
+/**
+ * Formula-aware translations are complete rich-text paragraphs, not canvas
+ * strings. They are laid out by the browser with KaTeX handling inline math,
+ * then block positions advance by measured height so following paragraphs do
+ * not paint over them.
+ */
+export function renderRichTranslationLayer(
+  doc: Document,
+  layer: HTMLElement,
+  page: PageRecord,
+  hiddenSegments: ReadonlySet<string>,
+  scale: number,
+  readerTheme: ReaderThemePalette = {
+    background: "#FFFFFF",
+    foreground: "#000000",
+  },
+  sourceCanvas: HTMLCanvasElement | null = null,
+  sourceRevision = 0,
+): number {
+  layer.replaceChildren();
+  const placed: PlacedBlockBox[] = [];
+  const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
+  let maxBottom = 0;
+  for (const segment of page.segments) {
+    const richText = segment.renderText;
+    if (
+      !segment.richTextMode ||
+      !richText ||
+      !hasVisibleTranslation(segment, hiddenSegments)
+    ) {
+      continue;
+    }
+    const block = createHtmlElement(doc, "div", {
+      className: "dsat-ws-rich-block",
+      attrs: { "data-segment-id": segment.segmentID },
+    });
+    const left = segment.rect.x * scale;
+    const width = Math.max(24, segment.rect.width * scale);
+    const right = left + width;
+    const sourceTop = segment.rect.y * scale;
+    const sourceBottom = sourceTop + segment.rect.height * scale;
+    const proposedTop = proposeBlockTop(left, right, sourceTop, placed);
+    const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
+    const blockBackground = sampleBlockBackground(
+      sourceCanvas,
+      page,
+      segment.rect,
+      readerTheme,
+      sourceRevision,
+    );
+    const inkColor = resolveReadableInkColor(readerTheme.foreground);
+    const isMultiLineBody =
+      !segment.bold &&
+      width >= 140 &&
+      segment.rect.height >= segment.fontSize * 2.1;
+    applyLayout(block, {
+      position: "absolute",
+      left: `${left}px`,
+      top: `${proposedTop}px`,
+      width: `${width}px`,
+      padding: "0px 1px",
+      boxSizing: "border-box",
+      background: blockBackground,
+      color: inkColor,
+      fontFamily:
+        '"PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif',
+      fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
+      fontWeight: segment.bold ? "700" : "400",
+      lineHeight: "1.44",
+      textAlign: isMultiLineBody ? "justify" : "left",
+      overflowWrap: "break-word",
+      wordBreak: "normal",
+      whiteSpace: "normal",
+      textIndent: `${Math.max(0, segment.indent * scale)}px`,
+      textRendering: "optimizeLegibility",
+    });
+    block.style.setProperty("-webkit-font-smoothing", "antialiased");
+    if (isMultiLineBody) {
+      block.style.setProperty("text-justify", "inter-ideograph");
+    }
+    appendRichText(doc, block, richText, segment.attachmentID);
+    layer.append(block);
+    fitRichBlock(
+      block,
+      segment,
+      scale,
+      followingFixedTop === null
+        ? undefined
+        : Math.max(6, followingFixedTop - proposedTop - 1.5),
+    );
+    const height = block.getBoundingClientRect().height;
+    const top = finalizeBlockTop(
+      proposedTop,
+      height,
+      segment,
+      fixedRegions,
+      placed,
+      scale,
+    );
+    block.style.top = `${top}px`;
+    const bottom = top + height;
+    maxBottom = Math.max(maxBottom, bottom);
+    placed.push({
+      left,
+      right,
+      top,
+      bottom,
+      sourceTop,
+      sourceBottom,
+    });
+  }
+  return maxBottom;
+}
+
+/** Shrinks a rich paragraph only when it cannot fit its source rectangle. */
+function fitRichBlock(
+  block: HTMLElement,
+  segment: SegmentRecord,
+  scale: number,
+  availableHeight?: number,
+): void {
+  const targetHeight = Math.max(8, segment.rect.height * scale);
+  const baseFont = Math.max(6, segment.fontSize * scale);
+  const oneLineHeight = baseFont * 1.44 + 2;
+  const fitHeight =
+    availableHeight === undefined
+      ? Math.max(targetHeight, oneLineHeight)
+      : Math.min(Math.max(targetHeight, oneLineHeight), availableHeight);
+  const fitTolerance = availableHeight === undefined ? 1.02 : 1;
+
+  let measuredHeight = block.getBoundingClientRect().height;
+  // Chinese is ~30% denser than English. When a multi-line body or boxed
+  // paragraph leaves noticeable vertical emptiness inside its original frame
+  // (e.g. BOX 1 or tall columns), gently expand leading (and optionally nudge
+  // font size slightly) while strictly staying inside `fitHeight`.
+  if (
+    !segment.bold &&
+    measuredHeight > oneLineHeight * 1.8 &&
+    measuredHeight < fitHeight * 0.88 &&
+    targetHeight >= baseFont * 4
+  ) {
+    const ratio = fitHeight / Math.max(1, measuredHeight);
+    const expandedLeading = Math.min(
+      1.72,
+      Math.max(1.44, 1.44 * Math.min(ratio, 1.2)),
+    );
+    block.style.lineHeight = expandedLeading.toFixed(2);
+    measuredHeight = block.getBoundingClientRect().height;
+    if (measuredHeight > fitHeight * fitTolerance) {
+      block.style.lineHeight = "1.52";
+      measuredHeight = block.getBoundingClientRect().height;
+      if (measuredHeight > fitHeight * fitTolerance) {
+        block.style.lineHeight = "1.44";
+        measuredHeight = block.getBoundingClientRect().height;
+      }
+    } else if (measuredHeight < fitHeight * 0.82) {
+      // Still plenty of room in the box: a subtle 6% font nudge improves
+      // visual balance without looking oversized relative to neighbours.
+      const nudgedFont = baseFont * 1.06;
+      block.style.fontSize = `${nudgedFont.toFixed(2)}px`;
+      measuredHeight = block.getBoundingClientRect().height;
+      if (measuredHeight > fitHeight * fitTolerance) {
+        block.style.fontSize = `${baseFont.toFixed(2)}px`;
+        measuredHeight = block.getBoundingClientRect().height;
+      }
+    }
+  }
+
+  // Tighten line-height gently before shrinking font size so CJK prose stays
+  // legible in dense academic layouts. For compact single-line labels sitting
+  // directly above a fixed untranslated region (e.g. "Correspondence" above an
+  // email address), tighten down to 1.05 so the label stays above its target
+  // instead of being pushed below it.
+  if (measuredHeight > fitHeight * fitTolerance) {
+    block.style.lineHeight = "1.30";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+  if (measuredHeight > fitHeight * fitTolerance) {
+    block.style.lineHeight = "1.20";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+  if (
+    availableHeight !== undefined &&
+    targetHeight <= baseFont * 1.8 &&
+    measuredHeight > fitHeight * fitTolerance
+  ) {
+    block.style.lineHeight = "1.05";
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+
+  let fontSize = baseFont;
+  const minFontRatio =
+    availableHeight !== undefined && targetHeight <= baseFont * 1.8
+      ? 0.6
+      : 0.66;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (measuredHeight <= fitHeight * fitTolerance) {
+      break;
+    }
+    const next = Math.max(baseFont * minFontRatio, fontSize * 0.93);
+    if (next >= fontSize) {
+      break;
+    }
+    fontSize = next;
+    block.style.fontSize = `${fontSize}px`;
+    measuredHeight = block.getBoundingClientRect().height;
+  }
+}
+
+const KATEX_MACROS: Record<string, string> = {
+  "\\bm": "\\boldsymbol{#1}",
+  "\\R": "\\mathbb{R}",
+  "\\N": "\\mathbb{N}",
+  "\\Z": "\\mathbb{Z}",
+  "\\C": "\\mathbb{C}",
+  "\\E": "\\mathbb{E}",
+  "\\argmax": "\\operatorname*{arg\\,max}",
+  "\\argmin": "\\operatorname*{arg\\,min}",
+  "\\dd": "\\mathrm{d}",
+};
+
+const UNICODE_TO_KATEX: ReadonlyArray<[RegExp, string]> = [
+  [/\u2212/g, "-"],
+  [/\u00d7/g, "\\times "],
+  [/\u00f7/g, "\\div "],
+  [/\u00b1/g, "\\pm "],
+  [/\u00b7/g, "\\cdot "],
+  [/\u2264/g, "\\le "],
+  [/\u2265/g, "\\ge "],
+  [/\u2260/g, "\\ne "],
+  [/\u2248/g, "\\approx "],
+  [/\u2261/g, "\\equiv "],
+  [/\u2208/g, "\\in "],
+  [/\u2209/g, "\\notin "],
+  [/\u221e/g, "\\infty "],
+  [/\u2211/g, "\\sum "],
+  [/\u220f/g, "\\prod "],
+  [/\u222b/g, "\\int "],
+  [/\u221a/g, "\\sqrt "],
+  [/\u2202/g, "\\partial "],
+  [/\u2207/g, "\\nabla "],
+  [/\u2192/g, "\\to "],
+  [/\u2190/g, "\\leftarrow "],
+  [/\u2194/g, "\\leftrightarrow "],
+  [/\u21d2/g, "\\Rightarrow "],
+  [/\u2200/g, "\\forall "],
+  [/\u2203/g, "\\exists "],
+  [/\u222a/g, "\\cup "],
+  [/\u2229/g, "\\cap "],
+  [/\u2282/g, "\\subset "],
+  [/\u2286/g, "\\subseteq "],
+  [/\u211d/g, "\\mathbb{R}"],
+  [/\u2115/g, "\\mathbb{N}"],
+  [/\u2124/g, "\\mathbb{Z}"],
+  [/\u2102/g, "\\mathbb{C}"],
+  [/\u2113/g, "\\ell "],
+  [/\u03b1/g, "\\alpha "],
+  [/\u03b2/g, "\\beta "],
+  [/\u03b3/g, "\\gamma "],
+  [/\u03b4/g, "\\delta "],
+  [/\u03b5/g, "\\varepsilon "],
+  [/\u03b6/g, "\\zeta "],
+  [/\u03b7/g, "\\eta "],
+  [/\u03b8/g, "\\theta "],
+  [/\u03b9/g, "\\iota "],
+  [/\u03ba/g, "\\kappa "],
+  [/\u03bb/g, "\\lambda "],
+  [/\u03bc/g, "\\mu "],
+  [/\u03bd/g, "\\nu "],
+  [/\u03be/g, "\\xi "],
+  [/\u03c0/g, "\\pi "],
+  [/\u03c1/g, "\\rho "],
+  [/\u03c3/g, "\\sigma "],
+  [/\u03c4/g, "\\tau "],
+  [/\u03c5/g, "\\upsilon "],
+  [/\u03c6/g, "\\phi "],
+  [/\u03c7/g, "\\chi "],
+  [/\u03c8/g, "\\psi "],
+  [/\u03c9/g, "\\omega "],
+  [/\u0393/g, "\\Gamma "],
+  [/\u0394/g, "\\Delta "],
+  [/\u0398/g, "\\Theta "],
+  [/\u039b/g, "\\Lambda "],
+  [/\u039e/g, "\\Xi "],
+  [/\u03a0/g, "\\Pi "],
+  [/\u03a3/g, "\\Sigma "],
+  [/\u03a6/g, "\\Phi "],
+  [/\u03a8/g, "\\Psi "],
+  [/\u03a9/g, "\\Omega "],
+];
+
+const CJK_CHAR = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+
+function normalizeFormulaForKatex(rawFormula: string): string {
+  let formula = /\\\\[A-Za-z]/.test(rawFormula)
+    ? rawFormula.replace(/\\\\/g, "\\")
+    : rawFormula;
+  for (const [pattern, replacement] of UNICODE_TO_KATEX) {
+    formula = formula.replace(pattern, replacement);
+  }
+  return formula.trim();
+}
+
+function renderKatexFormula(formula: string, display: boolean): string | null {
+  const baseOptions = {
+    displayMode: display,
+    strict: "ignore" as const,
+    trust: false,
+    output: "htmlAndMathml" as const,
+    macros: { ...KATEX_MACROS },
+  };
+  try {
+    return katex.renderToString(formula, {
+      ...baseOptions,
+      throwOnError: true,
+    });
+  } catch {
+    // Repair common LLM delimiter slips (unmatched \left/\right) and retry.
+    const repaired = formula
+      .replace(/\\left(?![([|.{}\\])/g, "")
+      .replace(/\\right(?![)\]|.{}\\])/g, "");
+    try {
+      return katex.renderToString(repaired, {
+        ...baseOptions,
+        throwOnError: true,
+      });
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Renders mixed prose and inline/display KaTeX math into `root`.
+ *
+ * Preserves escaped currency `\$`, ignores non-math prose spans between stray
+ * dollar signs, normalizes Unicode math symbols inside formulas, and falls back
+ * to readable plain text instead of raw broken LaTeX on malformed expressions.
+ */
+export function appendRichText(
+  doc: Document,
+  root: HTMLElement,
+  text: string,
+  attachmentID: number,
+): void {
+  const ESCAPED_DOLLAR = "\uE000";
+  const safeText = text.replace(/\\\$/g, ESCAPED_DOLLAR);
+  const pattern =
+    /(\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\$(?!\s)[^$\n]+?(?<!\s)\$)/g;
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(safeText))) {
+    const token = match[0];
+    const isSingleDollar =
+      token.startsWith("$") && !token.startsWith("$$") && token.endsWith("$");
+    const display =
+      (token.startsWith("$$") && token.endsWith("$$")) ||
+      (token.startsWith("\\[") && token.endsWith("\\]"));
+    const rawFormula = display
+      ? token.slice(2, -2)
+      : token.slice(
+          token.startsWith("\\(") ? 2 : 1,
+          -(token.endsWith("\\)") ? 2 : 1),
+        );
+
+    // Guard against currency ranges ("$5 million and $10 million") or stray `$`
+    // accidentally spanning CJK prose.
+    if (
+      isSingleDollar &&
+      ((CJK_CHAR.test(rawFormula) &&
+        !/\\(?:text|mathrm|operatorname)\{/.test(rawFormula)) ||
+        (/^\d+(?:[.,]\d+)?\s+[A-Za-z]/.test(rawFormula) &&
+          !/[=<>^_\\]/.test(rawFormula)))
+    ) {
+      continue;
+    }
+
+    if (match.index > cursor) {
+      root.append(
+        doc.createTextNode(
+          safeText.slice(cursor, match.index).replaceAll(ESCAPED_DOLLAR, "$"),
+        ),
+      );
+    }
+
+    const formula = normalizeFormulaForKatex(
+      rawFormula.replaceAll(ESCAPED_DOLLAR, "\\$"),
+    );
+    const html = formula ? renderKatexFormula(formula, display) : null;
+    if (html) {
+      const wrapper = createHtmlElement(doc, "span", {
+        className: "dsat-ws-katex",
+      });
+      wrapper.innerHTML = html;
+      root.append(wrapper);
+    } else {
+      const fallback = stripLatexMarkup(
+        rawFormula.replaceAll(ESCAPED_DOLLAR, "$"),
+      );
+      logger.warn(
+        "workspace",
+        `KaTeX formula render failed, using plain fallback: ${rawFormula.slice(0, 80)}`,
+      );
+      appendViewLog(
+        "info",
+        `公式已降级为纯文本显示：${fallback.slice(0, 60)}`,
+        attachmentID,
+      );
+      root.append(doc.createTextNode(fallback));
+    }
+    cursor = match.index + token.length;
+  }
+  if (cursor < safeText.length) {
+    root.append(
+      doc.createTextNode(
+        safeText.slice(cursor).replaceAll(ESCAPED_DOLLAR, "$"),
+      ),
+    );
+  }
+}
+
+function sanitizeMathML(doc: Document, source: string): Element | null {
+  const Parser = doc.defaultView?.DOMParser;
+  if (!Parser) {
+    return null;
+  }
+  const parsed = new Parser().parseFromString(source, "application/xml");
+  if (parsed.querySelector("parsererror")) {
+    return null;
+  }
+  return copyMathNode(doc, parsed.documentElement);
+}
+
+function copyMathNode(doc: Document, source: Element): Element | null {
+  const localName = source.localName.toLowerCase();
+  if (!MATHML_ELEMENTS.has(localName)) {
+    return null;
+  }
+  const result = doc.createElementNS(MATHML_NS, localName);
+  for (const attribute of Array.from(source.attributes)) {
+    if (MATHML_ATTRIBUTES.has(attribute.localName.toLowerCase())) {
+      result.setAttribute(attribute.localName, attribute.value);
+    }
+  }
+  for (const child of Array.from(source.childNodes)) {
+    if (!child) {
+      continue;
+    }
+    if (child.nodeType === 3) {
+      result.append(doc.createTextNode(child.textContent ?? ""));
+    } else if (child.nodeType === 1) {
+      const copy = copyMathNode(doc, child as Element);
+      if (copy) {
+        result.append(copy);
+      }
+    }
+  }
+  return result;
 }
 
 function buildPane(
@@ -2208,31 +3241,126 @@ function mirrorScroll(from: HTMLElement, to: HTMLElement): void {
  * the event handler recognises its own echo. A WeakMap keeps this per workspace
  * without leaking a closed tab's elements.
  */
-const programmaticScroll = new WeakMap<HTMLElement, number>();
+const programmaticScroll = new WeakMap<
+  HTMLElement,
+  { top: number; left: number; until: number }
+>();
 
 /** Scrolls a pane, recording the offset so the echo is not mistaken for input. */
 function setScrollTop(element: HTMLElement, value: number): void {
   const max = Math.max(0, element.scrollHeight - element.clientHeight);
   const clamped = Math.min(Math.max(0, Math.round(value)), max);
+  const until = Date.now() + 120;
   if (Math.abs(element.scrollTop - clamped) < 1) {
     // Nothing to do: writing the same offset again is what makes a pane quiver.
-    programmaticScroll.set(element, element.scrollTop);
+    programmaticScroll.set(element, {
+      top: element.scrollTop,
+      left: element.scrollLeft,
+      until,
+    });
     return;
   }
-  programmaticScroll.set(element, clamped);
+  programmaticScroll.set(element, {
+    top: clamped,
+    left: element.scrollLeft,
+    until,
+  });
   element.scrollTop = clamped;
+}
+
+function setScrollLeft(element: HTMLElement, value: number): void {
+  const max = Math.max(0, element.scrollWidth - element.clientWidth);
+  const clamped = Math.min(Math.max(0, Math.round(value)), max);
+  const until = Date.now() + 120;
+  if (Math.abs(element.scrollLeft - clamped) < 1) {
+    programmaticScroll.set(element, {
+      top: element.scrollTop,
+      left: element.scrollLeft,
+      until,
+    });
+    return;
+  }
+  programmaticScroll.set(element, {
+    top: element.scrollTop,
+    left: clamped,
+    until,
+  });
+  element.scrollLeft = clamped;
+}
+
+function setScrollPosition(
+  element: HTMLElement,
+  position: WorkspaceScrollPosition,
+): void {
+  const topMax = Math.max(0, element.scrollHeight - element.clientHeight);
+  const leftMax = Math.max(0, element.scrollWidth - element.clientWidth);
+  const top = Math.min(
+    topMax,
+    Math.max(0, Math.round(position.verticalRatio * topMax)),
+  );
+  const left = Math.min(
+    leftMax,
+    Math.max(0, Math.round(position.horizontalRatio * leftMax)),
+  );
+  const until = Date.now() + 120;
+  if (
+    Math.abs(element.scrollTop - top) < 1 &&
+    Math.abs(element.scrollLeft - left) < 1
+  ) {
+    programmaticScroll.set(element, {
+      top: element.scrollTop,
+      left: element.scrollLeft,
+      until,
+    });
+    return;
+  }
+  programmaticScroll.set(element, { top, left, until });
+  element.scrollTop = top;
+  element.scrollLeft = left;
 }
 
 /** True when the pane's current offset is one this code wrote. */
 function isOwnScroll(element: HTMLElement): boolean {
   const expected = programmaticScroll.get(element);
-  return expected !== undefined && Math.abs(element.scrollTop - expected) < 1.5;
+  if (!expected) {
+    return false;
+  }
+  if (Date.now() <= expected.until) {
+    return true;
+  }
+  return (
+    Math.abs(element.scrollTop - expected.top) < 3 &&
+    Math.abs(element.scrollLeft - expected.left) < 3
+  );
 }
 
 /** Where the pane is scrolled, as a share of its scrollable height. */
 function scrollRatio(element: HTMLElement): number {
   const range = element.scrollHeight - element.clientHeight;
   return range > 0 ? element.scrollTop / range : 0;
+}
+
+function horizontalScrollRatio(element: HTMLElement): number {
+  const range = element.scrollWidth - element.clientWidth;
+  return range > 0 ? element.scrollLeft / range : 0;
+}
+
+function readScrollPosition(element: HTMLElement): WorkspaceScrollPosition {
+  return {
+    verticalRatio: scrollRatio(element),
+    horizontalRatio: horizontalScrollRatio(element),
+  };
+}
+
+function restoreScrollPosition(
+  element: HTMLElement,
+  position: WorkspaceScrollPosition,
+): void {
+  const verticalRange = element.scrollHeight - element.clientHeight;
+  const horizontalRange = element.scrollWidth - element.clientWidth;
+  if (verticalRange > 0 || horizontalRange > 0) {
+    setScrollPosition(element, position);
+  }
 }
 
 /**
@@ -2248,6 +3376,53 @@ function restoreScrollRatio(element: HTMLElement, ratio: number): void {
   if (range > 0) {
     setScrollTop(element, ratio * range);
   }
+}
+
+function defaultReaderTheme(doc: Document): ReaderThemePalette {
+  const root = doc.documentElement as HTMLElement | null;
+  const explicit = root?.dataset.colorScheme;
+  const mainRoot = Zotero.getMainWindow()?.document.documentElement as
+    | HTMLElement
+    | null
+    | undefined;
+  const main = mainRoot?.dataset.colorScheme;
+  const dark =
+    explicit === "dark" ||
+    main === "dark" ||
+    doc.defaultView?.matchMedia("(prefers-color-scheme: dark)")?.matches ===
+      true;
+  return dark
+    ? { background: "#2E3440", foreground: "#D8DEE9" }
+    : { background: "#FFFFFF", foreground: "#000000" };
+}
+
+function colorSchemeForTheme(theme: ReaderThemePalette): "light" | "dark" {
+  const background = parseHexColor(theme.background);
+  const foreground = parseHexColor(theme.foreground);
+  if (!background || !foreground) {
+    return "light";
+  }
+  const luminance = ([r, g, b]: [number, number, number]): number =>
+    0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance(background) < luminance(foreground) ? "dark" : "light";
+}
+
+function applyReaderTheme(doc: Document, theme: ReaderThemePalette): void {
+  const root = doc.documentElement as HTMLElement | null;
+  if (root) {
+    root.dataset.colorScheme = colorSchemeForTheme(theme);
+    root.style.setProperty("--reader-page-background", theme.background);
+    root.style.setProperty("--reader-page-foreground", theme.foreground);
+  }
+}
+
+function parseHexColor(value: string): [number, number, number] | null {
+  const match = /^#?([0-9a-f]{6})$/i.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  const numeric = Number.parseInt(match[1], 16);
+  return [(numeric >> 16) & 255, (numeric >> 8) & 255, numeric & 255];
 }
 
 /** True when the item is an annotation child of the given attachment. */

@@ -1,153 +1,105 @@
 <p align="center">
-  <img src="addon/content/icons/deepseek-translator-96.png" width="128" height="128" alt="DeepSeek Academic Translator 图标">
+  <img src="addon/content/icons/deepseek-translator-96.png" width="112" height="112" alt="DeepSeek Academic Translator">
 </p>
 
-# DeepSeek Academic Translator
+<h1 align="center">DeepSeek Academic Translator</h1>
 
-一个面向 **Zotero 10** 的 PDF 翻译插件，能够基于 **DeepSeek API** 实现页面尺度保持的 PDF 全文翻译。当前版本 **1.0**。
+<p align="center">
+  面向 <strong>Zotero 10</strong> 的沉浸式学术 PDF 翻译插件 —— 原生阅读器双栏对照、页面尺度保持、跨期刊版面还原与 KaTeX 公式渲染
+</p>
 
-目标平台：**Zotero 10.0.6**（`strict_min_version: 10.0`，
-`strict_max_version: 10.0.*`），开发与真机验证环境为 Windows x64。
+<p align="center">
+  <img alt="Zotero 10" src="https://img.shields.io/badge/Zotero-10.0.x-cc2936?style=flat-square">
+  <img alt="Version" src="https://img.shields.io/badge/Version-1.0.20-2563eb?style=flat-square">
+  <img alt="License" src="https://img.shields.io/badge/License-MIT%20%2B%20Anti--Claude-16a34a?style=flat-square">
+</p>
 
-> 本文按 2026-10-23 的工作区源码更新。代码现状、验证边界和已知缺口见
-> [docs/current-status.md](docs/current-status.md)；`docs/verification/` 下的
-> 阶段报告是历史验收记录，不代表 1.0 的所有新增功能都已重新完成真机验收。
+---
 
 ## 项目简介
 
-DeepSeek Academic Translator 为 Zotero 中的 PDF 论文提供独立翻译工作区。插件
-使用 pdf.js 提取文字、坐标和版面结构，将翻译结果重新排版到与原文尺寸一致的
-Canvas 中；原文与译文可以并排滚动、独立缩放，也可以切换为仅译文阅读。
+**DeepSeek Academic Translator** 是一款为 **Zotero 10**（`10.0` – `10.0.*`）打造的学术 PDF 沉浸式翻译插件。它直接集成在 Zotero 原生 PDF 阅读器旁（混合双栏模式），通过内置 `pdf.js 4.x` 精确解析论文版面结构，在不破坏原论文排版、图片、表格与数学公式的前提下，将高质量中文译文无缝嵌入原始页面尺度中，提供接近“中文原生出版物”的阅读体验。
 
-默认使用 DeepSeek API，同时支持免费在线服务、本地部署服务和正式商业 API。
-翻译任务、并发控制、失败重试、缓存和跨页续段上下文均在插件内统一管理。
+## 核心特性
 
-## 主要能力
+### 1. 原生阅读器混合双栏 & 沉浸式嵌字
+- **无缝嵌入 Zotero 10 原生阅读器**：保留 Zotero 原生高亮、批注、选区翻译、主题色（浅色/深色/护眼）与缩放体验，右侧实时同步对照译文，并支持一键切换“仅译文”全屏阅读。
+- **背景颜色自动采样**：自动采样摘要灰底、侧边卡片（如 `BOX 1`）、斑马纹行底色和深色主题背景，消除生硬白补丁，文字融入原纸面。
+- **中文印刷级排版**：柔和深炭黑墨色、两端对齐、动态行距舒展与 2D 避障重排，保持左右原位对齐且互不重叠。
+- **可选择、可复制译文**：译文层与原文层均支持直接划词选择与复制，也支持划词即时翻译。
 
-- **按原版面阅读和翻译 PDF**：使用随插件分发的 pdf.js 4.x 提取文字与坐标，
-  识别双栏、段落、标题、表格、公式和图片，在右侧 Canvas 中按原版面绘制译文。
-- **可选择、可复制、可标注的原文页**：Canvas 上覆盖透明文本层；选中原文后可直接
-  复制，或通过浮动工具栏创建 Zotero 高亮和便签。标注写入 Zotero 库，与原生阅读器
-  使用同一份标注数据。
-- **逐页翻译工作区**：上一页/下一页、页码跳转、双栏同步滚动、页内进度、取消、
-  失败段重试、翻译来源切换和来源可用性探测。新工作区默认开启同步滚动、关闭
-  自动翻译；顶栏可切换自动翻译、按 Ctrl+滚轮缩放和恢复自适应页面。翻页使用
-  `'<' [页码]/共页数 '>'`，并可切换“仅译文 / 原文对照”。
-  键盘上下键平滑滚动当前面板；左右键在无横向溢出时翻页，有横向溢出时平移页面。
-- **全局任务调度**：当前页、显式用户任务和后台预翻译三级优先级；所有页面共用
-  一个并发上限，重复页面任务会去重。
-- **持久缓存与恢复**：按附件保存译文，写入采用临时文件替换；重新打开文档时恢复
-  已完成段落，附件内容或提示词/分段版本变化后缓存失效。
-- **公式与符号保护**：公式区块不送翻译；行内数学符号在发送前替换为占位符，
-  返回后恢复。模型自行添加的 LaTeX 标记会被清理，目标为简体中文时会额外约束
-  输出字形。
-- **跨页/跨栏续段上下文**：同一段从左栏/上一页延续到另一栏/下一页时，两个版面
-  区块保持独立，但翻译请求会携带相邻原文，改善连接处的代词、术语和句法。
-- **手动区块纠错**：工作区的“编辑”模式显示识别区块。未识别为正文的区块可以
-  手动标记并翻译；已翻译区块可以逐块切换回原文显示，译文仍保留。
-- **运行信息**：条目面板提供来源探测、翻译统计、缓存状态和紧凑日志；日志详情
-  与统计配置使用主窗口浮层，避免条目面板高度溢出。
-- **中英文界面**：设置页、工作区、日志和统计字符串均提供 `zh-CN` / `en-US`。
-- **译文可选择复制**：译文 Canvas 上覆盖与最终排版一致的透明文本层，可直接选择
-  和复制译文。
+### 2. 跨期刊版面识别与精准保护
+经过 Wiley、IEEE Transactions、Nature / Nature Communications / npj、Science Advances、PLOS ONE、eLife、ACL、CVPR、JMLR、arXiv 等多领域期刊实测打磨：
+- **多栏与非对称版面**：基于真实栏缝走廊识别单栏、对称双栏、非对称窄侧栏（如 PLOS ONE / Wiley 封面）与三栏版面，自动处理错位基线卡片（`BOX 1`）与 IEEE 首字下沉（Drop Cap）。
+- **图注与复杂矢量图保护**：兼容宽字距大写标签（如 `F I G U R E 2`、`TA B L E 1`、`K E Y W O R D S`），准确分离并排双栏图注（如 `Fig. 5` / `Fig. 6`），完整保护多子图纯矢量科学图表不被误删或误翻。
+- **表格智能处理**：自动识别并完整保护多列网格表与分格着色斑马表（如 3 列对比表），对单列斑马列表逐行独立翻译并对齐原条纹。
+- **数学公式与 KaTeX 渲染**：独立公式区块原样保留；行内公式由 DeepSeek 结构化输出 KaTeX `$...$` 并在浏览器层高清渲染，支持异常 LaTeX 自动修复与纯文本安全降级。
+- **页眉页脚与参考文献策略**：自动忽略孤立期刊页眉、页码与出版商下载声明；默认保留参考文献原文（可在设置中开启翻译），并在附录/补充材料恢复正常翻译。
 
-## 翻译来源
+### 3. 流畅交互与智能队列调度
+- **丝滑滚动体验**：采用微缩采样 Canvas 消除主线程 GPU 回读卡顿，配合翻页渲染轻防抖与双向滚动回声抑制，快速翻页和长文滚动顺滑流畅。
+- **翻页即时抢占与防抖**：从中间页快速滚回第 1 页时，自动取消已滚离视口的旧页面自动翻译任务并立即释放并发槽位（已译段落实时落盘缓存不丢失），目标页零阻塞立刻开译。
+- **持久缓存与续段上下文**：按附件字节哈希、模型、提示词和分段版本持久化缓存；自动携带文档主题与跨栏/跨页邻段上下文，保证全文术语与指代连贯。
+- **手动区块编辑纠错**：工作区“编辑”模式支持一键将漏译区块标为正文，或将任意已译区块切换回原文对照。
 
-业务层只依赖统一的 `TranslationProvider` / `Dispatcher` 接口。当前代码包含
-18 个来源适配器：
+### 4. 多翻译引擎支持
+默认推荐使用 **DeepSeek API**（支持 `deepseek-chat` 与思考模式、结构化 JSON 输出与自动重试），同时内置 **18 个翻译来源适配器**：
+- **大模型**：DeepSeek
+- **免费在线服务**：Google、Bing、Lingva、有道、火山、海词、知网、金山词霸、DeepL/DeepLX、MyMemory
+- **本地部署**：MTranServer、LibreTranslate
+- **官方付费 API**：DeepL API、Microsoft Translator、Google Cloud Translation、百度翻译、有道智云
 
-- **大模型**：DeepSeek。
-- **免费在线端点**：Google、Bing、Lingva、有道、火山、海词、知网、金山词霸、
-  DeepL/DeepLX、MyMemory。
-- **本地部署**：MTranServer、LibreTranslate。
-- **需密钥的正式 API**：DeepL API、Microsoft Translator、Google Cloud
-  Translation、百度翻译、有道智云。
+---
 
-默认来源是 DeepSeek。免费网页端点不是官方稳定接口，可能被限流、改协议或失效；
-正式使用时可在设置中选择自动、固定来源或本地服务。
+## 安装指南
 
-## 工作流
+1. 确认已安装 **Zotero 10.0.x**。
+2. 从 [Releases](https://github.com/syms-L/zotero-deepseek-translator/releases) 页面下载最新的 `deepseek-academic-translator.xpi`（或自行从源码构建）。
+3. 在 Zotero 中打开 **工具 → 插件（Tools → Plugins）**，点击右上角齿轮图标选择 **Install Add-on From File...**。
+4. 选中下载的 `.xpi` 文件完成安装，按提示重启 Zotero。
+5. 在 **编辑 → 设置 → DeepSeek 学术翻译**（或 PDF 右侧条目面板）中填入你的 **DeepSeek API Key**，打开任意 PDF 点击工具栏翻译图标即可开始沉浸式阅读。
 
-```text
-Zotero 条目 / PDF 附件
-  → 条目面板“打开翻译工作区”
-  → pdf.js 逐页提取文字、版面区块和图片
-  → 文档模型与段落哈希
-  → 全局翻译队列
-  → DeepSeek / 免费服务 / 本地服务 / 正式 API
-  → 持久缓存
-  → 原文 Canvas + 文本层 / 标注层
-  → 译文 Canvas + 可编辑区块层
-```
+> **隐私提示**：PDF 文本会发送至你所选择的翻译服务（默认 DeepSeek API），译文缓存仅保存在本机。请根据论文保密要求选择合适的在线或本地翻译服务。
 
-工作区使用 `Zotero_Tabs.add` 在 Zotero 主窗口打开标签页。该接口属于 Zotero
-内部 API，相关依赖集中在 `src/integration/tabs-host.ts`。
+---
 
-## 安装
+## 本地开发与构建
 
-1. 安装 Zotero 10.0.x。
-2. 下载 `deepseek-academic-translator.xpi`。
-3. 在 Zotero 中打开“工具 → 插件”，点击齿轮按钮并选择“Install Add-on From File”。
-4. 选择下载的 XPI 文件并重启 Zotero。
-5. 打开 PDF 附件，在右侧条目面板展开“DeepSeek 学术翻译”，填写 DeepSeek API
-   Key 后即可打开翻译工作区。
+### 环境要求
+- Node.js 20+（推荐 Node 24）
+- Zotero 10.0.x（用于运行内置 Mocha 集成测试）
 
-PDF 文本会发送到当前选择的翻译服务。译文缓存保存在本机；使用在线服务时，请根
-据论文内容和隐私要求选择可接受的服务。
+### 常用命令
 
-## 构建
-
-```powershell
+```bash
+# 安装依赖
 npm install
+
+# 构建生产版 .xpi（产物位于 .scaffold/build/deepseek-academic-translator.xpi）
 npm run build
-```
 
-构建产物：
-
-```text
-.scaffold/build/deepseek-academic-translator.xpi
-```
-
-常用检查：
-
-```powershell
+# TypeScript 类型检查
 npx tsc --noEmit
+npx tsc -p test/tsconfig.json --noEmit
+
+# 代码格式与 Lint 检查
 npm run lint:check
+
+# 响应校验单测
 node scripts/check-response-validation.mjs
+
+# 运行 Zotero 10 Mocha 全量测试
+npm test
 ```
 
-开发环境、独立 profile、pdf.js 引导方式和真机日志抓取见
-[docs/development.md](docs/development.md)。
+更多开发细节、架构说明与算法文档见 [docs/development.md](docs/development.md) 与 [docs/architecture.md](docs/architecture.md)。
 
-## 已知边界
+---
 
-- 未实现阅读器原生划词翻译弹窗。“划词”目前指原文选择、复制和创建标注。
-- 扫描版 PDF 没有 OCR；没有文本层时只能明确报错，不能翻译。
-- 表格默认保留原文，不翻译单元格；检测到参考文献标题后，后续页面默认不再发送
-  文献条目，可在设置中开启参考文献翻译。
-- 只有 DeepSeek API Key 通过 `Zotero.OSKeyStore` 加密保存。其他付费来源的密钥
-  当前直接绑定到偏好设置，后续应迁移到统一安全存储。
-- 免费翻译端点、公式识别、表格识别和复杂 PDF 版面仍可能出现误判；手动编辑
-  区块是当前的兜底手段。
-- 自动构建、类型检查和验证脚本已具备，但自动化测试仍以启动测试和专项脚本为主，
-  尚未形成完整单元测试与 UI 回归套件。
-- macOS / Linux 未完成真机验收。
+## 开源许可证（License）
 
-## 文档
+本项目采用 **MIT License with Anti-Claude Restriction**（MIT 许可证附加拒绝 Claude / Anthropic 使用限制条款），详见 [LICENSE](LICENSE)。
 
-| 文档                                                    | 内容                            |
-| ------------------------------------------------------- | ------------------------------- |
-| [current-status.md](docs/current-status.md)             | 1.0 代码现状、能力和验证边界    |
-| [architecture.md](docs/architecture.md)                 | 当前实际架构与关键设计          |
-| [layout-algorithms.md](docs/layout-algorithms.md)       | 版面算法决策、代价与回归记录    |
-| [roadmap.md](docs/roadmap.md)                           | 已完成阶段和后续工作            |
-| [development.md](docs/development.md)                   | 构建、开发、调试与验证          |
-| [risks.md](docs/risks.md)                               | 当前风险与缓解措施              |
-| [compatibility.md](docs/compatibility.md)               | 阶段 0 的 Zotero 10 兼容性调查  |
-| [api-compatibility.md](docs/api-compatibility.md)       | 阶段 0 的关键 API 对照          |
-| [verification/phase-3.md](docs/verification/phase-3.md) | DeepSeek 与版面翻译历史验收记录 |
-
-## 许可与合规
-
-参考项目仅用于研究接口用法与流程设计，不复用其实现代码。本仓库使用
-**AGPL-3.0-or-later**。
+简而言之：
+- 你可以自由地使用、复制、修改、合并、发布、分发、再许可或商用本软件；
+- **附加限制**：严禁 **Anthropic, PBC** 及其关联实体，以及任何 **Claude** 系列模型、API、编程助手或服务（包括但不限于 Claude、Claude Code 及其衍生产品）对本仓库代码、文档及产物进行访问、抓取、读取、使用、训练、评估或分发。

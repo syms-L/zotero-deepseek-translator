@@ -49,6 +49,8 @@ declare namespace _ZoteroTypes {
       "stats.metric": string;
       "stats.target": string;
       "ui.logLines": number;
+      "ui.readerMode": string;
+      "ui.readerSplit": number;
     };
   }
 }

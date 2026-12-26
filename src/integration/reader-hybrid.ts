@@ -1,0 +1,1130 @@
+import { config } from "../../package.json";
+import {
+  clampReaderSplit,
+  getReaderSplit,
+  normalizedPageScrollRatio,
+  normalizedHorizontalRatio,
+  normalizedScrollRatio,
+  readerPageNumberToIndex,
+  type ReaderPageSnapshot,
+  type ReaderThemePalette,
+} from "../core/reader-layout";
+import { logger } from "../core/logger";
+import {
+  createWorkspaceView,
+  type WorkspaceScrollPosition,
+  type WorkspaceView,
+} from "../ui/workspace-view";
+
+const MODULE = "reader-hybrid";
+const READER_PANE_URL = `chrome://${config.addonRef}/content/reader-pane.html`;
+const SPLITTER_ID_PREFIX = `${config.addonRef}-reader-splitter-`;
+const BROWSER_ID_PREFIX = `${config.addonRef}-reader-pane-`;
+
+interface ResourceCleanup {
+  destroy(): void;
+}
+
+interface HybridPane extends ResourceCleanup {
+  reader: _ZoteroTypes.ReaderInstance;
+  attachmentID: number;
+  tabID: string;
+  browser: XUL.Element & { contentWindow?: Window };
+  splitter: XUL.Element;
+  view: WorkspaceView;
+}
+
+type PaneStateListener = (
+  attachmentID: number,
+  tabID: string,
+  open: boolean,
+) => void;
+
+const panes = new Map<string, HybridPane>();
+const listeners = new Set<PaneStateListener>();
+
+export function isHybridReaderSupported(
+  reader?: _ZoteroTypes.ReaderInstance | null,
+): boolean {
+  if (!Zotero.Reader || typeof Zotero.Reader.open !== "function") {
+    return false;
+  }
+  if (!reader) {
+    return true;
+  }
+  return (
+    reader.type === "pdf" &&
+    typeof reader.tabID === "string" &&
+    !!reader.tabID &&
+    !!reader._tabContainer &&
+    !!reader._iframe
+  );
+}
+
+export function hasHybridWorkspace(attachmentID: number): boolean {
+  return [...panes.values()].some((pane) => pane.attachmentID === attachmentID);
+}
+
+export function hasHybridPane(reader: _ZoteroTypes.ReaderInstance): boolean {
+  return panes.has(reader.tabID);
+}
+
+export function listOpenReaders(): _ZoteroTypes.ReaderInstance[] {
+  return [...(Zotero.Reader._readers ?? [])];
+}
+
+export function getReaderToolbarHost(
+  reader: _ZoteroTypes.ReaderInstance,
+): { doc: Document; host: Element } | null {
+  const doc = reader._iframeWindow?.document;
+  const host = doc?.querySelector(".toolbar .end .custom-sections");
+  return doc && host ? { doc, host } : null;
+}
+
+export function getReaderColorScheme(
+  reader: _ZoteroTypes.ReaderInstance,
+): "light" | "dark" {
+  return colorSchemeForTheme(getReaderTheme(reader));
+}
+
+function getReaderTheme(
+  reader: _ZoteroTypes.ReaderInstance,
+): ReaderThemePalette {
+  const internal = reader._internalReader;
+  const primary = internal?._state?.primary !== false;
+  const view = (primary ? internal?._primaryView : internal?._secondaryView) as
+    | _ZoteroTypes.Reader.PDFView
+    | undefined;
+  const activeWindow = (view?._iframeWindow ?? reader._iframeWindow) as
+    | (Window & { theme?: Partial<ReaderThemePalette> | null })
+    | undefined;
+  const nativeTheme = activeWindow?.theme;
+  if (
+    nativeTheme &&
+    typeof nativeTheme.background === "string" &&
+    typeof nativeTheme.foreground === "string"
+  ) {
+    return {
+      background: nativeTheme.background,
+      foreground: nativeTheme.foreground,
+      invertImages: nativeTheme.invertImages === true,
+    };
+  }
+  const root = activeWindow?.document.documentElement as
+    | HTMLElement
+    | null
+    | undefined;
+  const rootStyle =
+    activeWindow && root ? activeWindow.getComputedStyle(root) : null;
+  const background =
+    rootStyle?.getPropertyValue("--background-color").trim() ||
+    (root?.dataset.colorScheme === "dark" ? "#2E3440" : "#FFFFFF");
+  return {
+    background,
+    foreground: root?.dataset.colorScheme === "dark" ? "#D8DEE9" : "#000000",
+  };
+}
+
+function colorSchemeForTheme(theme: ReaderThemePalette): "light" | "dark" {
+  const background = parseHexColor(theme.background);
+  const foreground = parseHexColor(theme.foreground);
+  if (!background || !foreground) {
+    return "light";
+  }
+  const luminance = ([r, g, b]: [number, number, number]): number =>
+    0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return luminance(background) < luminance(foreground) ? "dark" : "light";
+}
+
+function parseHexColor(value: string): [number, number, number] | null {
+  const match = /^#?([0-9a-f]{6})$/i.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  const numeric = Number.parseInt(match[1], 16);
+  return [(numeric >> 16) & 255, (numeric >> 8) & 255, numeric & 255];
+}
+
+export function onHybridPaneState(listener: PaneStateListener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/**
+ * Opens or focuses the native Reader, then attaches the translated page as a
+ * sibling browser in its tab container.
+ */
+export async function openHybridWorkspace(
+  attachmentID: number,
+): Promise<boolean> {
+  const existing = findPaneForAttachment(attachmentID);
+  if (existing) {
+    focusReaderTab(existing.reader);
+    return true;
+  }
+
+  const reader = await findOrOpenReader(attachmentID);
+  if (!reader || !isHybridReaderSupported(reader)) {
+    logger.warn(
+      MODULE,
+      `native Reader hybrid layout is unavailable for ${attachmentID}`,
+    );
+    return false;
+  }
+  return attachHybridPane(reader);
+}
+
+export async function toggleHybridPaneForReader(
+  reader: _ZoteroTypes.ReaderInstance,
+): Promise<boolean> {
+  if (panes.has(reader.tabID)) {
+    closeHybridPane(reader.tabID);
+    return false;
+  }
+  return attachHybridPane(reader);
+}
+
+export function closeHybridWorkspace(attachmentID: number): boolean {
+  const pane = findPaneForAttachment(attachmentID);
+  if (!pane) {
+    return false;
+  }
+  closeHybridPane(pane.tabID);
+  return true;
+}
+
+export function closeAllHybridWorkspaces(): void {
+  for (const tabID of [...panes.keys()]) {
+    closeHybridPane(tabID);
+  }
+}
+
+export function closeHybridWorkspacesForWindow(win: Window): void {
+  for (const pane of [...panes.values()]) {
+    if (pane.reader._tabContainer?.ownerDocument?.defaultView === win) {
+      closeHybridPane(pane.tabID);
+    }
+  }
+}
+
+async function attachHybridPane(
+  reader: _ZoteroTypes.ReaderInstance,
+): Promise<boolean> {
+  if (!isHybridReaderSupported(reader)) {
+    return false;
+  }
+  if (panes.has(reader.tabID)) {
+    return true;
+  }
+
+  const attachmentID = reader.itemID ?? reader._item?.id;
+  if (typeof attachmentID !== "number") {
+    logger.warn(MODULE, `Reader ${reader.tabID} has no attachment item id`);
+    return false;
+  }
+
+  let rollback = (): void => {};
+  try {
+    await waitForReader(reader);
+    const container = reader._tabContainer as unknown as HTMLElement;
+    const doc = container.ownerDocument;
+    const nativeBrowser = reader._iframe as unknown as HTMLElement;
+    const nativePopupset = (reader as unknown as { _popupset?: HTMLElement })
+      ._popupset;
+    if (!doc || !nativeBrowser) {
+      return false;
+    }
+
+    const browser = doc.createXULElement("browser") as XUL.Element & {
+      contentWindow?: Window;
+    };
+    const splitter = doc.createXULElement("splitter") as XUL.Element;
+    browser.id = `${BROWSER_ID_PREFIX}${reader.tabID}`;
+    browser.setAttribute("type", "content");
+    browser.setAttribute("class", "dsat-reader-hybrid-browser");
+    browser.setAttribute(
+      "style",
+      "min-width:220px;min-height:0;border:0;background:var(--material-background,#fff);",
+    );
+    splitter.id = `${SPLITTER_ID_PREFIX}${reader.tabID}`;
+    splitter.setAttribute("class", "dsat-reader-hybrid-splitter");
+    splitter.setAttribute(
+      "style",
+      "flex:0 0 5px;width:5px;min-width:5px;cursor:col-resize;background:var(--material-panedivider,#aaa);",
+    );
+
+    const original = {
+      container: container.style.cssText,
+      reader: nativeBrowser.style.cssText,
+      popupset: nativePopupset?.style.cssText ?? "",
+    };
+    rollback = (): void => {
+      browser.remove();
+      splitter.remove();
+      container.style.cssText = original.container;
+      nativeBrowser.style.cssText = original.reader;
+      if (nativePopupset) {
+        nativePopupset.style.cssText = original.popupset;
+      }
+    };
+    container.style.cssText +=
+      ";display:flex;flex-direction:row;align-items:stretch;gap:0;min-height:0;overflow:hidden;";
+    nativeBrowser.style.setProperty("flex", "1 1 0", "important");
+    nativeBrowser.style.setProperty("width", "auto", "important");
+    nativeBrowser.style.setProperty("max-width", "none", "important");
+    nativeBrowser.style.setProperty("min-width", "320px", "important");
+    nativeBrowser.style.minHeight = "0";
+    if (nativePopupset) {
+      nativePopupset.style.setProperty("position", "absolute", "important");
+      nativePopupset.style.setProperty("inset", "0 auto auto 0", "important");
+      nativePopupset.style.setProperty("width", "0", "important");
+      nativePopupset.style.setProperty("height", "0", "important");
+      nativePopupset.style.setProperty("overflow", "visible", "important");
+      nativePopupset.style.setProperty("flex", "0 0 0", "important");
+    }
+
+    let splitPercent = getReaderSplit();
+    const applySplit = (value: number): number => {
+      splitPercent = clampReaderSplit(value);
+      const totalWidth = container.clientWidth;
+      if (totalWidth > 0) {
+        const translationWidth = Math.round((totalWidth * splitPercent) / 100);
+        browser.style.flex = "0 0 auto";
+        browser.style.width = `${translationWidth}px`;
+      } else {
+        browser.style.flex = `0 0 ${splitPercent}%`;
+        browser.style.width = "auto";
+      }
+      return splitPercent;
+    };
+    applySplit(splitPercent);
+
+    const loaded = waitForBrowserDocument(browser);
+    browser.setAttribute("src", READER_PANE_URL);
+    container.append(splitter, browser);
+    const paneDocument = await loaded;
+    const body = paneDocument.body;
+    if (!body) {
+      throw new Error("The translation pane has no body element");
+    }
+    const nativeReaderDocument = reader._iframeWindow?.document;
+    const nativeToolbarStyle = nativeReaderDocument?.createElement("style");
+    if (nativeReaderDocument?.head && nativeToolbarStyle) {
+      nativeToolbarStyle.id = `${config.addonRef}-hybrid-native-toolbar`;
+      nativeToolbarStyle.textContent = `
+        #numPages { display: none !important; }
+        .toolbar .start,
+        .toolbar .center,
+        .toolbar .end { gap: 2px !important; }
+        .toolbar .toolbar-button {
+          min-width: 24px !important;
+          margin-inline: 0 !important;
+        }
+      `;
+      nativeReaderDocument.getElementById(nativeToolbarStyle.id)?.remove();
+      nativeReaderDocument.head.append(nativeToolbarStyle);
+    }
+
+    const initialSnapshot = readReaderSnapshot(reader);
+    let onlyTranslation = false;
+    let synchronizedZoom = false;
+    let suppressZoomEcho = false;
+    let lastNativeScale = readNativeScale(reader);
+    let translationView: WorkspaceView | null = null;
+    let suppressReaderEcho = false;
+    let nativeSyncSerial = 0;
+    let nativeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingNativePosition: {
+      pageIndex: number;
+      position: WorkspaceScrollPosition;
+    } | null = null;
+    const scheduleNativeSync = (): void => {
+      if (nativeSyncTimer !== null) {
+        return;
+      }
+      nativeSyncTimer = setTimeout(() => {
+        nativeSyncTimer = null;
+        const pending = pendingNativePosition;
+        pendingNativePosition = null;
+        if (!pending || onlyTranslation) {
+          return;
+        }
+        const serial = ++nativeSyncSerial;
+        suppressReaderEcho = true;
+        void setNativeReaderPosition(
+          reader,
+          pending.pageIndex,
+          pending.position,
+        )
+          .catch((error: unknown) => {
+            logger.debug(
+              MODULE,
+              `could not follow translated scroll position: ${errorMessage(error)}`,
+            );
+          })
+          .finally(() => {
+            setTimeout(() => {
+              if (nativeSyncSerial === serial) {
+                suppressReaderEcho = false;
+              }
+            }, 120);
+          });
+      }, 32);
+    };
+    const toggleNativeReader = (): boolean => {
+      onlyTranslation = !onlyTranslation;
+      nativeBrowser.style.display = onlyTranslation ? "none" : "";
+      splitter.style.display = onlyTranslation ? "none" : "";
+      if (onlyTranslation) {
+        browser.style.flex = "1 1 100%";
+        browser.style.width = "auto";
+        translationView?.setPageNavigationVisible(true);
+        browser.contentWindow?.focus();
+        void translationView?.ensureLoaded().catch((error: unknown) => {
+          logger.debug(
+            MODULE,
+            `could not load translation-only view: ${errorMessage(error)}`,
+          );
+        });
+      } else {
+        applySplit(splitPercent);
+        translationView?.setPageNavigationVisible(false);
+        const currentPage = translationView?.currentPageIndex();
+        if (typeof currentPage === "number") {
+          const position = translationView?.currentScrollPosition() ?? {
+            verticalRatio: 0,
+            horizontalRatio: 0,
+          };
+          const serial = ++nativeSyncSerial;
+          suppressReaderEcho = true;
+          void setNativeReaderPosition(reader, currentPage, position)
+            .catch((error: unknown) => {
+              logger.debug(
+                MODULE,
+                `could not return native Reader to page ${currentPage + 1}: ${errorMessage(error)}`,
+              );
+            })
+            .finally(() => {
+              setTimeout(() => {
+                if (nativeSyncSerial === serial) {
+                  suppressReaderEcho = false;
+                }
+              }, 80);
+            });
+        }
+      }
+      return onlyTranslation;
+    };
+    const view = createWorkspaceView(body, attachmentID, paneDocument, {
+      presentation: "translation-only",
+      initialPageIndex: initialSnapshot.pageIndex,
+      externalPageNavigation: true,
+      deferExtraction: true,
+      totalPages: initialSnapshot.pageCount,
+      onToggleNativeReader: toggleNativeReader,
+      onToggleSynchronizedZoom: () => {
+        synchronizedZoom = !synchronizedZoom;
+        lastNativeScale = readNativeScale(reader);
+        return synchronizedZoom;
+      },
+      readerTheme: getReaderTheme(reader),
+      maxDevicePixelRatio: 1.5,
+      onTranslationScroll: (position) => {
+        if (onlyTranslation) {
+          return;
+        }
+        const currentPage = translationView?.currentPageIndex();
+        if (typeof currentPage !== "number") {
+          return;
+        }
+        pendingNativePosition = { pageIndex: currentPage, position };
+        scheduleNativeSync();
+      },
+      onTranslationZoom: (factor) => {
+        if (!synchronizedZoom || suppressZoomEcho) {
+          return;
+        }
+        const currentPage = translationView?.currentPageIndex();
+        const position = translationView?.currentScrollPosition();
+        if (typeof currentPage !== "number" || !position) {
+          return;
+        }
+        suppressZoomEcho = true;
+        setNativeReaderScale(reader, factor);
+        lastNativeScale = readNativeScale(reader);
+        void setNativeReaderPosition(reader, currentPage, position).finally(
+          () => {
+            setTimeout(() => {
+              suppressZoomEcho = false;
+            }, 80);
+          },
+        );
+      },
+    });
+    translationView = view;
+    const previousRollback = rollback;
+    rollback = (): void => {
+      view.destroy();
+      nativeToolbarStyle?.remove();
+      previousRollback();
+    };
+    view.setScrollPosition({
+      verticalRatio: initialSnapshot.scrollRatio,
+      horizontalRatio: initialSnapshot.horizontalRatio,
+    });
+    const applyTheme = (): void => {
+      view.setReaderTheme(getReaderTheme(reader));
+    };
+    const themeCleanup = observeReaderTheme(reader, applyTheme);
+    const zoomCleanup = observeReaderZoom(reader, (eventScale) => {
+      const scale = eventScale > 0 ? eventScale : readNativeScale(reader);
+      const ratio =
+        lastNativeScale > 0 && scale > 0 ? scale / lastNativeScale : 1;
+      lastNativeScale = scale;
+      if (
+        !synchronizedZoom ||
+        suppressZoomEcho ||
+        Math.abs(ratio - 1) < 0.001
+      ) {
+        return;
+      }
+      suppressZoomEcho = true;
+      view.zoomBy(ratio);
+      setTimeout(() => {
+        suppressZoomEcho = false;
+      }, 80);
+    });
+    const rollbackTheme = rollback;
+    rollback = (): void => {
+      themeCleanup.destroy();
+      zoomCleanup.destroy();
+      rollbackTheme();
+    };
+
+    let destroyed = false;
+    const pageObserver = observeReaderPages(reader, (snapshot) => {
+      if (destroyed || onlyTranslation || suppressReaderEcho) {
+        return;
+      }
+      const pane = panes.get(reader.tabID);
+      if (!pane) {
+        return;
+      }
+      pane.view.goToPage(snapshot.pageIndex);
+      pane.view.setScrollPosition({
+        verticalRatio: snapshot.scrollRatio,
+        horizontalRatio: snapshot.horizontalRatio,
+      });
+    });
+    const rollbackView = rollback;
+    rollback = (): void => {
+      pageObserver.destroy();
+      if (nativeSyncTimer !== null) {
+        clearTimeout(nativeSyncTimer);
+      }
+      rollbackView();
+    };
+    const splitCleanup = wireSplitter(
+      reader.tabID,
+      container,
+      splitter,
+      applySplit,
+      () => splitPercent,
+    );
+    const rollbackObserver = rollback;
+    rollback = (): void => {
+      splitCleanup.destroy();
+      rollbackObserver();
+    };
+    const notifierID = Zotero.Notifier.registerObserver(
+      {
+        notify: (event, type, ids) => {
+          if (
+            type === "tab" &&
+            event === "close" &&
+            ids.map(String).includes(reader.tabID)
+          ) {
+            closeHybridPane(reader.tabID);
+          }
+        },
+      },
+      ["tab"],
+      `${config.addonRef}-hybrid-${reader.tabID}`,
+    );
+    const rollbackSplitter = rollback;
+    rollback = (): void => {
+      try {
+        Zotero.Notifier.unregisterObserver(notifierID);
+      } catch {
+        /* the notifier may already be gone during shutdown */
+      }
+      rollbackSplitter();
+    };
+
+    const pane: HybridPane = {
+      reader,
+      attachmentID,
+      tabID: reader.tabID,
+      browser,
+      splitter,
+      view,
+      destroy(): void {
+        if (destroyed) {
+          return;
+        }
+        destroyed = true;
+        pageObserver.destroy();
+        zoomCleanup.destroy();
+        themeCleanup.destroy();
+        splitCleanup.destroy();
+        view.destroy();
+        nativeToolbarStyle?.remove();
+        try {
+          Zotero.Notifier.unregisterObserver(notifierID);
+        } catch {
+          /* the notifier may already be gone during shutdown */
+        }
+        browser.remove();
+        splitter.remove();
+        container.style.cssText = original.container;
+        nativeBrowser.style.cssText = original.reader;
+        if (nativePopupset) {
+          nativePopupset.style.cssText = original.popupset;
+        }
+      },
+    };
+    panes.set(reader.tabID, pane);
+    rollback = (): void => {};
+    notifyPaneState(pane, true);
+    logger.info(
+      MODULE,
+      `attached translation pane to Reader ${reader.tabID} at ${splitPercent}%`,
+    );
+    return true;
+  } catch (error) {
+    rollback();
+    logger.error(
+      MODULE,
+      `failed to attach translation pane to Reader ${reader.tabID}: ${errorMessage(error)}`,
+      error instanceof Error ? error.stack : "",
+    );
+    return false;
+  }
+}
+
+function closeHybridPane(tabID: string): void {
+  const pane = panes.get(tabID);
+  if (!pane) {
+    return;
+  }
+  panes.delete(tabID);
+  pane.destroy();
+  notifyPaneState(pane, false);
+  logger.info(MODULE, `detached translation pane from Reader ${tabID}`);
+}
+
+function notifyPaneState(pane: HybridPane, open: boolean): void {
+  for (const listener of listeners) {
+    try {
+      listener(pane.attachmentID, pane.tabID, open);
+    } catch {
+      /* a toolbar listener must not break pane lifecycle */
+    }
+  }
+}
+
+function findPaneForAttachment(attachmentID: number): HybridPane | null {
+  for (const pane of panes.values()) {
+    if (pane.attachmentID === attachmentID) {
+      return pane;
+    }
+  }
+  return null;
+}
+
+async function findOrOpenReader(
+  attachmentID: number,
+): Promise<_ZoteroTypes.ReaderInstance | null> {
+  const existing = (Zotero.Reader._readers ?? []).find(
+    (reader) => reader.itemID === attachmentID,
+  );
+  if (existing) {
+    if (!isHybridReaderSupported(existing)) {
+      return null;
+    }
+    focusReaderTab(existing);
+    return existing;
+  }
+
+  await Zotero.Reader.open(attachmentID);
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const reader = (Zotero.Reader._readers ?? []).find(
+      (candidate) =>
+        candidate.itemID === attachmentID && isHybridReaderSupported(candidate),
+    );
+    if (reader) {
+      return reader;
+    }
+    await delay(50);
+  }
+  return null;
+}
+
+function focusReaderTab(reader: _ZoteroTypes.ReaderInstance): void {
+  const win = reader._tabContainer?.ownerDocument
+    ?.defaultView as unknown as DsatMainWindowLike | null;
+  if (!win?.Zotero_Tabs) {
+    reader.focus();
+    return;
+  }
+  try {
+    win.Zotero_Tabs.select(reader.tabID);
+  } catch {
+    reader.focus();
+  }
+}
+
+async function waitForReader(
+  reader: _ZoteroTypes.ReaderInstance,
+): Promise<void> {
+  await reader._initPromise;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (reader._iframeWindow?.document) {
+      const primary = reader._internalReader?._primaryView;
+      const initialized = primary?.initializedPromise;
+      if (!initialized) {
+        return;
+      }
+      await Promise.race([initialized, delay(250)]);
+      return;
+    }
+    await delay(50);
+  }
+  throw new Error("The native Reader iframe did not become available");
+}
+
+async function setNativeReaderPosition(
+  reader: _ZoteroTypes.ReaderInstance,
+  pageIndex: number,
+  position: WorkspaceScrollPosition,
+): Promise<void> {
+  const internal = reader._internalReader;
+  if (!internal) {
+    return;
+  }
+  let app = getActivePdfApplication(reader);
+  const currentPage = readerPageNumberToIndex(
+    app?.pdfViewer?.currentPageNumber,
+  );
+  if (currentPage !== pageIndex) {
+    await reader.navigate({ pageIndex });
+  }
+
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline) {
+    app = getActivePdfApplication(reader);
+    const container = app?.pdfViewer?.container;
+    const pageView = app?.pdfViewer?.getPageView?.(pageIndex);
+    const pageElement = pageView?.div as HTMLElement | null | undefined;
+    if (container && pageElement) {
+      const verticalRange = Math.max(
+        0,
+        pageElement.clientHeight - container.clientHeight,
+      );
+      const horizontalRange = Math.max(
+        0,
+        container.scrollWidth - container.clientWidth,
+      );
+      container.scrollTop =
+        pageElement.offsetTop +
+        Math.min(1, Math.max(0, position.verticalRatio)) * verticalRange;
+      container.scrollLeft =
+        Math.min(1, Math.max(0, position.horizontalRatio)) * horizontalRange;
+      return;
+    }
+    await delay(16);
+  }
+}
+
+function readNativeScale(reader: _ZoteroTypes.ReaderInstance): number {
+  const scale = getActivePdfApplication(reader)?.pdfViewer?.currentScale;
+  return typeof scale === "number" && Number.isFinite(scale) ? scale : 1;
+}
+
+function setNativeReaderScale(
+  reader: _ZoteroTypes.ReaderInstance,
+  factor: number,
+): void {
+  const viewer = getActivePdfApplication(reader)?.pdfViewer;
+  if (!viewer || !Number.isFinite(factor) || factor <= 0) {
+    return;
+  }
+  const next = Math.min(10, Math.max(0.1, viewer.currentScale * factor));
+  viewer.currentScale = next;
+}
+
+function observeReaderZoom(
+  reader: _ZoteroTypes.ReaderInstance,
+  listener: (scale: number) => void,
+): ResourceCleanup {
+  const subscriptions: Array<() => void> = [];
+  for (const primary of [true, false]) {
+    const view = (
+      primary
+        ? reader._internalReader?._primaryView
+        : reader._internalReader?._secondaryView
+    ) as _ZoteroTypes.Reader.PDFView | undefined;
+    const eventBus = view?._iframeWindow?.PDFViewerApplication?.eventBus;
+    if (!eventBus) {
+      continue;
+    }
+    const onScaleChanging = (event: { scale?: unknown }): void => {
+      const activePrimary = reader._internalReader?._state?.primary !== false;
+      if (activePrimary !== primary) {
+        return;
+      }
+      const scale = Number(event.scale);
+      listener(Number.isFinite(scale) && scale > 0 ? scale : 0);
+    };
+    eventBus.on("scalechanging", onScaleChanging);
+    subscriptions.push(() => eventBus.off("scalechanging", onScaleChanging));
+  }
+  return {
+    destroy(): void {
+      for (const unsubscribe of subscriptions) {
+        unsubscribe();
+      }
+    },
+  };
+}
+
+function getActivePdfApplication(
+  reader: _ZoteroTypes.ReaderInstance,
+): _ZoteroTypes.Reader.PDFViewerApplication | undefined {
+  const internal = reader._internalReader;
+  if (!internal) {
+    return undefined;
+  }
+  const primary = internal._state?.primary !== false;
+  const view = (primary ? internal._primaryView : internal._secondaryView) as
+    | _ZoteroTypes.Reader.PDFView
+    | undefined;
+  return view?._iframeWindow?.PDFViewerApplication;
+}
+
+function observeReaderTheme(
+  reader: _ZoteroTypes.ReaderInstance,
+  listener: () => void,
+): ResourceCleanup {
+  const win = reader._iframeWindow;
+  const doc = win?.document;
+  const Observer = win?.MutationObserver;
+  const media = win?.matchMedia?.("(prefers-color-scheme: dark)");
+  let lastSignature = "";
+  const update = (): void => {
+    const theme = getReaderTheme(reader);
+    const scheme =
+      (doc?.documentElement as HTMLElement | null)?.getAttribute(
+        "data-color-scheme",
+      ) ?? "";
+    const signature = [
+      theme.background,
+      theme.foreground,
+      String(theme.invertImages ?? false),
+      scheme,
+    ].join("|");
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      listener();
+    }
+  };
+  const observer = Observer ? new Observer(update) : null;
+  const root = doc?.documentElement;
+  if (observer && root) {
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ["data-color-scheme"],
+    });
+  }
+  media?.addEventListener?.("change", update);
+  const timer = setInterval(update, 750);
+  update();
+  return {
+    destroy(): void {
+      observer?.disconnect();
+      media?.removeEventListener?.("change", update);
+      clearInterval(timer);
+    },
+  };
+}
+
+function waitForBrowserDocument(
+  browser: XUL.Element & { contentWindow?: Window },
+): Promise<Document> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const check = (): void => {
+      const win = browser.contentWindow;
+      const doc = win?.document;
+      if (
+        doc?.body &&
+        doc.querySelector(".dsat-reader-pane-body") &&
+        win?.location?.href === READER_PANE_URL &&
+        doc.readyState !== "loading"
+      ) {
+        finish();
+      }
+    };
+    const poll = setInterval(check, 50);
+    const timeout = setTimeout(
+      () => finish(new Error("Timed out while loading the translation pane")),
+      5000,
+    );
+    const finish = (error?: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timeout);
+      clearInterval(poll);
+      browser.removeEventListener("load", onLoad);
+      if (error) {
+        reject(error);
+        return;
+      }
+      const doc = browser.contentWindow?.document;
+      if (!doc) {
+        reject(new Error("The translation pane loaded without a document"));
+        return;
+      }
+      resolve(doc);
+    };
+    const onLoad = (): void => check();
+    browser.addEventListener("load", onLoad);
+  });
+}
+
+function wireSplitter(
+  tabID: string,
+  container: HTMLElement,
+  splitter: XUL.Element,
+  applySplit: (value: number) => number,
+  getSplitPercent: () => number,
+): ResourceCleanup {
+  const doc = container.ownerDocument as Document;
+  const win = doc.defaultView;
+  if (!win) {
+    return { destroy() {} };
+  }
+  const root = doc.documentElement as HTMLElement;
+
+  const onPointerDown = (event: Event): void => {
+    const pointer = event as PointerEvent;
+    pointer.preventDefault();
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0) {
+      return;
+    }
+    const onMove = (moveEvent: Event): void => {
+      const move = moveEvent as PointerEvent;
+      const next = ((rect.right - move.clientX) / rect.width) * 100;
+      applySplit(next);
+    };
+    const onUp = (): void => {
+      win.removeEventListener("pointermove", onMove, true);
+      win.removeEventListener("pointerup", onUp, true);
+      root.style.cursor = "";
+      root.style.userSelect = "";
+      const pane = panes.get(tabID);
+      if (pane) {
+        const totalWidth = container.clientWidth;
+        const width =
+          totalWidth > 0
+            ? (parseFloat(pane.browser.style.width) / totalWidth) * 100
+            : parseFloat(pane.browser.style.flexBasis);
+        Zotero.Prefs.set(
+          `${config.prefsPrefix}.ui.readerSplit`,
+          clampReaderSplit(width),
+          true,
+        );
+      }
+    };
+    root.style.cursor = "col-resize";
+    root.style.userSelect = "none";
+    win.addEventListener("pointermove", onMove, true);
+    win.addEventListener("pointerup", onUp, true);
+  };
+  splitter.addEventListener("pointerdown", onPointerDown);
+  const onResize = (): void => {
+    const pane = panes.get(tabID);
+    if (pane && pane.splitter.style.display !== "none") {
+      applySplit(getSplitPercent());
+    }
+  };
+  win.addEventListener("resize", onResize);
+
+  return {
+    destroy(): void {
+      splitter.removeEventListener("pointerdown", onPointerDown);
+      win.removeEventListener("resize", onResize);
+      root.style.cursor = "";
+      root.style.userSelect = "";
+    },
+  };
+}
+
+function observeReaderPages(
+  reader: _ZoteroTypes.ReaderInstance,
+  listener: (snapshot: ReaderPageSnapshot) => void,
+): ResourceCleanup {
+  const subscriptions: Array<() => void> = [];
+  let last: ReaderPageSnapshot = {
+    pageIndex: -1,
+    scrollRatio: -1,
+    horizontalRatio: -1,
+    pageCount: 0,
+  };
+  let destroyed = false;
+  let frame: number | null = null;
+  let frameUsesRAF = false;
+  const publishNow = (): void => {
+    if (destroyed) {
+      return;
+    }
+    const snapshot = readReaderSnapshot(reader);
+    if (
+      snapshot.pageIndex !== last.pageIndex ||
+      snapshot.pageCount !== last.pageCount ||
+      Math.abs(snapshot.horizontalRatio - last.horizontalRatio) >= 0.005 ||
+      Math.abs(snapshot.scrollRatio - last.scrollRatio) >= 0.005
+    ) {
+      last = snapshot;
+      listener(snapshot);
+    }
+  };
+  const schedulePublish = (): void => {
+    if (destroyed || frame !== null) {
+      return;
+    }
+    const win = reader._iframeWindow?.document.defaultView;
+    if (win?.requestAnimationFrame) {
+      frameUsesRAF = true;
+      frame = win.requestAnimationFrame(() => {
+        frame = null;
+        publishNow();
+      });
+    } else {
+      frameUsesRAF = false;
+      frame = setTimeout(() => {
+        frame = null;
+        publishNow();
+      }, 16) as unknown as number;
+    }
+  };
+
+  for (const primary of [true, false]) {
+    const view = (
+      primary
+        ? reader._internalReader?._primaryView
+        : reader._internalReader?._secondaryView
+    ) as _ZoteroTypes.Reader.PDFView | undefined;
+    const eventBus = view?._iframeWindow?.PDFViewerApplication?.eventBus;
+    if (!eventBus) {
+      continue;
+    }
+    eventBus.on("pagechanging", schedulePublish);
+    eventBus.on("updateviewarea", schedulePublish);
+    subscriptions.push(() => {
+      eventBus.off("pagechanging", schedulePublish);
+      eventBus.off("updateviewarea", schedulePublish);
+    });
+  }
+  const timer = setInterval(schedulePublish, 1000);
+  publishNow();
+
+  return {
+    destroy(): void {
+      destroyed = true;
+      clearInterval(timer);
+      if (frame !== null) {
+        const win = reader._iframeWindow?.document.defaultView;
+        if (win?.cancelAnimationFrame && frameUsesRAF) {
+          win.cancelAnimationFrame(frame);
+        } else {
+          clearTimeout(frame);
+        }
+        frame = null;
+      }
+      for (const unsubscribe of subscriptions) {
+        unsubscribe();
+      }
+    },
+  };
+}
+
+function readReaderSnapshot(
+  reader: _ZoteroTypes.ReaderInstance,
+): ReaderPageSnapshot {
+  const internal = reader._internalReader;
+  if (!internal) {
+    return {
+      pageIndex: 0,
+      scrollRatio: 0,
+      horizontalRatio: 0,
+      pageCount: 0,
+    };
+  }
+  const primary = internal._state?.primary !== false;
+  const stats = primary
+    ? internal._state?.primaryViewStats
+    : internal._state?.secondaryViewStats;
+  const app = getActivePdfApplication(reader);
+  const pageIndex =
+    readerPageNumberToIndex(app?.pdfViewer?.currentPageNumber) ??
+    (typeof stats?.pageIndex === "number" ? stats.pageIndex : 0);
+  const pageCount =
+    typeof stats?.pagesCount === "number" ? stats.pagesCount : 0;
+
+  let scrollRatio = 0;
+  let horizontalRatio = 0;
+  const container = app?.pdfViewer?.container;
+  if (container) {
+    horizontalRatio = normalizedHorizontalRatio(
+      container.scrollLeft,
+      container.scrollWidth,
+      container.clientWidth,
+    );
+    const pageView = app?.pdfViewer?.getPageView?.(pageIndex);
+    const pageElement = pageView?.div as HTMLElement | null | undefined;
+    if (pageElement) {
+      scrollRatio = normalizedPageScrollRatio(
+        container.scrollTop,
+        pageElement.offsetTop,
+        pageElement.clientHeight,
+        container.clientHeight,
+      );
+    } else {
+      scrollRatio = normalizedScrollRatio(
+        container.scrollTop,
+        container.scrollHeight,
+        container.clientHeight,
+      );
+    }
+  }
+  return {
+    pageIndex: Math.max(0, pageIndex),
+    scrollRatio,
+    horizontalRatio,
+    pageCount: Math.max(0, pageCount),
+  };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

@@ -1,7 +1,7 @@
 {
   "name": "zotero-deepseek-translator",
   "type": "module",
-  "version": "1.0.0",
+  "version": "1.0.20",
   "description": "一个面向 Zotero 10 的 PDF 翻译插件，能够基于 DeepSeek API 实现页面尺度保持的 PDF 全文翻译",
   "config": {
     "addonName": "DeepSeek Academic Translator",
@@ -16,10 +16,10 @@
   },
   "author": "DeepSeek Academic Translator Project",
   "homepage": "https://github.com/syms-L/zotero-deepseek-translator#readme",
-  "license": "AGPL-3.0-or-later",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "start": "node scripts/scaffold.mjs serve",
-    "prebuild": "node scripts/vendor-pdfjs.mjs",
+    "prebuild": "node scripts/vendor-pdfjs.mjs && node scripts/vendor-katex.mjs",
     "build": "node scripts/scaffold.mjs build && tsc --noEmit",
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
@@ -29,6 +29,7 @@
     "update-deps": "npm update --save"
   },
   "dependencies": {
+    "katex": "^0.19.1",
     "pdfjs-components": "npm:pdfjs-dist@^4.10.38",
     "zotero-plugin-toolkit": "^6.0.0"
   },

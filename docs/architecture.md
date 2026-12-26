@@ -1,6 +1,6 @@
 # 技术架构（1.0）
 
-更新日期：**2026-10-23**
+更新日期：**2026-10-27**
 
 目标运行时：**Zotero 10.0.6**，Firefox 140 内核，Windows x64 为当前主要验证平台。
 
@@ -23,12 +23,14 @@ Zotero 主窗口
 │   ├── 常规 / DeepSeek API
 │   ├── 翻译来源与端点
 │   └── 预翻译 / 缓存 / 日志 / 统计维护
-└── 工作区标签页 Zotero_Tabs
+├── 原生 Reader 混合模式（默认）
+│   ├── Reader browser（左）
+│   │   └── Zotero 原生 PDF 交互与标注
+│   └── translation browser（右）
+│       └── 当前页译文 Canvas / 编辑层
+└── 经典工作区标签页 Zotero_Tabs（回退）
     ├── 原文 Canvas
-    │   ├── 可选择文本层
-    │   └── Zotero 标注层
     └── 译文 Canvas
-        └── 区块编辑层
 ```
 
 构建入口为 `src/index.ts`，由 esbuild 打包为单个
@@ -58,7 +60,7 @@ XPI 的静态资源。
 1. 初始化本地化。
 2. 输出运行时能力报告。
 3. 注册设置面板和条目面板。
-4. 初始化工作区宿主。
+4. 初始化工作区宿主和 Reader 事件监听。
 5. 为主窗口注入主窗口 FTL 和插件样式。
 6. 在开发构建中运行可选验证脚本。
 
@@ -254,6 +256,32 @@ deepseek-translator/
 
 ## 10. 工作区 UI
 
+### 10.0 原生 Reader 混合模式
+
+- `ui.readerMode` 默认是 `hybrid`。插件通过 `Zotero.Reader` 打开或复用原生
+  PDF Reader，并在其标签容器内追加一个译文 browser 和分隔条。
+- 原生 Reader 保持自己的原文页面、选择、搜索、目录、链接、高亮、下划线和笔记
+  功能；插件不覆盖其指针交互层。
+- 右栏复用经典工作区的“仅译文”投影，只显示当前页，并跟随原生 Reader 的页索引
+  和页内纵横滚动比例。用户滚动译文右栏时也会把页码、纵向位置和横向位置回写
+  原生 Reader；程序化滚动使用双轴回声保护，避免两栏互相拉扯。
+- 混合模式首次打开时不会预读整篇 PDF；点击“翻译本页”或“仅译文”后才提取文本，
+  避免插件 pdf.js 的整篇提取长期占用主线程。
+- 右栏工具栏的“仅译文”会隐藏原生 Reader 并将译文扩展到全宽，同时启用译文栏
+  自身翻页；切回“原文对照”时把当前页同步回原生 Reader。
+- 译文不再维护独立主题配置；每次读取原生 PDF view 当前实际使用的
+  `theme.background`、`theme.foreground` 和 `invertImages`，主题、自定义配色与
+  系统深浅色切换都会同步到译文 Canvas、富文本块和页面底色。
+- 译文顶栏使用单行图标工具栏，不再出现横向滚动条；翻译和自动翻译分别使用
+  “译”“AUTO”字形图标，自适应使用框内双向箭头，同步缩放使用双向循环箭头与
+  加号。所有按钮均提供悬停说明，编辑、仅译文、自动翻译和同步缩放会切换按下强调色。
+- 同步缩放在开启后把译文栏的缩放倍率传给原生 PDF view，也会反向应用原生 Reader
+  的缩放变化，并在缩放后重新对齐当前页与纵横滚动位置。
+- 原生 Reader 工具栏提供鲸鱼图标按钮。容器适配失败时自动打开经典工作区。
+- Reader 标签容器中的 `_popupset` 被移出 Flex 布局流，避免拖动分隔线时它占据
+  一段宽度并在两栏之间留下黑条；原生 browser 用 `flex-grow` 填满剩余空间。
+- 经典双栏仍可通过设置页或 `ui.readerMode = "classic"` 使用。
+
 ### 10.1 原文页
 
 - Canvas 绘制真实 PDF 页面。
@@ -320,17 +348,21 @@ deepseek-translator/
 ## 13. 关键兼容性约束
 
 1. `Zotero_Tabs.add` 是主窗口内部 API，必须隔离在 `tabs-host.ts`。
-2. 自定义 tab type 不能含 `-`，否则 Zotero 会按第一段解析 hook 名。
-3. 含工作区 tab 的会话恢复需要最小 `restoreState` hook，当前策略是不恢复该 tab。
-4. pdf.js 使用 fake worker 和内置字形路径渲染；不能假定特权沙箱有普通 Worker URL。
-5. 主窗口没有可靠的 `ResizeObserver` 使用前提，工作区监听 window resize。
-6. 样式表加载失败时，结构性布局使用 inline 样式保留左右双栏。
-7. `Zotero.HTTP.request` 必须作为对象方法调用，不能先解构为自由函数。
+2. 原生 Reader 的 `_tabContainer`、`_internalReader` 和 PDF event bus 是内部 API，
+   只能从 `reader-hybrid.ts` 访问；UI 和领域层不得直接依赖。
+3. 自定义 tab type 不能含 `-`，否则 Zotero 会按第一段解析 hook 名。
+4. 含工作区 tab 的会话恢复需要最小 `restoreState` hook，当前策略是不恢复该 tab。
+5. pdf.js 使用 fake worker 和内置字形路径渲染；不能假定特权沙箱有普通 Worker URL。
+6. 主窗口没有可靠的 `ResizeObserver` 使用前提，工作区监听 window resize。
+7. 样式表加载失败时，结构性布局使用 inline 样式保留左右双栏。
+8. `Zotero.HTTP.request` 必须作为对象方法调用，不能先解构为自由函数。
+9. 混合模式限制 Canvas DPR、跳过未翻译页的额外 render，并使用动画帧合并原生
+   Reader 的滚动事件；修改这些路径前应重新做长文档交互性能验证。
 
 ## 14. 当前架构边界
 
 - 没有 OCR，扫描版 PDF 无法形成文字层。
 - 表格内容不翻译。
-- 原生阅读器划词翻译尚未接入。
+- 混合模式的 Reader 容器适配锁定 Zotero `10.0.*`，更高版本需重新核验内部结构。
 - 付费来源凭据尚未统一进入安全存储。
 - 跨平台和复杂 PDF 版面仍需更大回归矩阵。

@@ -1,17 +1,24 @@
 import { createDispatcher, type Dispatcher } from "../adapters/dispatcher";
+import { parseRichTranslationResponse } from "../adapters/response-validation";
 import { Cancellation } from "../adapters/translation-provider";
 import { segmentCacheKey } from "./cache-keys";
 import { dropCached, putCached } from "../storage/translation-cache";
 import { getDocument } from "./document-service";
 import { findSegmentNeighbors, type SegmentNeighbors } from "./continuation";
 import { TranslationError } from "./errors";
-import { fingerprint } from "./hash";
 import { logger } from "./logger";
-import { buildSystemPrompt, buildUserPrompt } from "./prompt";
+import {
+  buildFormulaMap,
+  buildRichSystemPrompt,
+  buildSystemPrompt,
+  buildUserPrompt,
+} from "./prompt";
 import { TranslationQueue, type TaskPriority } from "./task-queue";
 import {
   hasUnrestoredSpans,
+  assignFormulaPlaceholders,
   protectSymbolSpans,
+  repairFormulaPromptText,
   restoreSymbolSpans,
   stripLatexMarkup,
 } from "./text-segmenter";
@@ -20,10 +27,13 @@ import { getString } from "../utils/locale";
 import { appendViewLog } from "./view-log";
 import type {
   AttachmentDocument,
+  InlineFormulaRun,
   PageRecord,
   SegmentRecord,
   TranslationErrorCode,
 } from "./types";
+
+export { parseRichTranslationResponse };
 
 /**
  * Translates pages of an extracted document.
@@ -131,6 +141,24 @@ export function cancelAllTranslations(): void {
   cancellations.clear();
 }
 
+/** Stops stale automatic `current`-page tasks once the reader leaves them. */
+export function cancelStaleCurrent(
+  attachmentID: number,
+  activePageIndex: number,
+): number {
+  const cancelled = translationQueue.cancelStaleCurrent(
+    attachmentID,
+    activePageIndex,
+  );
+  if (cancelled) {
+    logger.info(
+      MODULE,
+      `cancelled ${cancelled} stale current-page task(s) for attachment ${attachmentID}`,
+    );
+  }
+  return cancelled;
+}
+
 /** Stops the background prefetches (queued or running) for an attachment. */
 export function cancelPrefetch(attachmentID?: number): number {
   const cancelled = translationQueue.cancelPrefetch(attachmentID);
@@ -173,8 +201,10 @@ export function enqueuePageTranslation(
   options: EnqueueOptions = {},
 ): Promise<PageProgress> {
   const id = key(attachmentID, pageIndex);
+  const priority = options.priority ?? "user";
   const existing = pending.get(id);
   if (existing) {
+    translationQueue.promote(id, priority);
     return existing;
   }
   const cancellation = new Cancellation();
@@ -317,7 +347,11 @@ function currentProgress(
   pageIndex: number,
 ): PageProgress {
   const page = getDocument(attachmentID)?.pages[pageIndex];
-  const prose = (page?.segments ?? []).filter((s) => s.kind === "paragraph");
+  const translateReferences = getTranslationSettings().translateReferences;
+  const prose = (page?.segments ?? []).filter(
+    (s) =>
+      s.kind === "paragraph" || (s.kind === "reference" && translateReferences),
+  );
   return {
     total: prose.length,
     done: prose.filter((s) => s.status === "done").length,
@@ -355,12 +389,15 @@ async function runPageTranslation(
     }),
     attachmentID,
   );
-  const systemPrompt = buildSystemPrompt({
+  const promptOptions = {
     targetLanguage: targetLanguageName(settings.targetLang),
     sourceLanguage: settings.sourceLang,
     customPrompt: settings.systemPrompt,
     translateReferences: settings.translateReferences,
-  });
+  };
+  const systemPrompt = buildSystemPrompt(promptOptions);
+  const richSystemPrompt = buildRichSystemPrompt(promptOptions);
+  const documentTopic = extractDocumentTopic(document_);
   const cachingEnabled = settings.cacheEnabled;
 
   /**
@@ -393,6 +430,8 @@ async function runPageTranslation(
       }
       segment.status = "pending";
       segment.targetText = null;
+      segment.renderText = null;
+      segment.richTextMode = false;
     }
     if (droppedKeys.length) {
       dropCached(document_.attachmentKey, droppedKeys);
@@ -400,13 +439,12 @@ async function runPageTranslation(
     page.doneCount = 0;
     page.status = "pending";
   }
-  const queue = page.segments.filter(
-    (segment) => translatable(segment) && segment.status !== "done",
-  );
+  const allTranslatable = page.segments.filter(translatable);
+  const queue = allTranslatable.filter((segment) => segment.status !== "done");
 
   const progress: PageProgress = {
-    total: queue.length,
-    done: page.segments.filter((segment) => segment.status === "done").length,
+    total: allTranslatable.length,
+    done: allTranslatable.filter((segment) => segment.status === "done").length,
     failed: 0,
     running: queue.length > 0,
   };
@@ -440,6 +478,8 @@ async function runPageTranslation(
           await translateSegment({
             dispatcher,
             systemPrompt,
+            richSystemPrompt,
+            documentTopic,
             page,
             segment,
             documentKey: document_.attachmentKey,
@@ -513,10 +553,10 @@ async function runPageTranslation(
     progress.running = false;
   }
 
-  // Formulas are deliberately never translated, so they must not count as
-  // outstanding work - otherwise a page with an equation would report "partial"
-  // forever.
-  const prose = page.segments.filter((segment) => segment.kind === "paragraph");
+  // Formulas and tables are deliberately never translated, so they must not
+  // count as outstanding work - otherwise a page with an equation would report
+  // "partial" forever.
+  const prose = page.segments.filter(translatable);
   const doneCount = prose.filter((s) => s.status === "done").length;
   const failedCount = prose.filter((s) => s.status === "failed").length;
   page.doneCount = doneCount;
@@ -570,6 +610,8 @@ async function runPageTranslation(
 interface TranslateSegmentArgs {
   dispatcher: Dispatcher;
   systemPrompt: string;
+  richSystemPrompt: string;
+  documentTopic: string;
   page: PageRecord;
   segment: SegmentRecord;
   /** Attachment key, for the cache. */
@@ -584,16 +626,68 @@ interface TranslateSegmentArgs {
   callbacks: TranslatePageCallbacks;
 }
 
+/**
+ * Extracts a concise paper title / opening abstract anchor from page 1 so
+ * paragraphs on later pages keep consistent domain terminology.
+ */
+function extractDocumentTopic(document_: AttachmentDocument): string {
+  const firstPage = document_.pages[0];
+  if (!firstPage) {
+    return "";
+  }
+  const snippets: string[] = [];
+  let chars = 0;
+  for (const segment of firstPage.segments) {
+    if (segment.kind !== "paragraph") {
+      continue;
+    }
+    const text = segment.sourceText.replace(/\s+/g, " ").trim();
+    if (text.length < 15) {
+      continue;
+    }
+    snippets.push(text);
+    chars += text.length;
+    if (snippets.length >= 2 || chars >= 220) {
+      break;
+    }
+  }
+  return snippets.join(" | ").slice(0, 280);
+}
+
+/** Finds the nearest preceding prose segment that already has a translation. */
+function findRecentTranslatedProse(
+  page: PageRecord,
+  ordinal: number,
+  neighbors: SegmentNeighbors,
+): SegmentRecord | null {
+  if (neighbors.previous?.segment.targetText) {
+    return neighbors.previous.segment;
+  }
+  for (let i = ordinal - 1; i >= 0 && ordinal - i <= 5; i--) {
+    const candidate = page.segments[i];
+    if (candidate?.kind === "paragraph" && candidate.targetText) {
+      return candidate;
+    }
+  }
+  return neighbors.previous?.segment ?? null;
+}
+
 async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
-  const { dispatcher, systemPrompt, page, segment, settings } = args;
+  const {
+    dispatcher,
+    systemPrompt,
+    richSystemPrompt,
+    documentTopic,
+    page,
+    segment,
+    settings,
+  } = args;
 
   segment.status = "translating";
   segment.attempts++;
   segment.updatedAt = Date.now();
   args.callbacks.onSegmentUpdated?.(segment);
 
-  const previous = page.segments[segment.ordinal - 1];
-  const next = page.segments[segment.ordinal + 1];
   const continuationPrevious =
     args.neighbors.previousContinues && args.neighbors.previous
       ? args.neighbors.previous.segment
@@ -602,6 +696,29 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     args.neighbors.nextContinues && args.neighbors.next
       ? args.neighbors.next.segment
       : null;
+  const contextPrevious =
+    settings.contextMaxChars > 0
+      ? (continuationPrevious ??
+        findRecentTranslatedProse(page, segment.ordinal, args.neighbors))
+      : null;
+  const contextNext =
+    settings.contextMaxChars > 0
+      ? (continuationNext ?? args.neighbors.next?.segment ?? null)
+      : null;
+  const sharedContext = {
+    documentTopic:
+      settings.contextMaxChars > 0 && documentTopic ? documentTopic : undefined,
+    previous: contextPrevious
+      ? {
+          sourceText: contextPrevious.sourceText,
+          targetText: contextPrevious.targetText,
+        }
+      : undefined,
+    nextSourceText: contextNext?.sourceText,
+    continuation:
+      args.neighbors.previousContinues || args.neighbors.nextContinues,
+    maxContextChars: settings.contextMaxChars,
+  };
   /**
    * Formulas and inline mathematics are masked before the text leaves the
    * plugin and put back afterwards.
@@ -614,52 +731,64 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * unmasked: it is only background for the model and is never rewritten here.
    */
   const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
+  assignFormulaPlaceholders(segment.inlineFormulas ?? [], spans);
+  const formulaMap = buildFormulaMap(spans, segment.inlineFormulas ?? []);
   const userPrompt = buildUserPrompt({
     sourceText: maskedSource,
-    previous:
-      settings.contextMaxChars > 0 && continuationPrevious
-        ? {
-            sourceText: continuationPrevious.sourceText,
-            targetText: continuationPrevious.targetText,
-          }
-        : previous?.targetText && settings.contextMaxChars > 0
-          ? {
-              sourceText: previous.sourceText,
-              targetText: previous.targetText,
-            }
-          : undefined,
-    nextSourceText:
-      settings.contextMaxChars > 0
-        ? (continuationNext?.sourceText ?? next?.sourceText)
-        : undefined,
-    continuation:
-      args.neighbors.previousContinues || args.neighbors.nextContinues,
+    ...sharedContext,
   });
+  const repairedRichSource = repairFormulaPromptText(segment.sourceText);
+  const richUserPrompt =
+    buildUserPrompt({
+      sourceText: repairedRichSource,
+      ...sharedContext,
+    }) +
+    '\n\nReturn a single valid JSON object only: {"translation": "..."}. Format genuine inline math with KaTeX $...$ delimiters and double-escape all LaTeX backslashes.';
 
+  const baseMaxTokens = Math.max(
+    settings.thinkingEnabled ? 4096 : 1024,
+    Math.round(Math.max(maskedSource.length, repairedRichSource.length) * 2.5),
+  );
   const response = await dispatcher.translate({
     sourceText: maskedSource,
+    richSourceText: segment.sourceText,
     systemPrompt,
+    richSystemPrompt,
     userPrompt,
+    richUserPrompt,
+    formulaMap,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
     signal: args.cancellation,
-    // Chinese output is typically shorter than the English source; a generous
-    // cap still catches runaway output without truncating normal paragraphs.
-    maxOutputTokens: Math.min(
-      8000,
-      Math.max(512, Math.round(maskedSource.length * 1.2)),
-    ),
+    // Generous budget so JSON + KaTeX LaTeX expansion (or thinking mode) does
+    // not prematurely hit finish_reason="length".
+    maxOutputTokens: Math.min(8192, baseMaxTokens),
   });
 
   args.cancellation.throwIfCancelled();
+  const rich = response.structuredExpected
+    ? parseRichTranslationResponse(response.targetText)
+    : null;
+  if (response.structuredExpected && !rich) {
+    throw new TranslationError(
+      "invalid_response",
+      "The model did not return the requested rich-text translation JSON",
+    );
+  }
   /**
    * Clean the model's own markup first, then restore the shielded symbols - in
    * that order so the cleanup can never touch text that came from the PDF.
    */
-  const restored = restoreSymbolSpans(
-    stripLatexMarkup(response.targetText),
-    spans,
-  );
+  const structured =
+    spans.length && !rich && response.structuredExpected
+      ? parseStructuredFormulaResponse(response.targetText, spans.length)
+      : null;
+  const renderText = rich
+    ? rich.translation
+    : stripLatexMarkup(structured?.translation ?? response.targetText);
+  const restored = rich
+    ? plainTextFromRich(rich.translation)
+    : restoreSymbolSpans(renderText, spans);
   if (spans.length && hasUnrestoredSpans(restored)) {
     // The backend dropped or mangled a marker, so a formula came back missing.
     // Keep the translation (it is still readable) but leave a trace to explain
@@ -670,6 +799,15 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     );
   }
   segment.targetText = restored;
+  segment.renderText = renderText;
+  segment.richTextMode = !!rich;
+  if (structured) {
+    applyFormulaMathML(
+      segment.inlineFormulas ?? [],
+      spans,
+      structured.formulas,
+    );
+  }
   segment.status = "done";
   segment.errorCode = null;
   segment.updatedAt = Date.now();
@@ -682,12 +820,96 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   if (args.cacheKey) {
     putCached(args.documentKey, args.cacheKey, {
       targetText: segment.targetText,
+      renderText: segment.renderText ?? undefined,
+      richTextMode: segment.richTextMode,
       provider: args.provider,
       model: response.model,
       createdAt: Date.now(),
+      formulaMathML: segment.inlineFormulas
+        ?.filter((formula) => formula.mathml)
+        .reduce<Record<string, string>>((result, formula) => {
+          result[formula.text] = formula.mathml ?? "";
+          return result;
+        }, {}),
     });
   }
   args.callbacks.onSegmentUpdated?.(segment);
+}
+
+interface StructuredFormulaResponse {
+  translation: string;
+  formulas: Record<string, string>;
+}
+
+/** Converts a rich KaTeX string into readable plain text for search/fallback. */
+function plainTextFromRich(richText: string): string {
+  const sentinel = "\uE000";
+  const escaped = richText.replace(/\\\$/g, sentinel);
+  const unwrapped = escaped
+    .replace(/\$\$([\s\S]*?)\$\$/g, "$1")
+    .replace(/\$([^$\n]+?)\$/g, "$1");
+  return stripLatexMarkup(unwrapped).replaceAll(sentinel, "$");
+}
+
+export function parseStructuredFormulaResponse(
+  text: string,
+  placeholderCount: number,
+): StructuredFormulaResponse | null {
+  const candidate = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(candidate);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return null;
+  }
+  const object = parsed as Record<string, unknown>;
+  if (typeof object.translation !== "string" || !object.formulas) {
+    return null;
+  }
+  if (
+    !object.formulas ||
+    typeof object.formulas !== "object" ||
+    Array.isArray(object.formulas)
+  ) {
+    return null;
+  }
+  const formulas: Record<string, string> = {};
+  for (let index = 0; index < placeholderCount; index++) {
+    const mathml = (object.formulas as Record<string, unknown>)[String(index)];
+    if (
+      typeof mathml !== "string" ||
+      !/<math(?:\s|>)/i.test(mathml) ||
+      !/<\/math>/i.test(mathml) ||
+      !object.translation.includes(`\u27e6${index}\u27e7`)
+    ) {
+      return null;
+    }
+    formulas[String(index)] = mathml;
+  }
+  return { translation: object.translation, formulas };
+}
+
+function applyFormulaMathML(
+  formulas: readonly InlineFormulaRun[],
+  spans: readonly string[],
+  mathml: Record<string, string>,
+): void {
+  for (let index = 0; index < spans.length; index++) {
+    const normalized = spans[index].replace(/\s+/g, "");
+    const formula =
+      formulas.find(
+        (candidate) => candidate.text.replace(/\s+/g, "") === normalized,
+      ) ?? formulas[index];
+    if (formula) {
+      formula.mathml = mathml[String(index)];
+    }
+  }
 }
 
 export function summarize(document_: AttachmentDocument): string {

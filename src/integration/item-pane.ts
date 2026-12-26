@@ -221,7 +221,9 @@ function handleSidenavWorkspaceOpen(event: Event): void {
 
   event.preventDefault();
   event.stopImmediatePropagation();
-  openWorkspace(attachment.id);
+  void openWorkspace(attachment.id).catch((error: unknown) => {
+    logger.error("item-pane", "could not open translation workspace", error);
+  });
 }
 
 function resolveCurrentPdf(doc: Document): Zotero.Item | null {
@@ -581,7 +583,13 @@ function renderSection(props: SectionHookArgs): void {
       text: getString("item-open-workspace"),
     });
     openButton.addEventListener("click", () => {
-      openWorkspace(attachmentID);
+      void openWorkspace(attachmentID).catch((error: unknown) => {
+        logger.error(
+          "item-pane",
+          "could not open translation workspace",
+          error,
+        );
+      });
     });
     actions.append(openButton);
   }

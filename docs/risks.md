@@ -1,6 +1,6 @@
 # 当前风险清单
 
-更新日期：**2026-10-23**
+更新日期：**2026-10-27**
 适用版本：**1.0**
 
 等级按“可能性 × 影响”评估。本文只列当前代码仍需要处理或持续观察的风险；
@@ -91,14 +91,16 @@
   并入主 bundle。
 - 验收：升级 Zotero 或 pdf.js 后，文字、字体和图片仍正确渲染。
 
-### R9 · Zotero_Tabs 是内部 API
+### R9 · Zotero_Tabs 与 Reader 容器是内部 API
 
 - 可能性：中
 - 影响：高
-- 现状：工作区依赖主窗口 `Zotero_Tabs.add/select/close`。
-- 缓解：所有访问集中在 `tabs-host.ts`；启动能力探测；保留条目面板 section 内嵌
-  browser 或独立窗口作为替代方案。
-- 验收：Zotero 10.x 升级后工作区能打开、聚焦和关闭；失败时给出清晰入口提示。
+- 现状：经典工作区依赖主窗口 `Zotero_Tabs.add/select/close`；默认混合布局还依赖
+  Reader 的 `_tabContainer`、活动 PDF view 与 `PDFViewerApplication.eventBus`。
+- 缓解：`tabs-host.ts` 与 `reader-hybrid.ts` 分别隔离两套内部 API；启动能力探测；
+  任一步骤失败时自动回退经典工作区。
+- 验收：Zotero 10.x 升级后工作区能打开、聚焦和关闭；内部结构变化不会破坏原生
+  Reader，只会触发可诊断回退。
 
 ### R10 · 标注坐标和原生阅读器兼容
 
@@ -127,10 +129,12 @@
 - Linux 的 `OSKeyStore` 可能不可用，需要验证明确的未加密回退提示。
 - 窗口尺寸、DPI、字体和文件路径行为需分别在目标平台检查。
 
-### R13 · 原生划词翻译缺失
+### R13 · 原生 Reader 混合布局尚未真机验收
 
-- 这不是现有功能缺陷，而是尚未实现的产品能力。现有文本层只用于复制和标注，不应
-  在 README 或 UI 中表述成“划词翻译已完成”。
+- 混合布局和 `renderTextSelectionPopup` 已进入源码并通过静态检查，但标签容器
+  跨 sandbox、分栏拖动、连续滚动和原生标注侧栏仍需在 Zotero 10.0.6 上逐项验证。
+- 发布前不得只凭编译通过表述为“全部原生功能已验收”；真机失败时必须记录回退
+  到 `ui.readerMode = "classic"` 的结果。
 
 ### R14 · 构建与发布清单
 

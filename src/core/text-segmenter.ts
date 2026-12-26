@@ -27,10 +27,11 @@
 
 /**
  * Bumped whenever the block model changes shape, so cached translations made
- * from the previous segmentation are not reused. 3: the page model stopped
- * admitting narrow corridors its own rows contradict (pdf-blocks).
+ * from the previous segmentation are not reused. 17: table detection keeps the
+ * table's dominant font, excludes similar colon-aligned caption rows, and joins
+ * tall formula-cell fragments into the same protected table.
  */
-export const SEGMENTER_VERSION = 3;
+export const SEGMENTER_VERSION = 22;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -76,6 +77,16 @@ export function looksLikeReference(text: string): boolean {
   if (trimmed.length < 25) {
     return false;
   }
+  // Figure, table, and callout-box captions often cite many authors with
+  // initials and years (e.g. "FIGURE 3 ... (K. Laskowski & J. Jolles, 2021)")
+  // and must never be suppressed as bibliography entries.
+  if (
+    /^(?:f\s*i\s*g(?:\s*u\s*r\s*e)?\.?|t\s*a\s*b\s*l\s*e|b\s*o\s*x|s\s*c\s*h\s*e\s*m\s*e|p\s*l\s*a\s*t\s*e|图|表)\s*[A-Za-z]?\d+/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
   const markers = [
     /\(\d{4}[a-z]?\)/, // (2019)
     /\b\d{4}\b/, // 2019
@@ -88,45 +99,33 @@ export function looksLikeReference(text: string): boolean {
     // A numbered entry only has to look like a citation, not like prose.
     return markerCount >= 2 || /,\s*[A-Z]/.test(trimmed);
   }
+  // Strip APA year-period "(2018)." before counting sentence openings so an
+  // APA entry ("Author (2018). Title. Journal...") counts as 1 opening rather
+  // than 2, while multi-sentence review prose still has >= 2 real openings.
+  const withoutYearPeriod = trimmed.replace(/\(\d{4}[a-z]?\)\./g, "(year)");
+  const sentenceOpenings = (withoutYearPeriod.match(SENTENCE_OPENING) ?? [])
+    .length;
+  // A single unnumbered bibliography entry never reads like multi-sentence
+  // review prose (e.g. 10+ citations with author initials across several
+  // sentences, or a long body paragraph).
+  if (sentenceOpenings >= 2 || trimmed.length > 450) {
+    return false;
+  }
   // Continuations start lowercase ("mental robotics, IEEE Trans. ...") and are
-  // dense with citation punctuation.
+  // dense with citation punctuation, whereas a cross-column body paragraph
+  // continuation carries multiple running sentences and is much longer.
   const startsLowercase = /^[a-z]/.test(trimmed);
   const commas = (trimmed.match(/,/g) ?? []).length;
   if (startsLowercase) {
-    return markerCount >= 2 && commas >= 2;
+    return markerCount >= 2 && commas >= 2 && trimmed.length < 320;
   }
   /**
    * An uppercase start is only a reference when the entry actually carries the
    * marks of one: author initials ("Song, Y., Shi, K."), a joined author list
    * ("A & B") or a quoted article title ("Sukhatme, “Collision ... learning,”").
-   *
-   * Comma count alone is not enough. A body paragraph that discusses several
-   * works - "was by Khatib (1986), who used ... The social potential fields
-   * framework (Reif and Wang 1999) considers ... Later, Spears et al. (2004)
-   * proposed" - carries two year markers and eight commas, so it was read as a
-   * bibliography continuation and never sent for translation. That is how a
-   * whole paragraph came out untranslated on a page whose other paragraphs were
-   * translated.
    */
   const initials = (trimmed.match(/\b[A-Z]\./g) ?? []).length;
-  /**
-   * An ampersand is only evidence of an author list once the block has been
-   * ruled out as running prose.
-   *
-   * A body paragraph continued from the previous page can open with the author
-   * list it cites - "Bashyal & Venyaminov, 2008; Goodrich et al., 2011. One
-   * refers to “assistive swarming” (Penders et al., 2011), whenever the human
-   * being is integrated into the swarm ..." - which carries two year markers,
-   * eight commas and an ampersand, so the rule below read it as a bibliography
-   * continuation and it was never translated. That is how a whole paragraph came
-   * out in English on a page whose other paragraphs were translated.
-   *
-   * The initials and quoted-title signals keep their meaning: those really are
-   * bibliography shapes, and dropping them would send every reference entry to
-   * the translator.
-   */
-  const joinedAuthors =
-    trimmed.includes("&") && (trimmed.match(SENTENCE_OPENING) ?? []).length < 2;
+  const joinedAuthors = trimmed.includes("&");
   return (
     markerCount >= 2 &&
     commas >= 3 &&
@@ -145,6 +144,21 @@ export function isReferenceHeading(text: string): boolean {
     return false;
   }
   return /^(?:(?:\d+(?:\.\d+)*)[.)]?\s+)?(?:references(?: and notes)?|bibliography|works cited|literature cited|参考文献|引用文献|参考资料)[\s:：.]*$/i.test(
+    normalized,
+  );
+}
+
+/**
+ * True for major post-reference sections (appendices, supplementary material,
+ * Nature-style Methods, ethics/acknowledgements) that should resume normal
+ * prose translation instead of being suppressed as bibliography entries.
+ */
+export function isPostReferenceSectionHeading(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, " ");
+  if (!normalized || normalized.length > 80) {
+    return false;
+  }
+  return /^(?:(?:[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|supplementary\s+(?:material|materials|information|data|notes|methods)|methods|online\s+methods|acknowledg(?:e)?ments?|ethics\s+statement|broader\s+impact|reproducibility\s+statement|author\s+contributions?|competing\s+interests?|data\s+availability|code\s+availability|附录(?:\s*[A-Z0-9]+)?|补充材料|致谢)(?:[\s:：.-].*)?$/i.test(
     normalized,
   );
 }
@@ -242,20 +256,29 @@ export function looksLikeProseLine(text: string): boolean {
   const letterShare = letters / compact.length;
 
   /**
+   * Strip leading list/section numbers, citations, or opening quotes before
+   * checking whether the line opens with a word: headings like "3.2 Methods",
+   * list items like "(1) First, we...", and quoted clauses are prose, not math.
+   */
+  const withoutLeadMarker = trimmed.replace(
+    /^(?:(?:\d+(?:\.\d+)*[.)]?|\([A-Za-z0-9]{1,3}\)|\[\d{1,3}\]|[•·‣▪◦●○◆■□-])\s+|[“"'([]+)/u,
+    "",
+  );
+
+  /**
    * Two shapes read as prose:
    *
-   *   1. a sentence that opens with a word - "where T is the total number of
-   *      time steps and v̄ is the average velocity ...";
+   *   1. a sentence that opens with a word (optionally after a list/section
+   *      marker) - "where T is the total number of time steps...";
    *   2. a sentence that *opens with an inline symbol* and is otherwise all
    *      words - "[vx, vy] and angular velocity ω. We use a total of 5 robots",
    *      "π̂ to clone the expert policy π. The input to the MLP consists".
-   *
-   * The second shape is why an opening-word test alone was not enough: those
-   * lines were still held back from translation. It demands a higher letter
-   * share so that an equation which merely trails a clause - "L = λvℒv + ...,
-   * where λ are the weights", letter share ≈0.5 - is still read as a formula.
    */
-  if (/^[A-Za-z]{2,}/.test(trimmed) && words >= 3 && letterShare >= 0.45) {
+  if (
+    /^[A-Za-z]{2,}/.test(withoutLeadMarker) &&
+    words >= 3 &&
+    letterShare >= 0.45
+  ) {
     return true;
   }
   return words >= 5 && letterShare >= 0.7;
@@ -294,6 +317,108 @@ export function looksLikeFormula(text: string): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * True for the opening line of a display optimization objective.
+ *
+ * `minB ||...|| + ...` and `minC ||...|| + ...` contain enough lettered tokens
+ * to pass the prose heuristic, but they are equations, not sentences. The
+ * pattern deliberately requires a variable or delimiter immediately after
+ * `min`/`max`, so ordinary words such as "minimum" and "maximize" stay prose.
+ */
+export function looksLikeOptimizationEquation(text: string): boolean {
+  const trimmed = text.trim();
+  const startsObjective =
+    /^(?:min|max)(?=$|\s|[A-Z0-9_{[(\\])/.test(trimmed) ||
+    /^arg\s*(?:min|max)\b/i.test(trimmed);
+  return startsObjective && hasMathSymbol(trimmed);
+}
+
+/**
+ * True for a line made only of mathematical notation and symbol-font glyphs.
+ *
+ * Some PDFs encode the absolute-value bars as `jj`, so a formula such as
+ * `jjPS⊥(Z)jj2F βjjSjj1 Ep(S)` has enough letters to resemble prose while
+ * containing no natural-language connector at all.
+ */
+export function looksLikeSymbolOnlyEquation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!hasMathSymbol(trimmed)) {
+    return false;
+  }
+  const proseConnectors =
+    trimmed.match(
+      /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not)\b/gi,
+    ) ?? [];
+  return proseConnectors.length === 0;
+}
+
+/**
+ * True when a math-heavy line still contains a natural-language clause.
+ *
+ * A line can begin with a display formula and continue with "..., denoted as
+ * ... Then for bird-1, we ...". Treating the whole line as a formula leaves the
+ * prose untranslated. Two common function words are enough here; optimization
+ * objectives and symbol-only equations are checked before this rule.
+ */
+export function hasNaturalLanguageClause(text: string): boolean {
+  const connectors =
+    text.match(
+      /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not|then|which|while|if|at)\b/gi,
+    ) ?? [];
+  const substantialWords = (text.match(/\b[A-Za-z]{3,}\b/g) ?? []).filter(
+    (word) =>
+      !/^(?:the|and|for|with|where|when|are|was|were|our|this|that|these|those|from|can|have|not|then|which|while)$/i.test(
+        word,
+      ),
+  );
+  return (
+    connectors.length >= 2 ||
+    (connectors.length >= 1 && substantialWords.length >= 3)
+  );
+}
+
+/** True for prose openings such as `lowestL6=0.` attached to an equation. */
+export function startsWithNaturalWordEquation(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    /^[a-z]{3,}(?:\s*[A-Z]|\s+[A-Z])/.test(trimmed) && hasMathSymbol(trimmed)
+  );
+}
+
+/**
+ * Repairs common PDF text-layer formula artefacts for an LLM prompt.
+ *
+ * This does not replace the source page or the cached source text. It only
+ * gives the model a faithful reading where the PDF font encoding has already
+ * destroyed the visible notation: hats arrive as `^`, norm bars as `jj`, and
+ * an inner product may be split into glyph-name fragments.
+ */
+export function repairFormulaPromptText(text: string): string {
+  return text
+    .replace(
+      /x\^ij\(t\)=xj t xi\(t\)=jjxj t xi jjt/gi,
+      "\\hat{x}_{ij}(t)=\\frac{x_j(t)-x_i(t)}{\\lVert x_j(t)-x_i(t)\\rVert}",
+    )
+    .replace(
+      /\bvit\+\s*1=v\^i t \+ j2Siwij t v\^j t\b/gi,
+      "v_i(t+1)=\\hat{v}_i(t)+\\sum_{j\\in S_i} w_{ij}(t)\\hat{v}_j(t)",
+    )
+    .replace(
+      /\bwij\(t\)=\s*PMijMt,τ\(\)t,τ/gi,
+      "w_{ij}(t)=\\frac{M_{ij}(t,\\tau)}{\\sum_{j\\in S_i}M_{ij}(t,\\tau)}",
+    )
+    .replace(/ffv\^i,x\^ij/gi, "\\langle \\hat{v}_i, \\hat{x}_{ij}\\rangle")
+    .replace(/1 \+v\^i x\^ij=2/gi, "\\frac{1+\\hat{v}_i\\cdot\\hat{x}_{ij}}{2}")
+    .replace(/\bv\^i x\^ij\b/gi, "\\hat{v}_i\\cdot\\hat{x}_{ij}")
+    .replace(/\bv\^i\b/gi, "\\hat{v}_i")
+    .replace(/\bv\^j\b/gi, "\\hat{v}_j")
+    .replace(/\bx\^ij\b/gi, "\\hat{x}_{ij}")
+    .replace(/\bMijt,τ\b/g, "M_{ij}(t,\\tau)")
+    .replace(/\bMij\b/g, "M_{ij}")
+    .replace(/\bwij\b/g, "w_{ij}")
+    .replace(/\bSi(?= (?:indicates|represents|is)\b)/g, "S_i");
 }
 
 /**
@@ -343,9 +468,44 @@ const PDF_GLYPH_CODE =
  * symbol the text layer did map correctly.
  */
 export function stripPdfGlyphArtefacts(text: string): string {
+  const normalized = text
+    // The symbol font used by some PDFs reports parentheses in either order.
+    .replace(/\u00de\u00f0/g, "()")
+    .replace(/\u00f0\u00de/g, "()")
+    .replace(/\u00f0\s*([A-Za-z0-9]+)\s*\u00de/g, "($1)")
+    // The same symbol font uses f/g for the braces in membership notation.
+    .replace(/([∈∉])\s*f\s*([0-9]+)\s*,\s*g\s*([0-9]+)/g, "$1{$2, $3}")
+    .replace(/([∈∉])\s*f\s*([0-9,\s]+)\s*g/g, "$1{$2}")
+    // Script glyphs are separate text runs in this PDF, so pdf.js inserts a
+    // layout space between rank/σ and their argument until we repair it here.
+    .replace(/\brank\s+([A-Z])\s*\(\s*(\d+)\s*\)/g, "rank($1$2)")
+    .replace(/\bσ\s+([A-Za-z])\s*\(/g, "σ$1(")
+    // This symbol-font run encodes the two absolute-value bars as "j".
+    .replace(/∑([A-Za-z0-9])j(σ[^()\s]*\([^()]*\))j([0-9])/g, "∑$1|$2|$3")
+    // A common symbol-font encoding for "=" and the multiplication sign.
+    .replace(/1\u20444/g, "=");
+  const chars = Array.from(normalized);
   let result = "";
-  for (const char of text) {
+  for (let index = 0; index < chars.length; index++) {
+    const char = chars[index];
     const code = char.codePointAt(0) ?? 0;
+    if (
+      code === 0x02 &&
+      /[A-Za-z0-9]/.test(chars[index - 1] ?? "") &&
+      /[A-Za-z0-9]/.test(chars[index + 1] ?? "")
+    ) {
+      result += "×";
+      continue;
+    }
+    if (char === "\u00bc") {
+      const next = chars
+        .slice(index + 1)
+        .find((candidate) => !/\s/.test(candidate));
+      if (next && /[A-Za-z0-9\u0391-\u03c9(\u2211\u222b\u221a]/.test(next)) {
+        result += "=";
+        continue;
+      }
+    }
     // Control codes; tab, newline and carriage return are ordinary spacing.
     const control =
       (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
@@ -359,7 +519,8 @@ export function stripPdfGlyphArtefacts(text: string): string {
 }
 
 /** A single character that suggests mathematics rather than prose. */
-const MATH_INDICATOR = /[=+×÷∑∏∫√∞≤≥≠≈±→←↔⇒∈∉∂∇^_{}]|[\u0391-\u03c9]/;
+const MATH_INDICATOR =
+  /[=+×÷∑∏∫√∞≤≥≠≈±→←↔⇒∈∉∂∇^_{}]|[\u0391-\u03c9\u2102\u210d\u2115\u2119-\u211d\u2124]/;
 
 export function hasMathSymbol(text: string): boolean {
   return MATH_INDICATOR.test(text);
@@ -375,7 +536,7 @@ export function hasMathSymbol(text: string): boolean {
  * often than as notation, and masking them would take whole clauses with them.
  */
 const SYMBOL_CORE =
-  /[\u00b0\u00b1\u00b7\u00d7\u00f7\u0391-\u03c9\u2016\u2020\u2021\u2032\u2033\u2070-\u209f\u2113\u2135\u2190-\u21ff\u2200-\u22ff\u2308-\u230b\u27c0-\u27ef\u2a00-\u2aff]/;
+  /[\u00b0\u00b1\u00b7\u00d7\u00f7\u0391-\u03c9\u2016\u2020\u2021\u2032\u2033\u2070-\u209f\u2102\u210d\u2113\u2115\u2119-\u211d\u2124\u2135\u2190-\u21ff\u2200-\u22ff\u2308-\u230b\u27c0-\u27ef\u2a00-\u2aff]/;
 
 /** Placeholder delimiters; see `protectSymbolSpans`. */
 const MASK_OPEN = "\u27e6";
@@ -405,41 +566,105 @@ export function protectSymbolSpans(text: string): {
   spans: string[];
 } {
   const spans: string[] = [];
-  if (!text || !SYMBOL_CORE.test(text)) {
+  if (!text) {
     return { text, spans };
   }
-  // `split` with a capture keeps the whitespace, so even indexes are words.
-  const parts = text.split(/(\s+)/);
-  const isSymbol = parts.map(
-    (part, index) => index % 2 === 0 && isSymbolToken(part),
-  );
+  const parts: Array<{ text: string; math: boolean; space: boolean }> = [];
+  for (const part of text.split(/(\s+)/)) {
+    if (!part) {
+      continue;
+    }
+    if (/^\s+$/.test(part)) {
+      parts.push({ text: part, math: false, space: true });
+      continue;
+    }
+    const punctuation = part.match(/[,.;:!?]+$/)?.[0] ?? "";
+    const body = punctuation ? part.slice(0, -punctuation.length) : part;
+    if (isSymbolToken(body)) {
+      parts.push({ text: body, math: true, space: false });
+      if (punctuation) {
+        parts.push({ text: punctuation, math: false, space: false });
+      }
+      continue;
+    }
+    const attached = splitAttachedMath(body);
+    if (attached) {
+      if (attached.prefix) {
+        parts.push({ text: attached.prefix, math: false, space: false });
+      }
+      parts.push({ text: attached.math, math: true, space: false });
+      if (punctuation) {
+        parts.push({ text: punctuation, math: false, space: false });
+      }
+    } else {
+      parts.push({ text: part, math: false, space: false });
+    }
+  }
   const out: string[] = [];
   let index = 0;
   while (index < parts.length) {
-    if (!isSymbol[index]) {
-      out.push(parts[index]);
+    if (!parts[index].math) {
+      out.push(parts[index].text);
       index += 1;
       continue;
     }
     let end = index;
-    let length = parts[index].length;
+    let length = parts[index].text.length;
     while (
       end + 2 < parts.length &&
-      parts[end + 1] === " " &&
-      isSymbol[end + 2] &&
+      parts[end + 1].space &&
+      parts[end + 1].text === " " &&
+      parts[end + 2].math &&
       // Never merge across a sentence boundary: the punctuation is the
       // translator's cue that one sentence ended and the next began.
-      !/[.!?]/.test(parts[end]) &&
-      length + 1 + parts[end + 2].length <= MAX_SPAN_CHARS
+      !/[.!?]/.test(parts[end].text) &&
+      length + 1 + parts[end + 2].text.length <= MAX_SPAN_CHARS
     ) {
       end += 2;
-      length += 1 + parts[end].length;
+      length += 1 + parts[end].text.length;
     }
-    spans.push(parts.slice(index, end + 1).join(""));
+    spans.push(
+      parts
+        .slice(index, end + 1)
+        .map((part) => part.text)
+        .join(""),
+    );
     out.push(`${MASK_OPEN}${spans.length - 1}${MASK_CLOSE}`);
     index = end + 1;
   }
   return { text: out.join(""), spans };
+}
+
+/**
+ * Splits a formula that is glued to the preceding word by a PDF text layer,
+ * while leaving the word itself available for translation.
+ *
+ * `tensorB∈ℝHWT` is the common shape: the formula starts at the variable's
+ * capital letter. Function notation such as `rank3(B)=...` is handled as a
+ * whole token by `isSymbolToken` instead.
+ */
+function splitAttachedMath(
+  token: string,
+): { prefix: string; math: string } | null {
+  const firstSymbol = token.search(SYMBOL_CORE);
+  if (firstSymbol < 0) {
+    return null;
+  }
+  if (/[()[\]{}]/.test(token)) {
+    return null;
+  }
+  const head = token.slice(0, firstSymbol);
+  const variable = [
+    ...head.matchAll(/[A-Z][A-Za-z0-9_]*$/g),
+    ...head.matchAll(
+      /[\u0391-\u03c9\u2102\u210d\u2115\u2119-\u211d\u2124][A-Za-z0-9_]*$/g,
+    ),
+  ].sort((a, b) => (b.index ?? 0) - (a.index ?? 0))[0];
+  const start = variable?.index ?? firstSymbol;
+  return {
+    prefix: token.slice(0, start),
+    math: token.slice(start),
+  };
 }
 
 /** Puts the spans `protectSymbolSpans` removed back into the translation. */
@@ -450,6 +675,28 @@ export function restoreSymbolSpans(text: string, spans: string[]): string {
   return text.replace(/\u27e6\s*(\d+)\s*\u27e7/g, (match, digits: string) => {
     const span = spans[Number(digits)];
     return span === undefined ? match : span;
+  });
+}
+
+/** Numbers formula rectangles in the same order as protected source spans. */
+export function assignFormulaPlaceholders(
+  formulas: readonly InlineFormulaRun[],
+  spans: readonly string[],
+): void {
+  const used = new Set<InlineFormulaRun>();
+  spans.forEach((span, index) => {
+    const normalized = span.replace(/\s+/g, "");
+    const formula =
+      formulas.find(
+        (candidate) =>
+          !used.has(candidate) &&
+          candidate.text.replace(/\s+/g, "") === normalized,
+      ) ?? formulas.find((candidate) => !used.has(candidate));
+    if (!formula) {
+      return;
+    }
+    formula.placeholder = index;
+    used.add(formula);
   });
 }
 
@@ -605,7 +852,7 @@ function latexCommandToSymbol(name: string): string | null {
 }
 
 function isSymbolToken(token: string): boolean {
-  if (!token || !SYMBOL_CORE.test(token)) {
+  if (!token) {
     return false;
   }
   if (/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(token)) {
@@ -613,6 +860,13 @@ function isSymbolToken(token: string): boolean {
   }
   const compact = token.replace(/\s+/g, "");
   if (!compact) {
+    return false;
+  }
+  const functionCall =
+    /^(?:[A-Z][A-Za-z0-9]{0,7}\([^()]{0,24}\)|[a-z][A-Za-z]{0,7}\d+\([^()]{0,24}\)|[a-z]\d*[A-Z][A-Za-z0-9]{0,7}\([^()]{0,24}\)|[a-z][A-Za-z]{0,7}\([A-Z][A-Za-z0-9]{0,5}\))$/.test(
+      compact,
+    );
+  if (!functionCall && !SYMBOL_CORE.test(token)) {
     return false;
   }
   /**
@@ -624,12 +878,29 @@ function isSymbolToken(token: string): boolean {
    * ordinary words never reach this line (they carry no core symbol at all).
    */
   const letters = (compact.match(/[A-Za-z]/g) ?? []).length;
-  return letters <= 6;
+  const structured =
+    /[()[\]{}]/.test(compact) &&
+    /[=+\-\u2212\u00d7\u00f7<=>\u2190-\u21ff\u2200-\u22ff\u2a00-\u2aff]/.test(
+      compact,
+    );
+  return letters <= 6 || functionCall || structured;
 }
 
 export function looksLikeSymbolText(text: string): boolean {
   if (SYMBOL_FONT_ARTEFACT.test(text)) {
-    return true;
+    // A real multi-word sentence that merely contains one fraction slash (1⁄2)
+    // or a single stray PDF glyph artefact must stay prose rather than turning
+    // the entire paragraph into an untranslated formula block.
+    if (!hasNaturalLanguageClause(text)) {
+      return true;
+    }
+    const artefacts = (
+      text.match(new RegExp(SYMBOL_FONT_ARTEFACT.source, "g")) ?? []
+    ).length;
+    const words = (text.match(/\b[A-Za-z]{3,}\b/g) ?? []).length;
+    if (artefacts >= 3 && artefacts >= words) {
+      return true;
+    }
   }
   const compact = text.replace(/\s+/g, "");
   if (compact.length < 4) {
@@ -650,3 +921,4 @@ export function looksLikeSymbolText(text: string): boolean {
   ).length;
   return readable / compact.length < 0.55;
 }
+import type { InlineFormulaRun } from "./types";

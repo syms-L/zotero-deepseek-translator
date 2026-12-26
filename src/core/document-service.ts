@@ -6,11 +6,14 @@ import { findSegmentNeighbors } from "./continuation";
 import { fingerprint } from "./hash";
 import { logger } from "./logger";
 import {
+  isPostReferenceSectionHeading,
   isReferenceHeading,
   looksLikeReference,
+  assignFormulaPlaceholders,
+  protectSymbolSpans,
   SEGMENTER_VERSION,
-  splitPageIntoParagraphs,
 } from "./text-segmenter";
+import { getTranslationSettings } from "./settings";
 import type { AttachmentDocument, PageRecord, SegmentRecord } from "./types";
 
 /**
@@ -136,10 +139,14 @@ async function buildDocument(
    */
   const cached = await loadCache(document.attachmentKey, attachmentHash);
   if (cached.size) {
+    const translateReferences = getTranslationSettings().translateReferences;
+    const isTranslatable = (segment: SegmentRecord): boolean =>
+      segment.kind === "paragraph" ||
+      (segment.kind === "reference" && translateReferences);
     let restored = 0;
     for (const page of document.pages) {
       for (const segment of page.segments) {
-        if (segment.kind !== "paragraph") {
+        if (!isTranslatable(segment)) {
           continue;
         }
         const entry = getCached(
@@ -153,12 +160,23 @@ async function buildDocument(
           continue;
         }
         segment.targetText = entry.targetText;
+        segment.renderText = entry.renderText ?? entry.targetText;
+        segment.richTextMode = entry.richTextMode ?? false;
+        assignFormulaPlaceholders(
+          segment.inlineFormulas ?? [],
+          protectSymbolSpans(segment.sourceText).spans,
+        );
+        if (entry.formulaMathML) {
+          for (const formula of segment.inlineFormulas ?? []) {
+            formula.mathml = entry.formulaMathML[formula.text];
+          }
+        }
         segment.status = "done";
         segment.errorCode = null;
         segment.updatedAt = entry.createdAt;
         restored++;
       }
-      const prose = page.segments.filter((s) => s.kind === "paragraph");
+      const prose = page.segments.filter(isTranslatable);
       page.doneCount = prose.filter((s) => s.status === "done").length;
       page.status =
         page.doneCount === 0
@@ -195,6 +213,14 @@ function buildPage(
   // the source of the formula heuristic for the blocks' classification.
   const segments: SegmentRecord[] = page.blocks.map((block, ordinal) => {
     const sourceHash = fingerprint(block.text);
+    if (
+      referenceSection.active &&
+      block.kind === "paragraph" &&
+      isPostReferenceSectionHeading(block.text)
+    ) {
+      // Appendix / Supplementary / Methods after References resume normal prose.
+      referenceSection.active = false;
+    }
     /**
      * Reference entries are marked here rather than translated and thrown away
      * later: the kind is what keeps them out of the request queue, out of the
@@ -217,8 +243,10 @@ function buildPage(
       kind,
       rect: block.rect,
       fontSize: block.fontSize,
+      bold: block.bold,
       indent: block.indent,
       column: block.column,
+      inlineFormulas: block.inlineFormulas ?? [],
       sourceText: block.text,
       sourceHash,
       targetText: null,

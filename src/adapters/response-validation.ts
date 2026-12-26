@@ -1,25 +1,9 @@
 /**
- * Rejects responses that are not translations.
+ * Rejects responses that are not translations, and provides a resilient parser
+ * for structured rich-text JSON responses containing KaTeX LaTeX.
  *
- * Why this exists: free machine-translation endpoints answer with their *error
- * text* and a 200 status. The user saw a page where the Chinese column contained
- * "AUTO' IS AN INVALID SOURCE LANGUAGE. EXAMPLE: LANGPAIR=EN|IT ..." repeated
- * once per chunk: the request URL had been built wrong for that service, every
- * chunk came back as an error sentence, and nothing in the pipeline looked at
- * what the text actually said.
- *
- * Three signals are checked, all of them cheap and all of them about what the
- * text *is* rather than who sent it:
- *
- *  1. **Error sentences.** A fixed list of phrases the free services use, plus
- *     markup. A phrase only counts when the *source* does not contain it, so a
- *     paper about API errors cannot be flagged by quoting itself.
- *  2. **Repetition.** A paragraph of prose almost never contains the same
- *     sentence three times; an error message repeated per chunk always does.
- *  3. **Language.** If the source is prose and the target is Chinese but the
- *     answer has no CJK characters at all, the service did not translate it.
- *     Reference lists and equations are exempt: they carry no sentence
- *     punctuation and are deliberately returned unchanged.
+ * Why this module has zero relative imports: `scripts/check-response-validation.mjs`
+ * runs it directly in Node without a bundler. Keep it self-contained.
  */
 
 export interface ValidationInput {
@@ -35,6 +19,8 @@ export interface ValidationInput {
   providerKind: "llm" | "mt";
   /** Target language code, e.g. `zh-CN`. */
   targetLang: string;
+  /** Structured JSON is expected when rich-text or formula metadata was supplied. */
+  allowStructured?: boolean;
 }
 
 export type ValidationResult =
@@ -70,21 +56,221 @@ const ERROR_SIGNATURES: RegExp[] = [
   /<html[\s>]/i,
 ];
 
+const PROMPT_LEAK_SIGNATURES: RegExp[] = [
+  /<\/?(?:text_to_translate|previous_context|following_context|continuation_context|rich_formula_format|document_topic|formula_map)>/i,
+];
+
 const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
 const LATIN_LETTER = /[A-Za-z]/g;
 
-/** A source this long in Latin letters is prose worth checking. */
-const PROSE_LETTERS = 120;
-/** Words a sentence needs before it counts as prose. */
-const PROSE_SENTENCE_WORDS = 4;
-/** Whole sentences a source needs before the language check applies. */
-const PROSE_SENTENCES = 2;
+/**
+ * LaTeX command tails whose leading letter collides with a JSON escape
+ * (`\t`, `\b`, `\f`, `\r`, `\n`). When a model writes a single backslash inside
+ * JSON (e.g. `$\tau$`, `$\frac{1}{2}$`, `$\beta$`, `$\right)$`, `$\nabla$`),
+ * `JSON.parse` silently turns it into a control character unless repaired.
+ */
+const LATEX_ESCAPE_COLLISIONS: Record<string, RegExp> = {
+  t: /^(?:au|heta|imes|ext|extbf|extit|extrm|extsf|exttt|frac|ilde|o|op|riangle|riangleleft|riangleright|anh|an|iny|hickspace|hinspace)\b/,
+  b: /^(?:eta|ar|egin|inom|m|f|oldsymbol|ig|igg|igl|igr|iggl|iggr|igskip|lackboard|ot|oxed|ullet|arwedge)\b/,
+  f: /^(?:rac|orall|lat|rown|ootnotesize|box)\b/,
+  r: /^(?:ight|ho|angle|ceil|floor|m|ightarrow|ightharpoonup|ightharpoondown|ightleftharpoons|ightleftarrows|ightarrowtail|elax)\b/,
+  n: /^(?:abla|eq|e|u|ot|otin|orm|leq|geq|i|less|gtr|mid|parallel|subset|supset|subseteq|supseteq|ewline|olimits)\b/,
+};
+
+const CONTROL_TO_LETTER: Record<string, string> = {
+  "\t": "t",
+  "\b": "b",
+  "\f": "f",
+  "\r": "r",
+  "\n": "n",
+};
+
+/**
+ * Parses a structured JSON response `{"translation": "..."}`, repairing common
+ * LLM formatting defects (code fences, stray wrapper text, single-escaped
+ * LaTeX backslashes, and JSON control-character corruption in LaTeX commands).
+ */
+export function parseRichTranslationResponse(
+  text: string,
+): { translation: string } | null {
+  const stripped = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  if (!stripped) {
+    return null;
+  }
+
+  const candidates = [stripped];
+  const firstBrace = stripped.indexOf("{");
+  const lastBrace = stripped.lastIndexOf("}");
+  if (
+    firstBrace >= 0 &&
+    lastBrace > firstBrace &&
+    (firstBrace > 0 || lastBrace < stripped.length - 1)
+  ) {
+    candidates.push(stripped.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const candidate of candidates) {
+    for (const attempt of [candidate, repairJsonBackslashes(candidate)]) {
+      try {
+        const parsed = JSON.parse(attempt) as { translation?: unknown };
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          typeof parsed.translation === "string"
+        ) {
+          const cleaned = sanitizeParsedTranslation(parsed.translation);
+          if (cleaned) {
+            return { translation: cleaned };
+          }
+        }
+      } catch {
+        // Try next repair candidate.
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Repairs unescaped single backslashes inside JSON string literals so LaTeX
+ * commands like `\alpha`, `\sum`, `\frac`, `\tau`, `\beta`, `\right`, `\nabla`
+ * survive `JSON.parse` intact instead of throwing or turning into control chars.
+ */
+export function repairJsonBackslashes(raw: string): string {
+  let out = "";
+  let inString = false;
+  let index = 0;
+
+  while (index < raw.length) {
+    const ch = raw[index];
+    if (!inString) {
+      out += ch;
+      if (ch === '"') {
+        inString = true;
+      }
+      index++;
+      continue;
+    }
+
+    if (ch === '"') {
+      out += ch;
+      inString = false;
+      index++;
+      continue;
+    }
+
+    if (ch !== "\\") {
+      // Raw unescaped newline/tab inside a JSON string literal breaks JSON.parse.
+      if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else {
+        out += ch;
+      }
+      index++;
+      continue;
+    }
+
+    const next = raw[index + 1];
+    if (next === undefined) {
+      out += "\\\\";
+      index++;
+      continue;
+    }
+    if (next === "\\" || next === '"' || next === "/") {
+      out += `\\${next}`;
+      index += 2;
+      continue;
+    }
+    if (
+      next === "u" &&
+      /^[0-9a-fA-F]{4}/.test(raw.slice(index + 2, index + 6))
+    ) {
+      out += raw.slice(index, index + 6);
+      index += 6;
+      continue;
+    }
+    if (
+      next === "t" ||
+      next === "b" ||
+      next === "f" ||
+      next === "r" ||
+      next === "n"
+    ) {
+      const rest = raw.slice(index + 2);
+      if (LATEX_ESCAPE_COLLISIONS[next].test(rest)) {
+        out += `\\\\${next}`;
+        index += 2;
+        continue;
+      }
+      out += `\\${next}`;
+      index += 2;
+      continue;
+    }
+
+    // Any other `\X` is invalid JSON (most commonly a LaTeX command like \alpha,
+    // \sum, \mathbb, \hat, \left, \{, \}, \_, \,). Double-escape it.
+    out += `\\\\${next}`;
+    index += 2;
+  }
+
+  return out;
+}
+
+/**
+ * Restores LaTeX commands corrupted into ASCII control characters (`\f` from
+ * `\frac`, `\t` from `\tau`, etc.) and strips accidental prompt-tag wrappers.
+ */
+function sanitizeParsedTranslation(text: string): string {
+  const restored = text.replace(
+    /(\$\$[\s\S]*?\$\$|\$[^$\n]+?\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\))/g,
+    (segment) =>
+      segment.replace(/[\t\b\f\r\n]([A-Za-z]+)/g, (match, tail: string) => {
+        const letter = CONTROL_TO_LETTER[match[0]];
+        if (letter && LATEX_ESCAPE_COLLISIONS[letter]?.test(tail)) {
+          return `\\${letter}${tail}`;
+        }
+        return match;
+      }),
+  );
+  return restored
+    .replace(
+      /^\s*(?:<\/?text_to_translate>|TRANSLATION\s*[:：]|译文\s*[:：])\s*/i,
+      "",
+    )
+    .replace(/\s*<\/text_to_translate>\s*$/i, "")
+    .trim();
+}
 
 export function validateTranslation(input: ValidationInput): ValidationResult {
   const source = input.sourceText;
-  const target = input.targetText;
-  if (!target.trim()) {
+  const rawTarget = input.targetText;
+  if (!rawTarget.trim()) {
     return { valid: false, reason: "the response was empty" };
+  }
+
+  let target = rawTarget;
+  if (input.allowStructured) {
+    const parsed = parseRichTranslationResponse(rawTarget);
+    if (!parsed) {
+      return {
+        valid: false,
+        reason: "the response is not valid structured translation JSON",
+      };
+    }
+    target = parsed.translation;
+  } else if (
+    rawTarget.trim().startsWith("{") &&
+    rawTarget.trim().endsWith("}")
+  ) {
+    return { valid: false, reason: "the response is a JSON object" };
   }
 
   const sourceLower = source.toLowerCase();
@@ -98,8 +284,14 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
     }
   }
 
-  if (target.trim().startsWith("{") && target.trim().endsWith("}")) {
-    return { valid: false, reason: "the response is a JSON object" };
+  for (const pattern of PROMPT_LEAK_SIGNATURES) {
+    const match = pattern.exec(target);
+    if (match && !sourceLower.includes(match[0].toLowerCase())) {
+      return {
+        valid: false,
+        reason: `the response leaked prompt markup ("${match[0]}")`,
+      };
+    }
   }
 
   const repeated = repetitionRatio(target);
@@ -110,7 +302,8 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
     };
   }
 
-  if (target.length > Math.max(400, source.length * 6)) {
+  const maxLengthMultiplier = input.allowStructured ? 8 : 6;
+  if (target.length > Math.max(500, source.length * maxLengthMultiplier)) {
     return {
       valid: false,
       reason: `the response is ${Math.round(target.length / Math.max(1, source.length))}x the source length`,
@@ -121,29 +314,38 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
    * Language check, for prose only.
    *
    * `translateReferences` is off by default and the model is told to return
-   * reference entries unchanged, so "the answer is still English" is only
-   * suspicious when the source reads like sentences.
+   * reference entries and pure formulas unchanged. Genuine English prose
+   * returned unchanged (or without any CJK characters) is rejected so it can be
+   * retried instead of getting cached as untranslated English.
    */
   if (isCjkTarget(input.targetLang)) {
-    const echoed = normalizeForCompare(target) === normalizeForCompare(source);
-    if (echoed && input.providerKind === "llm") {
-      // A deliberate echo: the page keeps the original text (see
-      // translated-page.ts), which is the intended behaviour for references.
-      return { valid: true };
-    }
+    const proseSource = stripMathForLanguageCheck(source);
+    const proseTarget = stripMathForLanguageCheck(target);
+    const echoed =
+      normalizeForCompare(proseTarget) === normalizeForCompare(proseSource);
+    const exemptFromTranslation = isExemptSource(source);
+
     if (echoed) {
+      if (input.providerKind === "llm" && exemptFromTranslation) {
+        return { valid: true };
+      }
+      if (input.providerKind === "llm" && !looksLikeTranslatableProse(source)) {
+        return { valid: true };
+      }
       return {
         valid: false,
         reason: "the service returned the source text unchanged",
       };
     }
-    const sourceLetters = (source.match(LATIN_LETTER) ?? []).length;
-    if (
-      proseSentences(source) >= PROSE_SENTENCES &&
-      sourceLetters >= PROSE_LETTERS
-    ) {
-      const targetLetters = (target.match(LATIN_LETTER) ?? []).length;
-      if (!CJK.test(target) && targetLetters >= sourceLetters * 0.5) {
+
+    if (!exemptFromTranslation && looksLikeTranslatableProse(source)) {
+      const sourceLetters = (proseSource.match(LATIN_LETTER) ?? []).length;
+      const targetLetters = (proseTarget.match(LATIN_LETTER) ?? []).length;
+      if (
+        sourceLetters >= 40 &&
+        !CJK.test(proseTarget) &&
+        targetLetters >= sourceLetters * 0.45
+      ) {
         return {
           valid: false,
           reason:
@@ -159,6 +361,76 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
 /** Whitespace- and case-insensitive comparison, for the echo test. */
 function normalizeForCompare(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** Removes LaTeX math spans and placeholders before evaluating prose language. */
+function stripMathForLanguageCheck(text: string): string {
+  return text
+    .replace(/\$\$[\s\S]*?\$\$/g, " ")
+    .replace(/\$[^$\n]+?\$/g, " ")
+    .replace(/\\\[[\s\S]*?\\\]/g, " ")
+    .replace(/\\\([\s\S]*?\\\)/g, " ")
+    .replace(/\u27e6\s*\d+\s*\u27e7/g, " ");
+}
+
+/**
+ * True when the source is legitimately left untranslated in CJK mode:
+ * bibliography entries, URLs/DOIs, or pure formulas.
+ */
+function isExemptSource(source: string): boolean {
+  const trimmed = source.trim();
+  if (!trimmed) {
+    return true;
+  }
+  if (/^(?:https?:\/\/|doi:\s*|10\.\d{4,9}\/)/i.test(trimmed)) {
+    return true;
+  }
+  // Numbered citation entry, e.g. "[1] Y. Jin, ... (2011) 145-160."
+  if (/^\[\d{1,3}\]/.test(trimmed)) {
+    return true;
+  }
+  // Unnumbered bibliography entry: author initials + year/page range + commas.
+  const commas = (trimmed.match(/,/g) ?? []).length;
+  const initials = (trimmed.match(/\b[A-Z]\./g) ?? []).length;
+  const hasYear = /\b(?:19|20)\d{2}[a-z]?\b/.test(trimmed);
+  const hasJournalOrPages =
+    /\b(?:IEEE|ACM|Trans|Proc|Int|Conf|Journal|Vol|pp|eds?)\b\.?/i.test(
+      trimmed,
+    ) || /\b\d{2,4}\s*[-–]\s*\d{1,4}\b/.test(trimmed);
+  if (commas >= 3 && hasYear && (initials >= 2 || hasJournalOrPages)) {
+    const sentenceOpenings = (
+      trimmed.match(/[.!?]["”'’)\]]?\s+["“'‘]?[A-Z][a-z]/g) ?? []
+    ).length;
+    if (sentenceOpenings < 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the source is natural English prose (either multi-sentence or a
+ * substantial clause/sentence) that should contain CJK characters once
+ * translated into a CJK language.
+ */
+function looksLikeTranslatableProse(source: string): boolean {
+  const cleaned = stripMathForLanguageCheck(source);
+  const letters = (cleaned.match(LATIN_LETTER) ?? []).length;
+  if (letters < 40) {
+    return false;
+  }
+  const words = cleaned.match(/\b[A-Za-z]{2,}\b/g) ?? [];
+  if (words.length < 6) {
+    return false;
+  }
+  if (proseSentences(cleaned) >= 2 && letters >= 80) {
+    return true;
+  }
+  const functionWords =
+    cleaned.match(
+      /\b(?:the|and|for|with|that|this|these|those|from|into|where|when|which|while|are|was|were|have|has|can|will|our|their|between|using|based|shows|show|propose|proposed|method|model|results|paper|figure|table)\b/gi,
+    ) ?? [];
+  return functionWords.length >= 2;
 }
 
 /**

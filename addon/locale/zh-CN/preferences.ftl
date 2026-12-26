@@ -5,6 +5,12 @@ pref-general-header = 常规
 pref-enable =
     .label = 启用 DeepSeek 学术翻译
 pref-enable-desc = 停用后，条目面板入口与全部翻译功能将不可用。
+pref-reader-layout = PDF 阅读布局
+pref-reader-layout-hybrid =
+    .label = 原生 Reader + 译文右栏（推荐）
+pref-reader-layout-classic =
+    .label = 经典自绘双栏
+pref-reader-layout-desc = 混合模式保留 Zotero 原生 PDF 的选择、搜索、目录、链接、高亮和笔记能力；遇到兼容问题时可以切回经典双栏。
 
 pref-maintenance-header = 维护
 pref-api-header = API 设置

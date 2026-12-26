@@ -16,8 +16,14 @@ import {
 import { registerPreferencesScript } from "./integration/preferences-script";
 import {
   closeAllWorkspaces,
+  closeWorkspaceForWindow,
   initializeWorkspaces,
 } from "./integration/workspace-manager";
+import {
+  initializeReaderEvents,
+  refreshReaderToolbarButtons,
+  shutdownReaderEvents,
+} from "./integration/reader-events";
 import { getString, initLocale } from "./utils/locale";
 import { isWindowAlive } from "./utils/window";
 import { flushCaches } from "./storage/translation-cache";
@@ -33,6 +39,7 @@ import { flushCaches } from "./storage/translation-cache";
 
 const MODULE = "lifecycle";
 const STYLE_ELEMENT_ID = `${config.addonRef}-styles`;
+const KATEX_STYLE_ELEMENT_ID = `${config.addonRef}-katex-styles`;
 
 interface StartupInfo {
   id?: string;
@@ -69,6 +76,7 @@ async function onStartup(info?: StartupInfo): Promise<void> {
   registerPreferencePane();
   registerItemPane();
   initializeWorkspaces();
+  initializeReaderEvents();
 
   for (const win of Zotero.getMainWindows()) {
     if (isWindowAlive(win)) {
@@ -92,15 +100,27 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
   // Zotero's data-l10n machinery, which needs the file in this window.
   win.MozXULElement.insertFTLIfNeeded(`${config.addonRef}-mainWindow.ftl`);
 
-  registerStyleSheet(win);
+  registerStyleSheet(
+    win,
+    STYLE_ELEMENT_ID,
+    `chrome://${config.addonRef}/content/styles.css`,
+  );
+  registerStyleSheet(
+    win,
+    KATEX_STYLE_ELEMENT_ID,
+    `chrome://${config.addonRef}/content/vendor/katex/katex.min.css`,
+  );
   installItemPaneEntrypoints(win);
+  refreshReaderToolbarButtons();
   logger.debug(MODULE, "main window prepared");
 }
 
 async function onMainWindowUnload(win: Window): Promise<void> {
   try {
+    closeWorkspaceForWindow(win);
     uninstallItemPaneEntrypoints(win as _ZoteroTypes.MainWindow);
     win.document.getElementById(STYLE_ELEMENT_ID)?.remove();
+    win.document.getElementById(KATEX_STYLE_ELEMENT_ID)?.remove();
   } catch {
     // A dead wrapper cannot be cleaned up; Zotero already dropped the DOM.
   }
@@ -123,6 +143,7 @@ function onShutdown(): void {
   // Close before unregistering the entry points so that no workspace is left
   // pointing at a removed item pane section.
   closeAllWorkspaces();
+  shutdownReaderEvents();
   for (const win of Zotero.getMainWindows()) {
     if (isWindowAlive(win)) {
       uninstallItemPaneEntrypoints(win);
@@ -134,6 +155,7 @@ function onShutdown(): void {
   for (const win of Zotero.getMainWindows()) {
     try {
       win.document.getElementById(STYLE_ELEMENT_ID)?.remove();
+      win.document.getElementById(KATEX_STYLE_ELEMENT_ID)?.remove();
     } catch {
       // Ignore dead windows during shutdown.
     }
@@ -154,14 +176,17 @@ function onShutdown(): void {
  * The link element is created through the toolkit so that it lands in the right
  * namespace regardless of whether the window document is XUL-based.
  */
-function registerStyleSheet(win: _ZoteroTypes.MainWindow): void {
+function registerStyleSheet(
+  win: _ZoteroTypes.MainWindow,
+  id: string,
+  href: string,
+): void {
   const doc = win.document;
-  if (doc.getElementById(STYLE_ELEMENT_ID)) {
+  if (doc.getElementById(id)) {
     return;
   }
-  const href = `chrome://${config.addonRef}/content/styles.css`;
   const link = ztoolkit.UI.createElement(doc, "link", {
-    id: STYLE_ELEMENT_ID,
+    id,
     properties: {
       type: "text/css",
       rel: "stylesheet",

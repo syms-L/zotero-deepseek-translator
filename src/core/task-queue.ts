@@ -62,11 +62,21 @@ export class TranslationQueue {
   constructor(private readonly concurrency: () => number) {}
 
   /**
-   * Adds a task, or returns false when one for the same id is already queued or
-   * running.
+   * Adds a task, or promotes an already-queued task if the new request has a
+   * higher priority (e.g. a `prefetch` page the reader just navigated to).
    */
   enqueue(task: QueueTask): boolean {
-    if (this.active.has(task.id) || this.tasks.some((t) => t.id === task.id)) {
+    if (this.active.has(task.id)) {
+      return false;
+    }
+    const existing = this.tasks.find((t) => t.id === task.id);
+    if (existing) {
+      if (PRIORITY_RANK[task.priority] < PRIORITY_RANK[existing.priority]) {
+        existing.priority = task.priority;
+        this.sort();
+        this.emit();
+        this.pump();
+      }
       return false;
     }
     this.tasks.push(task);
@@ -75,6 +85,25 @@ export class TranslationQueue {
       "queue",
       `queued ${task.id} as ${task.priority} (${this.tasks.length} waiting)`,
     );
+    this.emit();
+    this.pump();
+    return true;
+  }
+
+  /**
+   * Raises the priority of a waiting task (e.g. when the reader scrolls onto a
+   * page that was sitting at the back of the queue as a `prefetch`).
+   */
+  promote(id: string, priority: TaskPriority): boolean {
+    const existing = this.tasks.find((t) => t.id === id);
+    if (
+      !existing ||
+      PRIORITY_RANK[priority] >= PRIORITY_RANK[existing.priority]
+    ) {
+      return false;
+    }
+    existing.priority = priority;
+    this.sort();
     this.emit();
     this.pump();
     return true;
@@ -121,6 +150,26 @@ export class TranslationQueue {
     this.tasks = kept;
     if (cancelled) {
       this.emit();
+    }
+    return cancelled;
+  }
+
+  /**
+   * Cancels stale automatic `current`-page translations for the same attachment
+   * once the reader has scrolled away to another page. Finished segments stay
+   * cached, while freeing concurrency slots immediately for the new page.
+   */
+  cancelStaleCurrent(attachmentID: number, activePageIndex: number): number {
+    const matches = (task: QueueTask) =>
+      task.priority === "current" &&
+      task.attachmentID === attachmentID &&
+      task.pageIndex !== activePageIndex;
+    let cancelled = this.cancelWhere(matches);
+    for (const task of [...this.active.values()]) {
+      if (matches(task)) {
+        task.cancel();
+        cancelled++;
+      }
     }
     return cancelled;
   }
