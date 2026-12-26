@@ -1,7 +1,11 @@
 import { logger } from "../core/logger";
 import {
   looksLikeFormula,
+  hasNaturalLanguageClause,
+  looksLikeOptimizationEquation,
+  looksLikeSymbolOnlyEquation,
   looksLikeSymbolText,
+  startsWithNaturalWordEquation,
   stripPdfGlyphArtefacts,
 } from "../core/text-segmenter";
 import { hasMathSymbol, looksLikeProseLine } from "../core/text-segmenter";
@@ -47,6 +51,10 @@ export interface PageBlock {
   rect: BlockRect;
   /** Estimated type size in PDF points. */
   fontSize: number;
+  /** True for a standalone bold subheading. */
+  bold?: boolean;
+  /** A detected full-width caption whose rectangle must not be clamped. */
+  fullWidth?: boolean;
   /** First-line indent in PDF points, relative to `rect.x`. */
   indent: number;
   /** 0 = left column, 1 = right column, -1 = spans the page. */
@@ -168,7 +176,7 @@ interface TableRegion {
 }
 
 /** A detected table plus the gutters that gave it away. */
-interface TableCandidate {
+export interface TableCandidate {
   region: TableRegion;
   gutters: Corridor[];
 }
@@ -258,15 +266,6 @@ const FRAGMENT_FONT_SHARE = 0.8;
  * from the block and used to break that block in two.
  */
 const FRAGMENT_MAX_CHARS = 4;
-
-/**
- * A drop cap is one glyph (at most two, twice for good measure) set far larger
- * than the line it opens. The count and the ratio together are what keep the
- * rule off lines of mathematics, whose glyphs mix sizes on purpose.
- */
-const DROP_CAP_MAX_GLYPHS = 2;
-/** How much larger than the line's other glyphs a drop cap has to be. */
-const DROP_CAP_RATIO = 1.4;
 
 /** A line that opens a list item: it starts a block of its own. */
 const BULLET_START = /^[•·‣▪◦●○◆■□※*]\s*/u;
@@ -550,7 +549,10 @@ function buildLines(
    * cell into its own segment) and they must not constrain the prose around
    * them.
    */
-  const tables = detectTables(rows, allGutters, figures);
+  const tables = mergeTableContinuations(
+    detectTables(rows, allGutters, figures),
+    rows,
+  );
   const tableGutters = new Set(tables.flatMap((table) => table.gutters));
   const corridors = removeWeakNestedGutters(
     allGutters.filter((gutter) => !tableGutters.has(gutter)),
@@ -736,7 +738,16 @@ function detectTables(
     if (gridRows.length < MIN_TABLE_ROWS) {
       continue;
     }
-    const crossings = gridRows.reduce(
+    const tableFontSize = dominantFontSize(
+      gridRows.flatMap((row) => row.map((char) => char)),
+    );
+    const typedGridRows = gridRows.filter(
+      (row) => Math.abs(dominantFontSize(row) - tableFontSize) <= 0.5,
+    );
+    if (typedGridRows.length < MIN_TABLE_ROWS) {
+      continue;
+    }
+    const crossings = typedGridRows.reduce(
       (sum, row) =>
         sum + band.filter((corridor) => splitIndexAt(row, corridor) > 0).length,
       0,
@@ -747,10 +758,10 @@ function detectTables(
      * (a figure's sub-panels chained onto the page's column gutter) rows cross
      * only one or two of its gutters, so a low mean rejects it.
      */
-    if (crossings < gridRows.length * band.length * 0.5) {
+    if (crossings < typedGridRows.length * band.length * 0.5) {
       logger.debug(
         MODULE,
-        `rejected table candidate: ${band.length} gutters, ${gridRows.length} ` +
+        `rejected table candidate: ${band.length} gutters, ${typedGridRows.length} ` +
           `crossing row(s), mean crossings ${(crossings / gridRows.length).toFixed(1)}`,
       );
       continue;
@@ -761,15 +772,15 @@ function detectTables(
         .map(
           (corridor) => `${corridor.lo.toFixed(1)}-${corridor.hi.toFixed(1)}`,
         )
-        .join(", ")}), ${gridRows.length} crossing row(s), ` +
+        .join(", ")}), ${typedGridRows.length} crossing row(s), ` +
         `band y ${topLimit.toFixed(0)}-${bottomLimit.toFixed(0)}`,
     );
-    gridRows.sort(
+    typedGridRows.sort(
       (a, b) =>
         Math.min(...a.map((char) => char.top)) -
         Math.min(...b.map((char) => char.top)),
     );
-    const rowTops = gridRows.map((row) =>
+    const rowTops = typedGridRows.map((row) =>
       Math.min(...row.map((char) => char.top)),
     );
     const pitches = rowTops
@@ -785,7 +796,7 @@ function detectTables(
      */
     const splitGap = Math.max(18, medianPitch * 2);
     const clusters: TextChar[][][] = [];
-    for (const row of gridRows) {
+    for (const row of typedGridRows) {
       const top = Math.min(...row.map((char) => char.top));
       const current = clusters[clusters.length - 1];
       const previousTop = current?.length
@@ -799,10 +810,10 @@ function detectTables(
     }
     logger.debug(
       MODULE,
-      `table band: ${band.length} gutters, ${gridRows.length} strong rows, ` +
+      `table band: ${band.length} gutters, ${typedGridRows.length} strong rows, ` +
         `${clusters.length} vertical cluster(s)`,
     );
-    for (const [clusterIndex, cluster] of clusters.entries()) {
+    for (const cluster of clusters) {
       if (cluster.length < MIN_TABLE_ROWS) {
         continue;
       }
@@ -824,11 +835,14 @@ function detectTables(
         ...cluster.map((row) => Math.max(...row.map((char) => char.x1))),
       );
       const clusterTopLimit =
-        clusterIndex === 0 ? topLimit : clusterTop - TABLE_ROW_TOLERANCE;
+        clusterTop - Math.max(TABLE_ROW_TOLERANCE, tableFontSize * 4);
       const clusterBottomLimit = clusterBottom + TABLE_ROW_TOLERANCE;
       const tableRows = rows.filter((row) => {
         const top = Math.min(...row.map((char) => char.top));
         if (top < clusterTopLimit || top > clusterBottomLimit) {
+          return false;
+        }
+        if (Math.abs(dominantFontSize(row) - tableFontSize) > 0.5) {
           return false;
         }
         const left = Math.min(...row.map((char) => char.x));
@@ -881,6 +895,80 @@ function detectTables(
     }
   }
   return tables;
+}
+
+/**
+ * Joins vertically adjacent table clusters with the same horizontal extent.
+ *
+ * A table containing tall multi-line formula cells can look like two clusters
+ * because its internal row spacing exceeds the normal grid pitch. Leaving the
+ * gap between them as prose produced a huge formula block that covered the
+ * caption. Tables separated by real text are farther apart or have different
+ * x extents, so they remain independent.
+ */
+export function mergeTableContinuations(
+  candidates: TableCandidate[],
+  rows: TextChar[][] = [],
+): TableCandidate[] {
+  const merged = [...candidates].sort(
+    (a, b) => a.region.rect.y - b.region.rect.y,
+  );
+  for (let index = 0; index < merged.length - 1; index++) {
+    const current = merged[index];
+    const next = merged[index + 1];
+    const currentRight = current.region.rect.x + current.region.rect.width;
+    const nextRight = next.region.rect.x + next.region.rect.width;
+    const overlap =
+      Math.min(currentRight, nextRight) -
+      Math.max(current.region.rect.x, next.region.rect.x);
+    const narrower = Math.min(
+      current.region.rect.width,
+      next.region.rect.width,
+    );
+    const gap =
+      next.region.rect.y - (current.region.rect.y + current.region.rect.height);
+    const hasNewCaption = rows.some((row) => {
+      const top = Math.min(...row.map((char) => char.top));
+      const text = makeLine(row).text.trim();
+      return (
+        top > current.region.rect.y + current.region.rect.height &&
+        top < next.region.rect.y &&
+        /^table\b/i.test(text) &&
+        FIGURE_CAPTION_START.test(text)
+      );
+    });
+    if (overlap < narrower * 0.6 || gap > 80) {
+      continue;
+    }
+    if (hasNewCaption) {
+      continue;
+    }
+
+    const left = Math.min(current.region.rect.x, next.region.rect.x);
+    const top = Math.min(current.region.rect.y, next.region.rect.y);
+    const right = Math.max(currentRight, nextRight);
+    const bottom = Math.max(
+      current.region.rect.y + current.region.rect.height,
+      next.region.rect.y + next.region.rect.height,
+    );
+    current.region = {
+      rect: {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+      },
+      rowTops: [...current.region.rowTops, ...next.region.rowTops],
+      text: `${current.region.text} ${next.region.text}`
+        .replace(/\s+/g, " ")
+        .trim(),
+      fontSize: Math.max(current.region.fontSize, next.region.fontSize),
+    };
+    current.gutters = [...current.gutters, ...next.gutters];
+    merged.splice(index + 1, 1);
+    index--;
+  }
+  return merged;
 }
 
 /**
@@ -1323,25 +1411,14 @@ function makeLine(
   /**
    * The line's type size.
    *
-   * Normally the largest glyph size, but a drop cap is an exception: some
-   * journals set a paragraph's first letter two or three times the body size
-   * ("T his review ..."). Taken at face value that made the line it opens three
-   * times the size of every other line in its paragraph, so the paragraph was
-   * cut in two there and its translation was drawn at the cap's scale - the
-   * "font sizes do not agree" a reader sees.
-   *
-   * The cap is recognised as a *single* oversized glyph: at most two glyphs sit
-   * at the maximum, and that maximum is at least 1.4x the size most of the
-   * glyphs are set in. A line of mathematics mixes base and script sizes on
-   * purpose and keeps its maximum, so no ordinary line changes size.
+   * Use the size most of the line is set in rather than its tallest glyph.
+   * Drop caps and a single enlarged summation or operator are both exceptions
+   * to the body's type size. Taking the maximum made such a glyph look like a
+   * change of paragraph type size and cut a prose block immediately after it.
+   * A heading remains a heading because all of its ordinary glyphs share the
+   * larger size, so the same dominant-size rule still reports that size.
    */
-  const atMaxSize = chars.filter(
-    (char) => char.fontSize >= maxSize - 0.01,
-  ).length;
   const dominantSize = dominantFontSize(chars);
-  const dropCap =
-    atMaxSize <= DROP_CAP_MAX_GLYPHS &&
-    maxSize >= dominantSize * DROP_CAP_RATIO;
   /**
    * The font the line is *mostly* set in, weighted by the text each glyph
    * contributes.
@@ -1370,7 +1447,7 @@ function makeLine(
     bottom: Math.max(...chars.map((c) => c.bottom)),
     x0: Math.min(...chars.map((c) => c.x)),
     x1: Math.max(...chars.map((c) => c.x1)),
-    fontSize: dropCap ? dominantSize : maxSize,
+    fontSize: dominantSize,
     text: text.replace(/\s+/g, " ").trim(),
     mathFont,
     fontName: dominantFont,
@@ -1394,7 +1471,7 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
   if (chars.length < 2) {
     return [];
   }
-  const sorted = [...chars].sort((a, b) => a.x - b.x);
+  const sorted = splitMixedFormulaItems(chars).sort((a, b) => a.x - b.x);
   const bodySize = dominantFontSize(sorted);
   const hasArtifact = (text: string): boolean => {
     for (const char of text) {
@@ -1574,7 +1651,92 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
       used.add(char);
     }
   }
-  return runs;
+  return mergeAdjacentFormulaRuns(runs);
+}
+
+/**
+ * Splits mixed text items at word boundaries before formula seeding.
+ *
+ * pdf.js sometimes returns `= 0, it means that neighbor-` as one item in the
+ * body font. The seed then treated every word after the formula as part of the
+ * math run and the raster patch covered prose. Proportional sub-item boxes are
+ * sufficient here: they are only used to decide formula adjacency.
+ */
+function splitMixedFormulaItems(chars: TextChar[]): TextChar[] {
+  const split: TextChar[] = [];
+  for (const char of chars) {
+    const parts = char.str.match(/\s+|\S+/g);
+    if (!parts || parts.length < 2) {
+      split.push(char);
+      continue;
+    }
+    const total = Math.max(1, char.str.length);
+    let consumed = 0;
+    for (const part of parts) {
+      const left = char.x + ((char.x1 - char.x) * consumed) / total;
+      consumed += part.length;
+      const right = char.x + ((char.x1 - char.x) * consumed) / total;
+      split.push({ ...char, str: part, x: left, x1: right });
+    }
+  }
+  return split;
+}
+
+/** Joins adjacent formula seeds on one baseline into one raster-safe patch. */
+function mergeAdjacentFormulaRuns(
+  runs: InlineFormulaRun[],
+): InlineFormulaRun[] {
+  const merged: InlineFormulaRun[] = [];
+  for (const run of [...runs].sort((a, b) => {
+    const topDiff = a.rect.y - b.rect.y;
+    return Math.abs(topDiff) <= 1.5 ? a.rect.x - b.rect.x : topDiff;
+  })) {
+    const previous = merged[merged.length - 1];
+    const gap = previous
+      ? run.rect.x - (previous.rect.x + previous.rect.width)
+      : Number.POSITIVE_INFINITY;
+    if (
+      previous &&
+      Math.abs(previous.baseline - run.baseline) <= 1.2 &&
+      gap >= -1 &&
+      gap <= 2.5
+    ) {
+      const left = Math.min(previous.rect.x, run.rect.x);
+      const top = Math.min(previous.rect.y, run.rect.y);
+      const right = Math.max(
+        previous.rect.x + previous.rect.width,
+        run.rect.x + run.rect.width,
+      );
+      const bottom = Math.max(
+        previous.rect.y + previous.rect.height,
+        run.rect.y + run.rect.height,
+      );
+      previous.text = `${previous.text}${gap > 0.4 ? " " : ""}${run.text}`;
+      previous.rect = {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+      };
+      previous.glyphs = [...(previous.glyphs ?? []), ...(run.glyphs ?? [])];
+      continue;
+    }
+    const copy = { ...run, rect: { ...run.rect } };
+    const caret = copy.glyphs?.find((glyph) => glyph.text === "^");
+    if (caret && /^\^/.test(copy.text)) {
+      // The base variable immediately before a hat is often reported as a
+      // separate font run. Include it so the raster patch cannot show a hat
+      // floating without its x/v.
+      const extension = Math.min(6, caret.size * 0.9);
+      copy.rect.x = Math.max(0, copy.rect.x - extension);
+      copy.rect.width += extension;
+    }
+    merged.push(copy);
+  }
+  for (const run of merged) {
+    run.text = stripPdfGlyphArtefacts(run.text).replace(/\s+/g, " ").trim();
+  }
+  return merged;
 }
 
 function assignColumn(
@@ -1675,7 +1837,17 @@ function isFormulaLine(
   line: Line,
   range: { left: number; right: number } | undefined,
 ): boolean {
-  if (looksLikeProseLine(line.text)) {
+  if (looksLikeOptimizationEquation(line.text)) {
+    return true;
+  }
+  const proseLead = startsWithNaturalWordEquation(line.text);
+  if (looksLikeSymbolOnlyEquation(line.text) && !proseLead) {
+    return true;
+  }
+  if (proseLead && hasMathSymbol(line.text)) {
+    return false;
+  }
+  if (looksLikeProseLine(line.text) || hasNaturalLanguageClause(line.text)) {
     return false;
   }
   // This inline formula is followed by a real prose word and starts at the
@@ -1708,8 +1880,19 @@ function groupBlocks(
    */
   const tableRowTops = new Set(tables.flatMap((table) => table.rowTops));
   const prose = lines.filter(
-    (line) => !tableRowTops.has(Math.round(line.top * 10) / 10),
+    (line) =>
+      !tableRowTops.has(Math.round(line.top * 10) / 10) &&
+      !tables.some((table) => {
+        const centerY = (line.top + line.bottom) / 2;
+        return (
+          centerY >= table.rect.y - 2 &&
+          centerY <= table.rect.y + table.rect.height + 2 &&
+          line.x1 >= table.rect.x - 2 &&
+          line.x0 <= table.rect.x + table.rect.width + 2
+        );
+      }),
   );
+  const captionResult = collectCaptionBlocks(prose, figures);
   /**
    * Lines are grouped *per column*.
    *
@@ -1719,31 +1902,16 @@ function groupBlocks(
    * up with 122 blocks instead of a dozen paragraphs.
    */
   const byColumn = new Map<number, Line[]>();
-  let caption: { fontSize: number; bottom: number; left: number } | null = null;
   for (const line of prose) {
-    const captionStart =
-      FIGURE_CAPTION_START.test(line.text.trim()) &&
-      isNearFigure(line, figures);
-    const captionContinuation =
-      caption !== null &&
-      Math.abs(line.fontSize - caption.fontSize) <= 0.5 &&
-      Math.abs(line.x0 - caption.left) <= 3 &&
-      line.top - caption.bottom <= caption.fontSize * 0.8;
-    const column =
-      captionStart || captionContinuation
-        ? -1
-        : assignColumn(line, corridors, pageWidth);
-    if (captionStart) {
-      caption = {
-        fontSize: line.fontSize,
-        bottom: line.bottom,
-        left: line.x0,
-      };
-    } else if (captionContinuation && caption) {
-      caption.bottom = line.bottom;
-    } else {
-      caption = null;
+    if (captionResult.lines.has(line)) {
+      continue;
     }
+    const abstractHeading = /^a\s*b\s*s\s*t\s*r\s*a\s*c\s*t$/i.test(
+      line.text.trim(),
+    );
+    const column = abstractHeading
+      ? -1
+      : assignColumn(line, corridors, pageWidth);
     const bucket = byColumn.get(column);
     if (bucket) {
       bucket.push(line);
@@ -1769,7 +1937,7 @@ function groupBlocks(
     });
   }
 
-  const blocks: PageBlock[] = [];
+  const blocks: PageBlock[] = [...captionResult.blocks];
   for (const [column, columnLines] of byColumn) {
     columnLines.sort((a, b) => a.top - b.top);
     /** Horizontal extent of this column, used to clamp and to detect breaks. */
@@ -1800,6 +1968,15 @@ function groupBlocks(
       let end = index;
       let hasFormula = false;
       while (end < columnLines.length && (isFormula[end] || isFragment[end])) {
+        if (end > index) {
+          const gap = columnLines[end].top - columnLines[end - 1].bottom;
+          const maxGap =
+            Math.max(columnLines[end].fontSize, columnLines[end - 1].fontSize) *
+            2;
+          if (gap > maxGap) {
+            break;
+          }
+        }
         hasFormula = hasFormula || isFormula[end];
         end++;
       }
@@ -1832,7 +2009,7 @@ function groupBlocks(
      * the paragraph whole.
      */
     let droppedBottom: number | null = null;
-    const flush = () => {
+    const flush = (bold = false) => {
       if (!pending.length) {
         return;
       }
@@ -1863,6 +2040,7 @@ function groupBlocks(
         text: stripPdfGlyphArtefacts(rawText).replace(/\s+/g, " ").trim(),
         rect,
         fontSize: Math.max(...pending.map((line) => line.fontSize)),
+        bold,
         /**
          * Measured against the final rectangle, so a block clamped to its column
          * cannot also gain an indent it never had.
@@ -1992,11 +2170,22 @@ function groupBlocks(
       const sameStart =
         Math.abs(line.x0 - previous.x0) <= startTolerance ||
         Math.abs(line.x0 - pending[0].x0) <= startTolerance;
-      const fontContinuation =
+      /**
+       * A short run in one PDF font followed by a different font at the start
+       * of a new capitalised sentence is a standalone bold subheading such as
+       * "Perception of motion salience measures...". It is not a continuation
+       * of the paragraph that follows it.
+       */
+      const pendingTextLength = pending.reduce(
+        (total, item) => total + item.text.length,
+        0,
+      );
+      const standaloneFontRun =
         !sameFont &&
-        !SENTENCE_END.test(previous.text.trim()) &&
-        sameStart &&
-        regularLeading;
+        pending.length <= 3 &&
+        pending.every((item) => item.fontName === pending[0].fontName) &&
+        pendingTextLength <= 240 &&
+        /^[A-Z0-9(]/.test(line.text.trim());
       /**
        * A paragraph also ends in the two ways a printed page marks one.
        *
@@ -2028,6 +2217,24 @@ function groupBlocks(
         (BULLET_START.test(pending[0].text) ||
           NUMBERED_ITEM_START.test(pending[0].text)) &&
         !SENTENCE_END.test(previous.text);
+      /**
+       * A font change can also be inline emphasis on a continuation line. Keep
+       * that line with the paragraph when it returns to the column edge, but
+       * never override an indent: the body line below a run-in heading is the
+       * exact shape this rule must leave separate.
+       */
+      const fontContinuation =
+        !sameFont &&
+        !indented &&
+        !SENTENCE_END.test(previous.text.trim()) &&
+        sameStart &&
+        regularLeading;
+      if (standaloneFontRun) {
+        flush(true);
+        pending = [line];
+        droppedBottom = null;
+        continue;
+      }
       const endsParagraph =
         ((indented &&
           !hangingIndent &&
@@ -2064,15 +2271,193 @@ function groupBlocks(
     indent: 0,
     column: -1,
   }));
-  return orderBlocks(
-    applyColumnConstraints(
+  const retainedBlocks = blocks.filter((block) => {
+    if (block.kind !== "formula") {
+      return true;
+    }
+    return !tables.some((table) => {
+      const rect = table.rect;
+      const bottom = rect.y + rect.height;
+      const blockBottom = block.rect.y + block.rect.height;
+      const horizontalTolerance = Math.max(8, block.fontSize * 2);
+      return (
+        block.rect.x >= rect.x - horizontalTolerance &&
+        block.rect.x + block.rect.width <=
+          rect.x + rect.width + horizontalTolerance &&
+        block.rect.y >= rect.y - 2 &&
+        block.rect.y <= bottom + 4 &&
+        blockBottom <= bottom + Math.max(20, block.fontSize * 6)
+      );
+    });
+  });
+  const constrained = applyColumnConstraints(
+    [...retainedBlocks, ...tableBlocks],
+    corridors,
+  );
+  return mergeInlineFormulaInterruptions(
+    orderBlocks(
       suppressEquationFragments(
-        mergeDetachedParagraphTails([...blocks, ...tableBlocks], pageWidth),
+        mergeDetachedParagraphTails(constrained, pageWidth),
         pageWidth,
       ),
-      corridors,
     ),
+    pageWidth,
   );
+}
+
+/**
+ * Collects entire figure-caption bands, including both column halves.
+ *
+ * A full-width caption is split at the page gutter before block grouping. The
+ * right half can appear before the left half in the extracted line order, so a
+ * single per-line "caption active" flag cut one caption into several blocks.
+ * Build the caption band from its `Fig.` start, then merge every same-size row
+ * in that contiguous band.
+ */
+function collectCaptionBlocks(
+  lines: Line[],
+  figures: BlockRect[],
+): { blocks: PageBlock[]; lines: Set<Line> } {
+  const ordered = [...lines].sort((a, b) => {
+    const topDiff = a.top - b.top;
+    return Math.abs(topDiff) <= 0.75 ? a.x0 - b.x0 : topDiff;
+  });
+  const claimed = new Set<Line>();
+  const blocks: PageBlock[] = [];
+  for (const start of ordered) {
+    if (
+      claimed.has(start) ||
+      !FIGURE_CAPTION_START.test(start.text.trim()) ||
+      !isNearFigure(start, figures)
+    ) {
+      continue;
+    }
+
+    const members: Line[] = [];
+    let bottom = start.bottom;
+    for (const line of ordered) {
+      if (
+        claimed.has(line) ||
+        Math.abs(line.fontSize - start.fontSize) > 0.5 ||
+        line.top < start.top - 0.5
+      ) {
+        continue;
+      }
+      if (line.top - bottom > start.fontSize * 0.8) {
+        continue;
+      }
+      members.push(line);
+      bottom = Math.max(bottom, line.bottom);
+    }
+    if (!members.length) {
+      continue;
+    }
+    blocks.push({
+      kind: "paragraph",
+      text: joinLines(members),
+      rect: rectOf(members),
+      fontSize: Math.max(...members.map((line) => line.fontSize)),
+      indent: 0,
+      column: -1,
+      fullWidth: true,
+    });
+    for (const line of members) {
+      claimed.add(line);
+    }
+  }
+  return { blocks, lines: claimed };
+}
+
+/**
+ * Rejoins prose that was interrupted by one tiny inline-formula fragment.
+ *
+ * A stacked fraction can put its denominator on a separate visual row. The
+ * parser then produced `paragraph -> small formula -> paragraph` even though
+ * the sentence continues through all three. Keeping the formula as a separate
+ * fixed block left a large vertical hole and detached the fraction from its
+ * sentence; this pass restores one paragraph and retains the formula rectangle
+ * as an inline run.
+ */
+export function mergeInlineFormulaInterruptions(
+  blocks: PageBlock[],
+  pageWidth: number,
+): PageBlock[] {
+  const merged: PageBlock[] = [];
+  for (let index = 0; index < blocks.length; index++) {
+    const before = blocks[index];
+    const formula = blocks[index + 1];
+    const after = blocks[index + 2];
+    if (
+      !before ||
+      !formula ||
+      !after ||
+      before.kind !== "paragraph" ||
+      formula.kind !== "formula" ||
+      after.kind !== "paragraph" ||
+      before.column !== formula.column ||
+      formula.column !== after.column
+    ) {
+      merged.push(before);
+      continue;
+    }
+
+    const beforeBottom = before.rect.y + before.rect.height;
+    const formulaBottom = formula.rect.y + formula.rect.height;
+    const overlapsBefore =
+      intersectRects(before.rect, formula.rect) ||
+      formula.rect.y - beforeBottom <= Math.max(3, before.fontSize * 0.8);
+    const smallInline =
+      formula.fontSize <= before.fontSize * 0.72 &&
+      formula.rect.width <= Math.max(40, before.rect.width * 0.5) &&
+      formula.rect.height <= before.fontSize * 2.2;
+    const continues =
+      !SENTENCE_END.test(before.text.trim()) &&
+      /^[a-z(]/.test(after.text.trim()) &&
+      after.rect.y - formulaBottom <=
+        Math.max(12, Math.max(before.fontSize, after.fontSize) * 1.5);
+
+    if (!overlapsBefore || !smallInline || !continues) {
+      merged.push(before);
+      continue;
+    }
+
+    const inlineText = stripPdfGlyphArtefacts(formula.text).trim();
+    const inlineFormula: InlineFormulaRun = {
+      text: inlineText,
+      rect: formula.rect,
+      baseline: formula.rect.y + formula.fontSize * 0.85,
+    };
+    const left = Math.min(before.rect.x, formula.rect.x, after.rect.x);
+    const right = Math.max(
+      before.rect.x + before.rect.width,
+      formula.rect.x + formula.rect.width,
+      after.rect.x + after.rect.width,
+    );
+    const bottom = Math.max(
+      beforeBottom,
+      formulaBottom,
+      after.rect.y + after.rect.height,
+    );
+    merged.push({
+      ...before,
+      text: `${before.text} ${inlineText} ${after.text}`
+        .replace(/\s+/g, " ")
+        .trim(),
+      rect: {
+        x: left,
+        y: Math.min(before.rect.y, formula.rect.y, after.rect.y),
+        width: Math.min(pageWidth - left, right - left),
+        height: bottom - Math.min(before.rect.y, formula.rect.y, after.rect.y),
+      },
+      inlineFormulas: [
+        ...(before.inlineFormulas ?? []),
+        inlineFormula,
+        ...(after.inlineFormulas ?? []),
+      ],
+    });
+    index += 2;
+  }
+  return merged;
 }
 
 /** A caption is only a caption when it sits next to a real figure region. */
@@ -2097,7 +2482,7 @@ function isNearFigure(line: Line, figures: BlockRect[]): boolean {
  * grouped separately even though it starts at the abstract's x and continues
  * with lowercase text on the next baseline.
  */
-function mergeDetachedParagraphTails(
+export function mergeDetachedParagraphTails(
   blocks: PageBlock[],
   pageWidth: number,
 ): PageBlock[] {
@@ -2128,11 +2513,33 @@ function mergeDetachedParagraphTails(
       Math.abs(block.rect.x - sameColumn.rect.x) <= 2 &&
       columnGap >= -1 &&
       columnGap <= Math.max(3, block.fontSize * 1.2);
+    const detachedCandidate =
+      block.kind === "paragraph"
+        ? [...merged]
+            .reverse()
+            .find(
+              (candidate) =>
+                candidate.kind === "paragraph" &&
+                candidate.column !== block.column &&
+                Math.abs(candidate.rect.x - block.rect.x) <= 2 &&
+                block.rect.y - (candidate.rect.y + candidate.rect.height) >=
+                  -1 &&
+                block.rect.y - (candidate.rect.y + candidate.rect.height) <=
+                  Math.max(3, block.fontSize * 1.2) &&
+                candidate.rect.width >=
+                  Math.max(pageWidth * 0.35, block.rect.width * 1.8) &&
+                !SENTENCE_END.test(candidate.text.trim()) &&
+                /^[a-z(,;]/.test(block.text.trim()),
+            )
+        : undefined;
     if (!tail) {
       merged.push(block);
       continue;
     }
-    const previous = hyphenContinuation || formulaTail ? sameColumn : tail;
+    const previous =
+      hyphenContinuation || formulaTail
+        ? sameColumn
+        : (detachedCandidate ?? tail);
     const previousBottom = previous.rect.y + previous.rect.height;
     const gap = block.rect.y - previousBottom;
     const sameSize = Math.abs(block.fontSize - previous.fontSize) <= 1;
@@ -2203,8 +2610,13 @@ function suppressEquationFragments(
       return xOverlap > 0 && yOverlap > 0;
     });
     const equationStart = /^(?:min|max|arg\s+min|arg\s+max|s\.t\.)/i.test(text);
+    const casesBranch = /^(?:[01]\s*,\s*)?(?:if|otherwise)\b/i.test(text);
     const wordCount = (text.match(/[A-Za-z]{2,}/g) ?? []).length;
     const shortSymbolRun = text.length <= 16;
+    if (overlapsFormula && casesBranch && wordCount <= 12) {
+      block.kind = "formula";
+      continue;
+    }
     if (
       (equationStart || (overlapsFormula && wordCount <= 8)) &&
       (hasMathSymbol(text) || shortSymbolRun)
@@ -2233,6 +2645,9 @@ function applyColumnConstraints(
   corridors: Corridor[],
 ): PageBlock[] {
   for (const block of blocks) {
+    if (block.fullWidth) {
+      continue;
+    }
     const middle = block.rect.y + block.rect.height / 2;
     const right = block.rect.x + block.rect.width;
     for (const corridor of corridors) {

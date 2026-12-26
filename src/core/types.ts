@@ -169,6 +169,8 @@ export interface SegmentRecord {
   rect: BlockRect;
   /** Estimated type size in PDF points. */
   fontSize: number;
+  /** True when the source block is a standalone bold subheading. */
+  bold?: boolean;
   /**
    * First-line indent in PDF points, relative to the block's own left edge.
    *
@@ -186,6 +188,8 @@ export interface SegmentRecord {
   targetText: string | null;
   /** Translation with formula placeholders retained, used for exact placement. */
   renderText?: string | null;
+  /** True only when an LLM returned the complete formula-aware rich text. */
+  richTextMode?: boolean;
   status: TranslationStatus;
   attempts: number;
   errorCode: TranslationErrorCode | null;

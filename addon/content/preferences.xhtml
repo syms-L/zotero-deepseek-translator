@@ -30,6 +30,25 @@
     class="pref-description"
     data-l10n-id="pref-enable-desc"
   ></description>
+  <hbox align="center">
+    <html:label data-l10n-id="pref-reader-layout"></html:label>
+    <menulist
+      id="zotero-prefpane-__addonRef__-reader-layout"
+      preference="ui.readerMode"
+      native="true"
+      style="min-width: 18em"
+      data-search-strings-raw="阅读布局,原生阅读器,混合模式,双栏,PDF reader,layout,native"
+    >
+      <menupopup>
+        <menuitem data-l10n-id="pref-reader-layout-hybrid" value="hybrid" />
+        <menuitem data-l10n-id="pref-reader-layout-classic" value="classic" />
+      </menupopup>
+    </menulist>
+  </hbox>
+  <description
+    class="pref-description"
+    data-l10n-id="pref-reader-layout-desc"
+  ></description>
 </groupbox>
 <groupbox>
   <label><html:h2 data-l10n-id="pref-api-header"></html:h2></label>

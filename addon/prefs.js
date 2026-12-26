@@ -70,3 +70,5 @@ pref("cache.enabled", true);
 pref("stats.metric", "chars");
 pref("stats.target", "all");
 pref("ui.logLines", 5);
+pref("ui.readerMode", "hybrid");
+pref("ui.readerSplit", 50);

@@ -5,6 +5,12 @@ pref-general-header = General
 pref-enable =
     .label = Enable DeepSeek Academic Translator
 pref-enable-desc = When disabled, the item pane entry and every translation feature become unavailable.
+pref-reader-layout = PDF reading layout
+pref-reader-layout-hybrid =
+    .label = Native Reader + translation pane (recommended)
+pref-reader-layout-classic =
+    .label = Classic custom two-pane workspace
+pref-reader-layout-desc = Hybrid mode keeps Zotero's native selection, search, outline, links, highlights, and notes. Switch to the classic workspace if a compatibility problem appears.
 
 pref-maintenance-header = Maintenance
 pref-api-header = API settings

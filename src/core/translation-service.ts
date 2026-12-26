@@ -13,6 +13,7 @@ import {
   hasUnrestoredSpans,
   assignFormulaPlaceholders,
   protectSymbolSpans,
+  repairFormulaPromptText,
   restoreSymbolSpans,
   stripLatexMarkup,
 } from "./text-segmenter";
@@ -641,7 +642,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   });
   const richUserPrompt =
     buildUserPrompt({
-      sourceText: segment.sourceText,
+      sourceText: repairFormulaPromptText(segment.sourceText),
       previous:
         settings.contextMaxChars > 0 && continuationPrevious
           ? {
@@ -665,6 +666,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
       "",
       "<rich_formula_format>",
       "Translate the complete paragraph. Identify mathematical expressions yourself and output them inline as KaTeX-compatible LaTeX between $...$ delimiters. Keep variable names, italic math, superscripts, subscripts, operators, letters and citation markers faithful to the source. Do not solve or rewrite the mathematics.",
+      "Some PDF glyph encodings have already been repaired for you. Preserve \\hat accents, \\langle...\\rangle inner products, \\lVert...\\rVert norms, fractions and subscripts as mathematical notation; never turn a hat accent into a superscript.",
       "Every opening $ must have a closing $ on the same formula. Use only standard KaTeX commands, never Unicode math characters inside a formula, and never leave a backslash-escaped delimiter.",
       'Return one JSON object only: {"translation":"中文正文，其中公式写成 $\\\\sum_j |\\\\sigma_j(B_3)|_1$"}',
       "</rich_formula_format>",
@@ -729,6 +731,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
   }
   segment.targetText = restored;
   segment.renderText = renderText;
+  segment.richTextMode = !!rich;
   if (structured) {
     applyFormulaMathML(
       segment.inlineFormulas ?? [],
@@ -749,6 +752,7 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     putCached(args.documentKey, args.cacheKey, {
       targetText: segment.targetText,
       renderText: segment.renderText ?? undefined,
+      richTextMode: segment.richTextMode,
       provider: args.provider,
       model: response.model,
       createdAt: Date.now(),

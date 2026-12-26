@@ -156,6 +156,7 @@ async function buildDocument(
         }
         segment.targetText = entry.targetText;
         segment.renderText = entry.renderText ?? entry.targetText;
+        segment.richTextMode = entry.richTextMode ?? false;
         assignFormulaPlaceholders(
           segment.inlineFormulas ?? [],
           protectSymbolSpans(segment.sourceText).spans,
@@ -229,6 +230,7 @@ function buildPage(
       kind,
       rect: block.rect,
       fontSize: block.fontSize,
+      bold: block.bold,
       indent: block.indent,
       column: block.column,
       inlineFormulas: block.inlineFormulas ?? [],

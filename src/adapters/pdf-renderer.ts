@@ -191,6 +191,7 @@ export async function renderPageToCanvas(
   pageIndex: number,
   canvas: HTMLCanvasElement,
   targetWidth: number,
+  maxDevicePixelRatio = 2,
 ): Promise<RenderedPage> {
   const document = await openDocument(attachmentID);
   if (pageIndex < 0 || pageIndex >= document.numPages) {
@@ -200,7 +201,10 @@ export async function renderPageToCanvas(
   }
   const page = await document.getPage(pageIndex + 1);
   const base = page.getViewport({ scale: 1 });
-  const dpr = Math.min(2, Zotero.getMainWindow()?.devicePixelRatio || 1);
+  const dpr = Math.min(
+    Math.max(1, maxDevicePixelRatio),
+    Zotero.getMainWindow()?.devicePixelRatio || 1,
+  );
   const scale = targetWidth > 0 ? targetWidth / base.width : 1;
   const viewport = page.getViewport({ scale });
 

@@ -140,6 +140,18 @@ Zotero.Reader.unregisterEventListener(type, handler): void
 - **清理**：`Zotero.Reader` 在构造时注册了 `Zotero.Plugins.addObserver({ shutdown })` → `_unregisterEventListenerByPluginID(pluginID)`，插件停用自动移除。
 - **变更风险**：低—中（公开 API），但 `params` 的具体字段属于实现细节，需在阶段 5 实测。
 
+### 3.1 当前混合布局使用的内部 Reader 边界
+
+- `Zotero.Reader.open/getByTabID` 与阅读器事件是公开接口；译文右栏还需要访问
+  `ReaderInstance._tabContainer`、`_internalReader`、活动 PDF view 的
+  `PDFViewerApplication.eventBus`，这些属于 Zotero 内部实现。
+- 所有内部访问集中在 `src/integration/reader-hybrid.ts`。其他模块只接收 0 基
+  `pageIndex` 与归一化滚动比例，不接触 Reader DOM 或 event bus。
+- 已知内部锚点为空、browser 加载超时或标签关闭时，适配器销毁右栏并允许调用方
+  回退到经典 `Zotero_Tabs` 工作区，不关闭或修改用户的原生 Reader。
+- 该路线锁定 Zotero `10.0.*`。升级 Zotero 后必须重新核验 tab-content 子节点、
+  `_iframeWindow.PDFViewerApplication` 和 Reader 工具栏事件。
+
 ---
 
 ## 4. `Zotero_Tabs.add`（翻译工作区标签页）

@@ -1,9 +1,11 @@
 import { logger } from "../core/logger";
 import type {
+  BlockRect,
   InlineFormulaRun,
   PageRecord,
   SegmentRecord,
 } from "../core/types";
+import type { ReaderThemePalette } from "../core/reader-layout";
 
 /**
  * Draws the translated page.
@@ -45,6 +47,11 @@ const MAX_LEADING = 2.1;
 /** Padding around an erased region, so no English pixels survive at the edges. */
 const ERASE_PADDING = 1.5;
 
+const themedSourceCache = new WeakMap<
+  HTMLCanvasElement,
+  { key: string; canvas: HTMLCanvasElement }
+>();
+
 export interface TranslatedPageOptions {
   page: PageRecord;
   /** Rendered original page: the background and the source of erased regions. */
@@ -61,6 +68,11 @@ export interface TranslatedPageOptions {
    * Edit mode drives this set - clicking a translated block toggles it.
    */
   hiddenSegments?: ReadonlySet<string>;
+  /** Match the surrounding native Reader theme. */
+  readerTheme?: ReaderThemePalette;
+  /** Incremented whenever the source canvas has been repainted. */
+  sourceRevision?: number;
+  colorScheme?: "light" | "dark";
 }
 
 export interface TranslatedPageResult {
@@ -104,6 +116,127 @@ interface LaidOutBlock {
   lineHeight: number;
 }
 
+/**
+ * Rectangles that keep their source coordinates while translated prose reflows.
+ *
+ * Formula, table and image content is deliberately not redrawn. Those regions
+ * are therefore immovable obstacles: moving a shorter Chinese paragraph upward
+ * must stop before touching them.
+ */
+export function collectFixedLayoutRegions(
+  page: PageRecord,
+  hiddenSegments: ReadonlySet<string> = new Set(),
+): BlockRect[] {
+  const pageArea = Math.max(1, page.width * page.height);
+  return [
+    ...page.images.filter(
+      (image) => (image.width * image.height) / pageArea < 0.85,
+    ),
+    ...page.segments
+      .filter((segment) => !hasVisibleTranslation(segment, hiddenSegments))
+      .map((segment) => segment.rect),
+  ];
+}
+
+/** True when a segment contributes translated prose to the page. */
+export function hasVisibleTranslation(
+  segment: SegmentRecord,
+  hiddenSegments: ReadonlySet<string> = new Set(),
+): boolean {
+  return (
+    segment.kind === "paragraph" &&
+    !!segment.targetText &&
+    !hiddenSegments.has(segment.segmentID) &&
+    normalize(segment.targetText) !== normalize(segment.sourceText)
+  );
+}
+
+/**
+ * Resolves a reflowed paragraph against fixed source regions.
+ *
+ * A paragraph cannot jump above the closest untranslated region that originally
+ * preceded it. If its measured height would still touch a fixed region, it is
+ * placed below that region instead of painting over it.
+ */
+export function resolveTranslationTop(
+  proposedTop: number,
+  blockHeight: number,
+  segment: SegmentRecord,
+  fixedRegions: readonly BlockRect[],
+  scale: number,
+): number {
+  const left = segment.rect.x * scale;
+  const right = (segment.rect.x + segment.rect.width) * scale;
+  const sourceTop = segment.rect.y * scale;
+  let top = proposedTop;
+  let preceding: BlockRect | null = null;
+
+  for (const region of fixedRegions) {
+    if (!overlapsHorizontally(left, right, region, scale)) {
+      continue;
+    }
+    if (
+      region.y * scale < sourceTop &&
+      (!preceding || region.y > preceding.y)
+    ) {
+      preceding = region;
+    }
+  }
+  if (preceding) {
+    const regionBottom = (preceding.y + preceding.height) * scale;
+    const sourceGap = Math.max(0, sourceTop - regionBottom);
+    top = Math.max(top, regionBottom + sourceGap);
+  }
+
+  for (let attempt = 0; attempt <= fixedRegions.length; attempt++) {
+    let pushedTop = top;
+    for (const region of fixedRegions) {
+      if (!overlapsHorizontally(left, right, region, scale)) {
+        continue;
+      }
+      const regionTop = region.y * scale;
+      const regionBottom = (region.y + region.height) * scale;
+      if (top < regionBottom + 2 && top + blockHeight > regionTop) {
+        pushedTop = Math.max(pushedTop, regionBottom + 2);
+      }
+    }
+    if (Math.abs(pushedTop - top) < 0.01) {
+      break;
+    }
+    top = pushedTop;
+  }
+  return top;
+}
+
+/**
+ * Top of the closest fixed region after a source block in the same column.
+ *
+ * A lead-in such as "ort can be written as follow," must remain above its
+ * equation. This boundary lets the renderer shrink that short line rather than
+ * moving the whole line below the equation.
+ */
+export function nextFixedTop(
+  segment: SegmentRecord,
+  fixedRegions: readonly BlockRect[],
+  scale: number,
+): number | null {
+  const left = segment.rect.x * scale;
+  const right = (segment.rect.x + segment.rect.width) * scale;
+  const sourceTop = segment.rect.y * scale;
+  let top: number | null = null;
+  for (const region of fixedRegions) {
+    const regionTop = region.y * scale;
+    if (
+      regionTop >= sourceTop &&
+      overlapsHorizontally(left, right, region, scale) &&
+      (top === null || regionTop < top)
+    ) {
+      top = regionTop;
+    }
+  }
+  return top;
+}
+
 interface RichLine {
   tokens: RichToken[];
 }
@@ -139,6 +272,17 @@ export function renderTranslatedPage(
   }
   const scale = options.scale > 0 ? options.scale : 1;
   const dpr = Math.min(2, options.devicePixelRatio || 1);
+  const theme =
+    options.readerTheme ??
+    (options.colorScheme === "dark"
+      ? {
+          background: "#2E3440",
+          foreground: "#D8DEE9",
+        }
+      : { background: "#FFFFFF", foreground: "#000000" });
+  const pageBackground = theme.background;
+  const translatedText = theme.foreground;
+  const sourceRevision = options.sourceRevision ?? 0;
   const pageWidth = page.width * scale;
   const pageHeight = page.height * scale;
 
@@ -164,22 +308,19 @@ export function renderTranslatedPage(
   });
 
   context.setTransform(dpr, 0, 0, dpr, 0, 0);
-  context.fillStyle = "#ffffff";
+  context.fillStyle = pageBackground;
   context.fillRect(0, 0, pageWidth, cssHeight);
 
   // 1. The original page is the background.
   if (sourceCanvas && sourceCanvas.width > 0) {
     try {
-      context.drawImage(
+      drawSourceRegion(
+        context,
         sourceCanvas,
-        0,
-        0,
-        sourceCanvas.width,
-        sourceCanvas.height,
-        0,
-        0,
-        pageWidth,
-        pageHeight,
+        { x: 0, y: 0, width: sourceCanvas.width, height: sourceCanvas.height },
+        { x: 0, y: 0, width: pageWidth, height: pageHeight },
+        theme,
+        sourceRevision,
       );
     } catch (error) {
       logger.warn(
@@ -205,7 +346,7 @@ export function renderTranslatedPage(
    */
   for (const block of blocks) {
     erase(context, block.segment, scale);
-    context.fillStyle = "#ffffff";
+    context.fillStyle = pageBackground;
     context.fillRect(
       block.left - ERASE_PADDING,
       block.top - ERASE_PADDING,
@@ -222,9 +363,9 @@ export function renderTranslatedPage(
     if (usesRichRenderer(block.segment)) {
       continue;
     }
-    context.font = fontFor(block.fontSize);
+    context.font = fontFor(block.fontSize, block.segment.bold);
     context.textBaseline = "top";
-    context.fillStyle = "#1a1a1a";
+    context.fillStyle = translatedText;
     block.lines.forEach((line, lineIndex) => {
       let x = lineIndex === 0 ? block.left + block.indent : block.left;
       const lineTop = block.top + lineIndex * block.lineHeight;
@@ -265,11 +406,29 @@ export function renderTranslatedPage(
             height: token.height,
           },
           dpr,
+          theme,
+          sourceRevision,
         );
         x += token.width;
       }
     });
   }
+
+  /**
+   * Paragraph rectangles can overlap a nearby display formula by a few points
+   * because PDF line boxes include ascender and descender space. Erasing the
+   * paragraph must not erase those formula pixels. Restore every fixed source
+   * region after erased prose has been cleared.
+   */
+  restoreFixedRegions(
+    context,
+    sourceCanvas,
+    collectFixedLayoutRegions(page, options.hiddenSegments),
+    page,
+    scale,
+    theme,
+    sourceRevision,
+  );
 
   logger.debug(
     MODULE,
@@ -308,10 +467,44 @@ export function renderTranslatedPage(
   };
 }
 
+function restoreFixedRegions(
+  context: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement | null,
+  regions: readonly BlockRect[],
+  page: PageRecord,
+  scale: number,
+  theme: ReaderThemePalette,
+  sourceRevision: number,
+): void {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || page.width <= 0) {
+    return;
+  }
+  const sourceScaleX = sourceCanvas.width / page.width;
+  const sourceScaleY = sourceCanvas.height / page.height;
+  for (const region of regions) {
+    drawSourceRegion(
+      context,
+      sourceCanvas,
+      {
+        x: region.x * sourceScaleX,
+        y: region.y * sourceScaleY,
+        width: region.width * sourceScaleX,
+        height: region.height * sourceScaleY,
+      },
+      {
+        x: region.x * scale,
+        y: region.y * scale,
+        width: region.width * scale,
+        height: region.height * scale,
+      },
+      theme,
+      sourceRevision,
+    );
+  }
+}
+
 function usesRichRenderer(segment: SegmentRecord): boolean {
-  return (
-    segment.kind === "paragraph" && !!(segment.renderText ?? segment.targetText)
-  );
+  return segment.kind === "paragraph" && !!segment.richTextMode;
 }
 
 function layoutBlocks(
@@ -323,25 +516,12 @@ function layoutBlocks(
 ): { blocks: LaidOutBlock[]; overflowed: boolean } {
   const blocks: LaidOutBlock[] = [];
   const cursors = new Map<number, number>();
+  const sourceBottoms = new Map<number, number>();
+  const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
   let overflowed = false;
 
   for (const segment of page.segments) {
-    // Only prose with a finished translation replaces anything on the page.
-    if (segment.kind !== "paragraph" || !segment.targetText) {
-      continue;
-    }
-    // The reader switched this block back to the original language: leaving it
-    // out means the background page keeps its own text there.
-    if (hiddenSegments?.has(segment.segmentID)) {
-      continue;
-    }
-    /**
-     * A translation identical to the source means there was nothing to
-     * translate - the model echoes identifiers, code and fragments of
-     * mathematics. Drawing it would replace correctly typeset text with the
-     * PDF's mangled text layer, so the original is left in place.
-     */
-    if (normalize(segment.targetText) === normalize(segment.sourceText)) {
+    if (!hasVisibleTranslation(segment, hiddenSegments)) {
       continue;
     }
     const left = segment.rect.x * scale;
@@ -349,7 +529,21 @@ function layoutBlocks(
     const width = Math.max(24, segment.rect.width * scale);
     const boxHeight = Math.max(8, segment.rect.height * scale);
     const maxFont = Math.max(6, segment.fontSize * scale);
-    const renderText = segment.renderText ?? segment.targetText;
+    const renderText = segment.renderText ?? segment.targetText!;
+    const column = segment.column;
+    const previousBottom = cursors.get(column);
+    const previousSourceBottom = sourceBottoms.get(column);
+    const sourceGap =
+      previousSourceBottom === undefined
+        ? 0
+        : Math.max(0, top0 - previousSourceBottom);
+    const proposedTop =
+      previousBottom === undefined ? top0 : previousBottom + sourceGap;
+    const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
+    const layoutHeight =
+      followingFixedTop === null
+        ? boxHeight
+        : Math.max(8, Math.min(boxHeight, followingFixedTop - proposedTop));
 
     /**
      * Type size and position are snapped to the device pixel grid before
@@ -370,11 +564,11 @@ function layoutBlocks(
       segment.inlineFormulas ?? [],
       scale,
       width,
-      fontFor(fontSize),
+      fontFor(fontSize, segment.bold),
       indent,
     );
     while (
-      lines.length * fontSize * MIN_LEADING > boxHeight &&
+      lines.length * fontSize * MIN_LEADING > layoutHeight &&
       fontSize > maxFont * MIN_FONT_SCALE
     ) {
       const next = snapToGrid(fontSize * 0.93, dpr);
@@ -389,7 +583,7 @@ function layoutBlocks(
         segment.inlineFormulas ?? [],
         scale,
         width,
-        fontFor(fontSize),
+        fontFor(fontSize, segment.bold),
         indent,
       );
     }
@@ -402,7 +596,7 @@ function layoutBlocks(
      * translated page drifts out of step with the original: every block ends
      * early, leaves a white gap, and the paragraphs below no longer line up.
      */
-    const lineHeightThatFills = boxHeight / Math.max(1, lines.length);
+    const lineHeightThatFills = layoutHeight / Math.max(1, lines.length);
     const tallestToken = Math.max(
       fontSize * MIN_LEADING,
       ...lines.flatMap((line) =>
@@ -419,7 +613,7 @@ function layoutBlocks(
       ),
     );
     let height = lines.length * lineHeight;
-    if (height > boxHeight + 1) {
+    if (height > layoutHeight + 1) {
       // Did not fit even at the smallest type size: keep the block in place and
       // let it use the space below.
       overflowed = true;
@@ -427,11 +621,13 @@ function layoutBlocks(
       height = lines.length * lineHeight;
     }
 
-    const column = segment.column;
-    // A block is drawn where the original text was. Only one that genuinely did
-    // not fit pushes the following block down, and only by its overflow.
-    const previousBottom = cursors.get(column) ?? 0;
-    const top = Math.max(top0, previousBottom);
+    const top = resolveTranslationTop(
+      proposedTop,
+      height,
+      segment,
+      fixedRegions,
+      scale,
+    );
     blocks.push({
       segment,
       lines,
@@ -443,7 +639,8 @@ function layoutBlocks(
       indent,
       lineHeight,
     });
-    cursors.set(column, top + height + 1);
+    cursors.set(column, top + height);
+    sourceBottoms.set(column, top0 + boxHeight);
   }
   return { blocks, overflowed };
 }
@@ -475,6 +672,8 @@ function drawFormulaPatch(
   fallbackText: string,
   destination: { x: number; y: number; width: number; height: number },
   dpr: number,
+  theme: ReaderThemePalette,
+  sourceRevision: number,
 ): void {
   if (!sourceCanvas || sourceCanvas.width <= 0 || page.width <= 0) {
     context.fillText(
@@ -486,21 +685,152 @@ function drawFormulaPatch(
   }
   const sourceScale = sourceCanvas.width / page.width;
   const sourceHeightScale = sourceCanvas.height / page.height;
-  context.drawImage(
+  drawSourceRegion(
+    context,
     sourceCanvas,
-    rect.x * sourceScale,
-    rect.y * sourceHeightScale,
-    rect.width * sourceScale,
-    rect.height * sourceHeightScale,
-    snapToGrid(destination.x, dpr),
-    snapToGrid(destination.y, dpr),
+    {
+      x: rect.x * sourceScale,
+      y: rect.y * sourceHeightScale,
+      width: rect.width * sourceScale,
+      height: rect.height * sourceHeightScale,
+    },
+    {
+      x: snapToGrid(destination.x, dpr),
+      y: snapToGrid(destination.y, dpr),
+      width: destination.width,
+      height: destination.height,
+    },
+    theme,
+    sourceRevision,
+  );
+}
+
+function drawSourceRegion(
+  context: CanvasRenderingContext2D,
+  sourceCanvas: HTMLCanvasElement,
+  source: { x: number; y: number; width: number; height: number },
+  destination: { x: number; y: number; width: number; height: number },
+  theme: ReaderThemePalette,
+  sourceRevision: number,
+): void {
+  const background = parseHexColor(theme.background);
+  const foreground = parseHexColor(theme.foreground);
+  const defaultLight =
+    theme.background.toUpperCase() === "#FFFFFF" &&
+    theme.foreground.toUpperCase() === "#000000";
+  if (!background || !foreground || defaultLight) {
+    context.drawImage(
+      sourceCanvas,
+      source.x,
+      source.y,
+      source.width,
+      source.height,
+      destination.x,
+      destination.y,
+      destination.width,
+      destination.height,
+    );
+    return;
+  }
+
+  const width = sourceCanvas.width;
+  const height = sourceCanvas.height;
+  const document_ =
+    sourceCanvas.ownerDocument ?? context.canvas?.ownerDocument ?? null;
+  if (!document_) {
+    return;
+  }
+  const key = [
+    sourceRevision,
+    width,
+    height,
+    theme.background,
+    theme.foreground,
+    String(theme.invertImages ?? false),
+  ].join("|");
+  let cached = themedSourceCache.get(sourceCanvas);
+  if (!cached || cached.key !== key) {
+    const mapped = mapSourceCanvas(
+      document_,
+      sourceCanvas,
+      background,
+      foreground,
+      theme.invertImages === true,
+    );
+    if (!mapped) {
+      return;
+    }
+    cached = { key, canvas: mapped };
+    themedSourceCache.set(sourceCanvas, cached);
+  }
+  context.drawImage(
+    cached.canvas,
+    source.x,
+    source.y,
+    source.width,
+    source.height,
+    destination.x,
+    destination.y,
     destination.width,
     destination.height,
   );
 }
 
-function fontFor(fontSize: number): string {
-  return `${fontSize.toFixed(2)}px ${FONT_STACK}`;
+function mapSourceCanvas(
+  doc: Document,
+  source: HTMLCanvasElement,
+  background: [number, number, number],
+  foreground: [number, number, number],
+  invertImages: boolean,
+): HTMLCanvasElement | null {
+  const mapped = doc.createElement("canvas");
+  mapped.width = source.width;
+  mapped.height = source.height;
+  const context = mapped.getContext("2d", {
+    willReadFrequently: true,
+  }) as unknown as CanvasRenderingContext2D | null;
+  if (!context) {
+    return null;
+  }
+  context.drawImage(source, 0, 0);
+  const image = context.getImageData(0, 0, mapped.width, mapped.height);
+  const data = image.data;
+  for (let index = 0; index < data.length; index += 4) {
+    const red = data[index];
+    const green = data[index + 1];
+    const blue = data[index + 2];
+    const max = Math.max(red, green, blue);
+    const min = Math.min(red, green, blue);
+    if (max - min <= 20) {
+      const tone = 1 - (red + green + blue) / 765;
+      data[index] = blend(background[0], foreground[0], tone);
+      data[index + 1] = blend(background[1], foreground[1], tone);
+      data[index + 2] = blend(background[2], foreground[2], tone);
+    } else if (invertImages) {
+      data[index] = 255 - red;
+      data[index + 1] = 255 - green;
+      data[index + 2] = 255 - blue;
+    }
+  }
+  context.putImageData(image, 0, 0);
+  return mapped;
+}
+
+function blend(background: number, foreground: number, tone: number): number {
+  return Math.round(background + (foreground - background) * tone);
+}
+
+function parseHexColor(value: string): [number, number, number] | null {
+  const match = /^#?([0-9a-f]{6})$/i.exec(value.trim());
+  if (!match) {
+    return null;
+  }
+  const numeric = Number.parseInt(match[1], 16);
+  return [(numeric >> 16) & 255, (numeric >> 8) & 255, numeric & 255];
+}
+
+function fontFor(fontSize: number, bold = false): string {
+  return `${bold ? "700 " : ""}${fontSize.toFixed(2)}px ${FONT_STACK}`;
 }
 
 /** Snaps a CSS length onto the device pixel grid. */
@@ -511,6 +841,17 @@ function snapToGrid(value: number, dpr: number): number {
 /** Whitespace-insensitive comparison, for "is this the same text" checks. */
 function normalize(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function overlapsHorizontally(
+  left: number,
+  right: number,
+  region: BlockRect,
+  scale: number,
+): boolean {
+  const regionLeft = region.x * scale;
+  const regionRight = (region.x + region.width) * scale;
+  return Math.min(right, regionRight) - Math.max(left, regionLeft) > 0.5;
 }
 
 /**

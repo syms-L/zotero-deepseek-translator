@@ -68,4 +68,17 @@ describe("inline formula regions", function () {
     assert.equal(runs.length, 1);
     assert.equal(runs[0].text, "S∈{0, 1}H×W×T");
   });
+
+  it("does not absorb following prose into a formula item", function () {
+    const runs = findInlineFormulaRuns([
+      code("x", 0, "math"),
+      code("^", 4, "math"),
+      code("ij", 8, "math", 5.5),
+      code("= 0, it means that the neighbor", 20, "body"),
+    ]);
+
+    assert.isAtLeast(runs.length, 1);
+    assert.notInclude(runs[0].text, "means");
+    assert.notInclude(runs[0].text, "neighbor");
+  });
 });

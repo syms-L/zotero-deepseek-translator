@@ -16,8 +16,14 @@ import {
 import { registerPreferencesScript } from "./integration/preferences-script";
 import {
   closeAllWorkspaces,
+  closeWorkspaceForWindow,
   initializeWorkspaces,
 } from "./integration/workspace-manager";
+import {
+  initializeReaderEvents,
+  refreshReaderToolbarButtons,
+  shutdownReaderEvents,
+} from "./integration/reader-events";
 import { getString, initLocale } from "./utils/locale";
 import { isWindowAlive } from "./utils/window";
 import { flushCaches } from "./storage/translation-cache";
@@ -70,6 +76,7 @@ async function onStartup(info?: StartupInfo): Promise<void> {
   registerPreferencePane();
   registerItemPane();
   initializeWorkspaces();
+  initializeReaderEvents();
 
   for (const win of Zotero.getMainWindows()) {
     if (isWindowAlive(win)) {
@@ -104,11 +111,13 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
     `chrome://${config.addonRef}/content/vendor/katex/katex.min.css`,
   );
   installItemPaneEntrypoints(win);
+  refreshReaderToolbarButtons();
   logger.debug(MODULE, "main window prepared");
 }
 
 async function onMainWindowUnload(win: Window): Promise<void> {
   try {
+    closeWorkspaceForWindow(win);
     uninstallItemPaneEntrypoints(win as _ZoteroTypes.MainWindow);
     win.document.getElementById(STYLE_ELEMENT_ID)?.remove();
     win.document.getElementById(KATEX_STYLE_ELEMENT_ID)?.remove();
@@ -134,6 +143,7 @@ function onShutdown(): void {
   // Close before unregistering the entry points so that no workspace is left
   // pointing at a removed item pane section.
   closeAllWorkspaces();
+  shutdownReaderEvents();
   for (const win of Zotero.getMainWindows()) {
     if (isWindowAlive(win)) {
       uninstallItemPaneEntrypoints(win);

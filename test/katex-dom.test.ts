@@ -73,12 +73,14 @@ describe("KaTeX in Zotero DOM", function () {
             kind: "paragraph",
             rect: { x: 10, y: 10, width: 400, height: 60 },
             fontSize: 12,
+            bold: true,
             indent: 12,
             column: 0,
             sourceText: "tensor",
             sourceHash: "",
             targetText: "张量 B",
             renderText: "张量 $B\\in\\mathbb{R}$ 的空间",
+            richTextMode: true,
             status: "done",
             attempts: 1,
             errorCode: null,
@@ -97,5 +99,159 @@ describe("KaTeX in Zotero DOM", function () {
         .textIndent,
       "12px",
     );
+    assert.equal(
+      (host.querySelector(".dsat-ws-rich-block") as HTMLElement).style
+        .fontWeight,
+      "700",
+    );
+  });
+
+  it("keeps reflowed prose below a fixed formula without changing type size", function () {
+    const doc = Zotero.getMainWindow().document;
+    const segment = {
+      attachmentID: 0,
+      pageIndex: 0,
+      ordinal: 0,
+      kind: "paragraph" as const,
+      rect: { x: 10, y: 100, width: 400, height: 60 },
+      fontSize: 12,
+      indent: 0,
+      column: 0,
+      sourceText: "A short paragraph before an equation.",
+      sourceHash: "",
+      targetText: "公式前的一小段正文。",
+      renderText: "公式前的一小段正文。",
+      richTextMode: true,
+      status: "done" as const,
+      attempts: 1,
+      errorCode: null,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    renderRichTranslationLayer(
+      doc,
+      host,
+      {
+        attachmentID: 0,
+        pageIndex: 0,
+        width: 600,
+        height: 800,
+        images: [],
+        imageCount: 0,
+        displayLabel: null,
+        text: "",
+        textHash: "",
+        status: "done",
+        doneCount: 1,
+        error: null,
+        createdAt: 0,
+        updatedAt: 0,
+        segments: [
+          {
+            ...segment,
+            segmentID: "before-formula",
+            rect: { x: 10, y: 10, width: 400, height: 60 },
+          },
+          {
+            ...segment,
+            segmentID: "formula",
+            ordinal: 1,
+            kind: "formula",
+            rect: { x: 40, y: 78, width: 340, height: 12 },
+            sourceText: "E = mc^2",
+            targetText: null,
+            renderText: null,
+          },
+          {
+            ...segment,
+            segmentID: "after-formula",
+            ordinal: 2,
+          },
+        ],
+      },
+      new Set(),
+      1,
+    );
+
+    const afterFormula = host.querySelector(
+      '[data-segment-id="after-formula"]',
+    ) as HTMLElement;
+    assert.equal(afterFormula.style.top, "100px");
+    assert.equal(afterFormula.style.fontSize, "12px");
+    assert.isBelow(afterFormula.getBoundingClientRect().height, 62);
+  });
+
+  it("keeps a lead-in above its following formula", function () {
+    const doc = Zotero.getMainWindow().document;
+    renderRichTranslationLayer(
+      doc,
+      host,
+      {
+        attachmentID: 0,
+        pageIndex: 0,
+        width: 600,
+        height: 800,
+        images: [],
+        imageCount: 0,
+        displayLabel: null,
+        text: "",
+        textHash: "",
+        status: "done",
+        doneCount: 1,
+        error: null,
+        createdAt: 0,
+        updatedAt: 0,
+        segments: [
+          {
+            segmentID: "lead-in",
+            attachmentID: 0,
+            pageIndex: 0,
+            ordinal: 0,
+            kind: "paragraph",
+            rect: { x: 10, y: 10, width: 250, height: 10 },
+            fontSize: 12,
+            indent: 0,
+            column: 0,
+            sourceText: "support can be written as follow,",
+            sourceHash: "",
+            targetText: "可写为下式，",
+            renderText: "可写为下式，",
+            richTextMode: true,
+            status: "done",
+            attempts: 1,
+            errorCode: null,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+          {
+            segmentID: "following-formula",
+            attachmentID: 0,
+            pageIndex: 0,
+            ordinal: 1,
+            kind: "formula",
+            rect: { x: 10, y: 23, width: 250, height: 20 },
+            fontSize: 12,
+            indent: 0,
+            column: 0,
+            sourceText: "E(S)",
+            sourceHash: "",
+            targetText: null,
+            status: "pending",
+            attempts: 0,
+            errorCode: null,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+      },
+      new Set(),
+      1,
+    );
+
+    const leadIn = host.querySelector(
+      '[data-segment-id="lead-in"]',
+    ) as HTMLElement;
+    assert.equal(leadIn.style.top, "10px");
+    assert.isAtMost(leadIn.getBoundingClientRect().height, 13);
   });
 });

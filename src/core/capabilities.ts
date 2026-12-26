@@ -109,6 +109,18 @@ export function runCapabilityCheck(addonVersion: string): CapabilityReport {
       isFunction(zotero.Reader, "registerEventListener"),
     ),
     check(
+      "readerOpen",
+      "Zotero.Reader.open",
+      "official",
+      isFunction(zotero.Reader, "open"),
+    ),
+    check(
+      "readerHybridTabs",
+      "Zotero.Reader.getByTabID",
+      "internal",
+      isFunction(zotero.Reader, "getByTabID"),
+    ),
+    check(
       "menuManager",
       "Zotero.MenuManager.registerMenu",
       "official",

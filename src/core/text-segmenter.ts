@@ -27,10 +27,11 @@
 
 /**
  * Bumped whenever the block model changes shape, so cached translations made
- * from the previous segmentation are not reused. 7: inline formula regions
- * exclude following prose and preserve complete function/set notation.
+ * from the previous segmentation are not reused. 17: table detection keeps the
+ * table's dominant font, excludes similar colon-aligned caption rows, and joins
+ * tall formula-cell fragments into the same protected table.
  */
-export const SEGMENTER_VERSION = 7;
+export const SEGMENTER_VERSION = 17;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -297,6 +298,108 @@ export function looksLikeFormula(text: string): boolean {
 }
 
 /**
+ * True for the opening line of a display optimization objective.
+ *
+ * `minB ||...|| + ...` and `minC ||...|| + ...` contain enough lettered tokens
+ * to pass the prose heuristic, but they are equations, not sentences. The
+ * pattern deliberately requires a variable or delimiter immediately after
+ * `min`/`max`, so ordinary words such as "minimum" and "maximize" stay prose.
+ */
+export function looksLikeOptimizationEquation(text: string): boolean {
+  const trimmed = text.trim();
+  const startsObjective =
+    /^(?:min|max)(?=$|\s|[A-Z0-9_{[(\\])/.test(trimmed) ||
+    /^arg\s*(?:min|max)\b/i.test(trimmed);
+  return startsObjective && hasMathSymbol(trimmed);
+}
+
+/**
+ * True for a line made only of mathematical notation and symbol-font glyphs.
+ *
+ * Some PDFs encode the absolute-value bars as `jj`, so a formula such as
+ * `jjPS⊥(Z)jj2F βjjSjj1 Ep(S)` has enough letters to resemble prose while
+ * containing no natural-language connector at all.
+ */
+export function looksLikeSymbolOnlyEquation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!hasMathSymbol(trimmed)) {
+    return false;
+  }
+  const proseConnectors =
+    trimmed.match(
+      /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not)\b/gi,
+    ) ?? [];
+  return proseConnectors.length === 0;
+}
+
+/**
+ * True when a math-heavy line still contains a natural-language clause.
+ *
+ * A line can begin with a display formula and continue with "..., denoted as
+ * ... Then for bird-1, we ...". Treating the whole line as a formula leaves the
+ * prose untranslated. Two common function words are enough here; optimization
+ * objectives and symbol-only equations are checked before this rule.
+ */
+export function hasNaturalLanguageClause(text: string): boolean {
+  const connectors =
+    text.match(
+      /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not|then|which|while|if|at)\b/gi,
+    ) ?? [];
+  const substantialWords = (text.match(/\b[A-Za-z]{3,}\b/g) ?? []).filter(
+    (word) =>
+      !/^(?:the|and|for|with|where|when|are|was|were|our|this|that|these|those|from|can|have|not|then|which|while)$/i.test(
+        word,
+      ),
+  );
+  return (
+    connectors.length >= 2 ||
+    (connectors.length >= 1 && substantialWords.length >= 3)
+  );
+}
+
+/** True for prose openings such as `lowestL6=0.` attached to an equation. */
+export function startsWithNaturalWordEquation(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    /^[a-z]{3,}(?:\s*[A-Z]|\s+[A-Z])/.test(trimmed) && hasMathSymbol(trimmed)
+  );
+}
+
+/**
+ * Repairs common PDF text-layer formula artefacts for an LLM prompt.
+ *
+ * This does not replace the source page or the cached source text. It only
+ * gives the model a faithful reading where the PDF font encoding has already
+ * destroyed the visible notation: hats arrive as `^`, norm bars as `jj`, and
+ * an inner product may be split into glyph-name fragments.
+ */
+export function repairFormulaPromptText(text: string): string {
+  return text
+    .replace(
+      /x\^ij\(t\)=xj t xi\(t\)=jjxj t xi jjt/gi,
+      "\\hat{x}_{ij}(t)=\\frac{x_j(t)-x_i(t)}{\\lVert x_j(t)-x_i(t)\\rVert}",
+    )
+    .replace(
+      /\bvit\+\s*1=v\^i t \+ j2Siwij t v\^j t\b/gi,
+      "v_i(t+1)=\\hat{v}_i(t)+\\sum_{j\\in S_i} w_{ij}(t)\\hat{v}_j(t)",
+    )
+    .replace(
+      /\bwij\(t\)=\s*PMijMt,τ\(\)t,τ/gi,
+      "w_{ij}(t)=\\frac{M_{ij}(t,\\tau)}{\\sum_{j\\in S_i}M_{ij}(t,\\tau)}",
+    )
+    .replace(/ffv\^i,x\^ij/gi, "\\langle \\hat{v}_i, \\hat{x}_{ij}\\rangle")
+    .replace(/1 \+v\^i x\^ij=2/gi, "\\frac{1+\\hat{v}_i\\cdot\\hat{x}_{ij}}{2}")
+    .replace(/\bv\^i x\^ij\b/gi, "\\hat{v}_i\\cdot\\hat{x}_{ij}")
+    .replace(/\bv\^i\b/gi, "\\hat{v}_i")
+    .replace(/\bv\^j\b/gi, "\\hat{v}_j")
+    .replace(/\bx\^ij\b/gi, "\\hat{x}_{ij}")
+    .replace(/\bMijt,τ\b/g, "M_{ij}(t,\\tau)")
+    .replace(/\bMij\b/g, "M_{ij}")
+    .replace(/\bwij\b/g, "w_{ij}")
+    .replace(/\bSi(?= (?:indicates|represents|is)\b)/g, "S_i");
+}
+
+/**
  * Detects text that only *looks* like prose because it is full of letters, but
  * that actually came out of a symbol font.
  *
@@ -349,6 +452,7 @@ export function stripPdfGlyphArtefacts(text: string): string {
     .replace(/\u00f0\u00de/g, "()")
     .replace(/\u00f0\s*([A-Za-z0-9]+)\s*\u00de/g, "($1)")
     // The same symbol font uses f/g for the braces in membership notation.
+    .replace(/([∈∉])\s*f\s*([0-9]+)\s*,\s*g\s*([0-9]+)/g, "$1{$2, $3}")
     .replace(/([∈∉])\s*f\s*([0-9,\s]+)\s*g/g, "$1{$2}")
     // Script glyphs are separate text runs in this PDF, so pdf.js inserts a
     // layout space between rank/σ and their argument until we repair it here.

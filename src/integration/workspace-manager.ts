@@ -1,8 +1,16 @@
 import { releaseAllDocuments, releaseDocument } from "../adapters/pdf-renderer";
 import { clearDocuments, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
+import { getReaderLayoutMode } from "../core/reader-layout";
 import { createWorkspaceView } from "../ui/workspace-view";
 import type { WorkspaceView } from "../ui/workspace-view";
+import {
+  closeAllHybridWorkspaces,
+  closeHybridWorkspace,
+  closeHybridWorkspacesForWindow,
+  hasHybridWorkspace,
+  openHybridWorkspace,
+} from "./reader-hybrid";
 import {
   buildWorkspaceTabTitle,
   getWorkspaceHost,
@@ -29,8 +37,24 @@ export function initializeWorkspaces(): boolean {
   return initWorkspaceHost();
 }
 
-/** Opens the workspace for an attachment, or focuses the existing one. */
-export function openWorkspace(attachmentID: number): boolean {
+/** Opens the configured reader layout, or focuses the existing one. */
+export async function openWorkspace(attachmentID: number): Promise<boolean> {
+  if (getReaderLayoutMode() === "classic") {
+    return openClassicWorkspace(attachmentID);
+  }
+
+  const opened = await openHybridWorkspace(attachmentID);
+  if (opened) {
+    return true;
+  }
+  logger.warn(
+    MODULE,
+    `hybrid Reader unavailable for ${attachmentID}; opening the classic workspace`,
+  );
+  return openClassicWorkspace(attachmentID);
+}
+
+function openClassicWorkspace(attachmentID: number): boolean {
   const host = getWorkspaceHost();
   if (!host.isAvailable()) {
     logger.error(MODULE, "workspace host is unavailable");
@@ -72,7 +96,7 @@ export function openWorkspace(attachmentID: number): boolean {
 }
 
 export function hasOpenWorkspace(attachmentID: number): boolean {
-  return views.has(attachmentID);
+  return hasHybridWorkspace(attachmentID) || views.has(attachmentID);
 }
 
 /** True once extracted pages are available for this attachment. */
@@ -85,12 +109,20 @@ export function isDocumentReady(attachmentID: number): boolean {
  * on purpose so that reopening does not re-extract.
  */
 export function closeWorkspace(attachmentID: number): void {
-  getWorkspaceHost().close(attachmentID);
-  releaseWorkspace(attachmentID);
+  closeHybridWorkspace(attachmentID);
+  if (views.has(attachmentID)) {
+    getWorkspaceHost().close(attachmentID);
+    releaseWorkspace(attachmentID);
+  }
+}
+
+export function closeWorkspaceForWindow(win: Window): void {
+  closeHybridWorkspacesForWindow(win);
 }
 
 /** Called from the plugin shutdown path. */
 export function closeAllWorkspaces(): void {
+  closeAllHybridWorkspaces();
   for (const attachmentID of [...views.keys()]) {
     destroyView(attachmentID);
   }

@@ -1,6 +1,6 @@
 # 1.0 代码现状
 
-核对日期：**2026-10-23**
+核对日期：**2026-10-27**
 
 本文以当前工作区源码为准。当前源码和构建产物为 **1.0**；本机 Zotero 在重新
 安装前可能仍是旧版本。
@@ -8,8 +8,9 @@
 ## 结论
 
 1.0 已从“逐页翻译原型”发展为完整的 PDF 学术阅读工作区。核心链路、版面
-分析、翻译调度、缓存、设置、标注、日志和手动纠错都已进入源码；仍未完成的是
-原生阅读器划词翻译、所有付费来源凭据的统一安全存储，以及完整自动化测试。
+分析、翻译调度、缓存、设置、标注、日志和手动纠错都已进入源码。默认阅读布局
+已切换到“原生 Reader + 译文右栏”，并接入原生选区翻译。仍未完成的是所有付费
+来源凭据的统一安全存储、混合模式真机验收，以及完整自动化测试。
 
 当前实现可划分为：
 
@@ -17,11 +18,12 @@
 | ------------------------ | ---------------------- | ---------------------------------------------- |
 | 生命周期与条目入口       | 已实现                 | 真实 Zotero 10.0.6 Windows 环境启动记录        |
 | PDF 提取与双栏工作区     | 已实现                 | 后续已升级为 pdf.js 定位区块和真实版面渲染     |
+| 原生 Reader 混合布局     | 已实现，待真机验收     | 左栏为 Zotero Reader，右栏沿用译文渲染器       |
 | DeepSeek 逐页翻译        | 已实现并有历史真机记录 | 2026-10-09/10 的两篇真实论文测试               |
 | 翻译来源扩展             | 已实现                 | 18 个适配器；免费端点稳定性取决于外部服务      |
 | 缓存、并发、预翻译       | 已实现                 | 需补专项回归与故障注入测试                     |
 | 设置、日志、统计、国际化 | 大部分实现             | 付费来源密钥仍存普通偏好                       |
-| 划词翻译弹窗             | 未实现                 | 文本层当前用于复制与标注                       |
+| 划词翻译弹窗             | 已实现，待真机验收     | 使用官方 `renderTextSelectionPopup` 事件       |
 | 完整自动化测试           | 部分实现               | 启动测试、类型检查、响应验证脚本和开发验证脚本 |
 
 ## 运行结构
@@ -34,8 +36,11 @@ addon/bootstrap.js
       → ItemPane / Preferences / Workspace registration
 
 workspace-manager
-  → tabs-host (Zotero_Tabs)
-  → workspace-view
+  → reader-hybrid (Zotero.Reader + outer tab container)
+      → native Reader browser + translation browser
+      → workspace-view (translation-only)
+  → tabs-host (classic Zotero_Tabs fallback)
+  → workspace-view (classic)
       → pdf-renderer + pdf-blocks + text-layer
       → translation-service + task-queue
       → provider dispatcher
@@ -80,11 +85,11 @@ workspace-manager
 关键保护：
 
 - 占位符采用 `⟦0⟧`、`⟦1⟧` 形式，发送前替换符号，返回后恢复。
-- `PROMPT_VERSION = 3`，提示词明确禁止自行添加 LaTeX，并要求原样复制占位符。
+- `PROMPT_VERSION = 8`，提示词明确禁止自行添加 LaTeX，并要求原样复制占位符。
 - 目标语言为简体中文时，提示词明确要求简体中文字形。
 - 缓存键包含附件哈希、页码、段落序号、原文哈希、语言、DeepSeek 模型/地址、
   提示词版本与内容哈希、分段器版本。
-- `SEGMENTER_VERSION = 3`，区块模型变化会使旧缓存的段落定位失效。
+- `SEGMENTER_VERSION = 17`，区块模型变化会使旧缓存的段落定位失效。
 
 ## 队列与缓存
 
@@ -99,6 +104,17 @@ workspace-manager
 
 ## 工作区交互
 
+- 默认混合模式在同一标签中保留原生 Reader 左栏，在右栏显示当前页译文。
+- 原生 Reader 工具栏的鲸鱼图标可显示或隐藏右栏；分栏默认 50%，限制在 25%–75%。
+- 原生 Reader 的左栏保留选择、搜索、目录、链接、高亮、下划线、便签和标注侧栏；
+  插件右栏与原生 Reader 双向同步页索引、纵向位置和横向位置；自身写入会被识别为
+  回声，不会被当成用户滚动。
+- 混合模式首次翻译前采用惰性提取，避免打开右栏时立即阻塞原生 Reader。
+- “仅译文”会隐藏原生 Reader、扩展译文到全宽，并允许在译文栏内翻页。
+- 译文颜色直接读取原生 Reader 当前主题，不维护插件侧独立主题；Canvas、富文本块
+  和页面底色使用同一组背景/前景色。
+- 译文顶栏已改为无横向滚动条的单行图标按钮，并新增带状态的同步缩放开关。
+- 混合模式容器不可用时自动回退到经典双栏；设置页可以固定选择经典模式。
 - 左栏为原始 PDF 页面 Canvas，上层有透明可选择文本层和 Zotero 标注层。
 - 右栏为按原坐标绘制的译文 Canvas。
 - 页面支持翻页、页码跳转、同步滚动、翻译/取消、失败段重试和来源切换。
@@ -118,6 +134,7 @@ workspace-manager
   - 隐藏只影响绘制，不删除缓存或页面模型中的译文。
 - 选中原文可复制，并创建 Zotero 高亮或带评论的便签。
 - 译文 Canvas 上有透明的可选择文本层，可直接选择和复制译文。
+- 原生 Reader 选区弹窗会异步显示划词翻译；新选区会取消上一个未完成请求。
 
 ## 翻译来源
 
@@ -152,11 +169,11 @@ DeepSeek Key 通过 `Zotero.OSKeyStore` 加密；系统钥匙串不可用时明�
 本次文档核对执行的静态检查：
 
 - `npx tsc --noEmit`：通过。
+- `npm run build`：通过，临时构建包含 Reader 译文 browser。
+- `npm test`：58 项通过。
+- `npm run lint:check`：通过。
 - `node scripts/check-response-validation.mjs`：10/10 通过。
 - `git diff --check`：通过。
-- `npm run lint:check`：失败，当前 6 个源码文件存在 Prettier 格式差异：
-  `annotations.ts`、`deepseek-provider.ts`、`mt/http.ts`、
-  `text-segmenter.ts`、`text-layer.ts`、`workspace-view.ts`。这不是类型错误。
 
 历史真机证据：
 
@@ -170,12 +187,12 @@ DeepSeek Key 通过 `Zotero.OSKeyStore` 加密；系统钥匙串不可用时明�
 
 ## 已知缺口
 
-1. 原生阅读器 `renderTextSelectionPopup` 划词翻译尚未接入。
+1. 混合布局和原生选区弹窗已通过类型检查，但尚未完成完整 Zotero 10.0.6 真机矩阵。
 2. 付费来源凭据未统一使用 `Zotero.OSKeyStore`。
 3. `clearAllCaches()` 当前主要删除已加载/已知路径，可能遗漏前一次会话留下且本会话
    尚未打开的缓存文件；需要专项测试和修复。
 4. 入口 `translatePage()` 的进度在页面已有缓存结果时可能出现 `done > total`
    的计数口径差异；工作区常规进度与验证脚本需统一语义。
-5. 自动测试主要覆盖启动和少量独立脚本，缓存、队列、标注、编辑模式和最新版面
+5. 自动测试仍需继续覆盖缓存、队列、标注、编辑模式和最新版面
    规则缺少系统化回归。
 6. macOS / Linux 尚未完成真机验证。

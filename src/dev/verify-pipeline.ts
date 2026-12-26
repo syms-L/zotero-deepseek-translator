@@ -142,7 +142,7 @@ async function verifyAttachment(attachmentID: number): Promise<void> {
     return;
   }
 
-  const opened = openWorkspace(attachmentID);
+  const opened = await openWorkspace(attachmentID);
   logger.info(MODULE, `VERIFY openWorkspace -> ${opened}`);
   // Give the view time to load pdf.js and paint the first page.
   await Zotero.Promise.delay(6000);
