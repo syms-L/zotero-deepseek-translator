@@ -183,6 +183,7 @@ export type FluentMessageId =
   | 'workspace-error-render'
   | 'workspace-error-scanned'
   | 'workspace-error-title'
+  | 'workspace-export-pdf-tooltip'
   | 'workspace-extracting'
   | 'workspace-fit-page'
   | 'workspace-fit-page-tooltip'

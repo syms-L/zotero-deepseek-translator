@@ -1,4 +1,5 @@
 import katex from "katex";
+import { exportDocumentToPdfFile } from "../adapters/pdf-export-io";
 import { ExtractionError } from "../adapters/pdf-extractor";
 import {
   annotationsSupported,
@@ -8,6 +9,7 @@ import {
   listAnnotations,
 } from "../adapters/annotations";
 import {
+  computeAdaptiveRenderDpr,
   getPageTextLayout,
   renderPageToCanvas,
   type RenderedPage,
@@ -268,7 +270,7 @@ export function createWorkspaceView(
   let colorScheme = colorSchemeForTheme(readerTheme);
   const maxDevicePixelRatio = Math.min(
     3,
-    Math.max(2, options.maxDevicePixelRatio ?? 2.5),
+    Math.max(2, options.maxDevicePixelRatio ?? 3),
   );
   applyReaderTheme(doc, readerTheme);
   let syncScroll = true;
@@ -595,9 +597,11 @@ export function createWorkspaceView(
       sourceCanvas: slot.sourceCanvas,
       canvas: slot.targetCanvas,
       scale,
-      devicePixelRatio: Math.min(
+      devicePixelRatio: computeAdaptiveRenderDpr(
+        page.width * scale,
+        page.height * scale,
+        Zotero.getMainWindow()?.devicePixelRatio ?? 1,
         maxDevicePixelRatio,
-        Math.max(2, Zotero.getMainWindow()?.devicePixelRatio ?? 1),
       ),
       hiddenSegments,
       readerTheme,
@@ -1263,9 +1267,11 @@ export function createWorkspaceView(
       sourceCanvas: elements.sourceCanvas,
       canvas: elements.targetCanvas,
       scale,
-      devicePixelRatio: Math.min(
+      devicePixelRatio: computeAdaptiveRenderDpr(
+        page.width * scale,
+        page.height * scale,
+        Zotero.getMainWindow()?.devicePixelRatio ?? 1,
         maxDevicePixelRatio,
-        Math.max(2, Zotero.getMainWindow()?.devicePixelRatio ?? 1),
       ),
       hiddenSegments,
       readerTheme,
@@ -2063,7 +2069,7 @@ export function createWorkspaceView(
       const rerenderTarget = zoomTargetDirty;
       zoomSourceDirty = false;
       zoomTargetDirty = false;
-      if (rerenderSource) {
+      if (rerenderSource || (rerenderTarget && continuousMode)) {
         if (continuousMode && continuousSlots.length > 0) {
           const anchor = readContinuousScrollPosition();
           continuousLayoutGeneration++;
@@ -2078,7 +2084,11 @@ export function createWorkspaceView(
           requestPdfRender(pageIndex);
         }
       } else if (rerenderTarget) {
-        scheduleTranslatedPageRender();
+        if (targetZoom > sourceZoom) {
+          requestPdfRender(pageIndex);
+        } else {
+          scheduleTranslatedPageRender();
+        }
       }
     }, 100);
   };
@@ -3181,6 +3191,75 @@ function buildSkeleton(
   const sourceSelect = createHtmlElement(doc, "select", {
     className: "dsat-ws-source",
   });
+  const exportButton = createHtmlElement(doc, "button", {
+    className: "dsat-ws-settings dsat-ws-export",
+    attrs: {
+      type: "button",
+      title: getString("workspace-export-pdf-tooltip"),
+      "aria-label": getString("workspace-export-pdf-tooltip"),
+    },
+  });
+  setWorkspaceIcon(
+    exportButton,
+    "export",
+    getString("workspace-export-pdf-tooltip"),
+  );
+  exportButton.addEventListener("click", () => {
+    const currentDoc = getDocument(attachmentID);
+    const win = doc.defaultView ?? Zotero.getMainWindow();
+    if (!currentDoc || !win) {
+      status.textContent = "请先等待文档加载完成后再导出 PDF。";
+      return;
+    }
+    const p = Services.prompt;
+    const flags =
+      (p.BUTTON_POS_0 ?? 1) * (p.BUTTON_TITLE_IS_STRING ?? 127) +
+      (p.BUTTON_POS_1 ?? 256) * (p.BUTTON_TITLE_CANCEL ?? 2) +
+      (p.BUTTON_POS_2 ?? 65536) * (p.BUTTON_TITLE_IS_STRING ?? 127);
+    const choice = p.confirmEx(
+      win as unknown as Parameters<typeof p.confirmEx>[0],
+      "导出原生矢量 PDF",
+      "请选择导出模式（将保留原 PDF 公式与图表为原生矢量）：",
+      flags,
+      "纯中文矢量版",
+      "",
+      "双语对照矢量版",
+      "",
+      { value: false },
+    );
+    if (choice === 1) {
+      return;
+    }
+    const mode = choice === 2 ? "dual" : "mono";
+    exportButton.disabled = true;
+    status.textContent = "正在导出原生矢量 PDF…";
+    void exportDocumentToPdfFile(
+      win,
+      attachmentID,
+      currentDoc,
+      mode,
+      (done, total) => {
+        status.textContent = `正在导出矢量 PDF（${done}/${total} 页）…`;
+      },
+    )
+      .then((saved) => {
+        if (!saved) {
+          status.textContent = "";
+          return;
+        }
+        const kb = Math.round(saved.result.bytes.length / 1024);
+        status.textContent = `导出完成（${saved.result.exportedPages} 页，${kb} KB）`;
+      })
+      .catch((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        logger.error(MODULE, "export vector PDF failed", error);
+        status.textContent = `导出失败：${msg}`;
+      })
+      .finally(() => {
+        exportButton.disabled = false;
+      });
+  });
+
   const prefsButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-settings dsat-ws-prefs",
     attrs: {
@@ -3233,6 +3312,7 @@ function buildSkeleton(
     cancelBackgroundButton,
     queueLabel,
     status,
+    exportButton,
     prefsButton,
     settingsButton,
   );

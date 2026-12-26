@@ -48,6 +48,7 @@ workspace-only-translation = 仅译文
 workspace-side-by-side = 原文对照
 workspace-only-translation-tooltip = 隐藏原生 PDF，仅显示译文
 workspace-side-by-side-tooltip = 恢复原文与译文对照
+workspace-export-pdf-tooltip = 导出原生矢量翻译 PDF（纯中文 / 双语对照）
 workspace-auto-translate = 自动翻译
 workspace-auto-translate-tooltip = 切换到新页面时自动翻译
 workspace-fit-page = 自适应页面

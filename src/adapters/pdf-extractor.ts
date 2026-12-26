@@ -1,6 +1,6 @@
 import { logger } from "../core/logger";
 import type { ExtractionReport, TranslationErrorCode } from "../core/types";
-import { extractPageLayout } from "./pdf-blocks";
+import { analyzeDocumentLayout, extractPageLayout } from "./pdf-blocks";
 import type { BlockRect, PageBlock } from "./pdf-blocks";
 import { getPageCount } from "./pdf-renderer";
 
@@ -101,10 +101,19 @@ export async function extractPdfPages(
     );
   }
 
+  const layoutProfile =
+    totalPages >= 3
+      ? await analyzeDocumentLayout(attachmentID, totalPages)
+      : undefined;
+
   const warnings: string[] = [];
   const pages: ExtractedPage[] = [];
   for (let pageIndex = 0; pageIndex < totalPages; pageIndex++) {
-    const layout = await extractPageLayout(attachmentID, pageIndex);
+    const layout = await extractPageLayout(
+      attachmentID,
+      pageIndex,
+      layoutProfile,
+    );
     const text = layout.blocks
       .map((block) => block.text)
       .filter(Boolean)

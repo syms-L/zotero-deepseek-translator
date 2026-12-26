@@ -182,6 +182,31 @@ export interface RenderedPage {
   scale: number;
 }
 
+const MAX_CANVAS_EDGE = 4096;
+const MAX_CANVAS_PIXELS = 12_000_000;
+
+/**
+ * Computes a zoom-adaptive backing-store DPR so pdf.js outline-rendered
+ * equations and figures stay razor-sharp from 100% through 400% zoom without
+ * exceeding Gecko's safe canvas memory envelope.
+ */
+export function computeAdaptiveRenderDpr(
+  cssWidth: number,
+  cssHeight: number,
+  windowDpr: number,
+  maxDevicePixelRatio = 3,
+): number {
+  const safeW = Math.max(1, cssWidth);
+  const safeH = Math.max(1, cssHeight);
+  const desired = Math.min(
+    Math.max(2, maxDevicePixelRatio),
+    Math.max(2.5, windowDpr * 1.5),
+  );
+  const edgeCap = Math.min(MAX_CANVAS_EDGE / safeW, MAX_CANVAS_EDGE / safeH);
+  const pixelCap = Math.sqrt(MAX_CANVAS_PIXELS / (safeW * safeH));
+  return Math.max(1, Math.min(desired, edgeCap, pixelCap));
+}
+
 /**
  * Renders one page into the given canvas, scaled to `targetWidth` CSS pixels
  * (device pixel ratio included) so the page fits its pane.
@@ -191,7 +216,7 @@ export async function renderPageToCanvas(
   pageIndex: number,
   canvas: HTMLCanvasElement,
   targetWidth: number,
-  maxDevicePixelRatio = 2,
+  maxDevicePixelRatio = 3,
 ): Promise<RenderedPage> {
   const document = await openDocument(attachmentID);
   if (pageIndex < 0 || pageIndex >= document.numPages) {
@@ -202,14 +227,14 @@ export async function renderPageToCanvas(
   const page = await document.getPage(pageIndex + 1);
   const base = page.getViewport({ scale: 1 });
   const windowDpr = Zotero.getMainWindow()?.devicePixelRatio || 1;
-  // Supersample to at least 2x CSS pixels so pdf.js outline-rendered equations,
-  // figures, and small reference text stay sharp even on 100%–150% displays.
-  const dpr = Math.min(
-    Math.max(2, maxDevicePixelRatio),
-    Math.max(2, windowDpr),
-  );
   const scale = targetWidth > 0 ? targetWidth / base.width : 1;
   const viewport = page.getViewport({ scale });
+  const dpr = computeAdaptiveRenderDpr(
+    viewport.width,
+    viewport.height,
+    windowDpr,
+    maxDevicePixelRatio,
+  );
 
   canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
   canvas.height = Math.max(1, Math.floor(viewport.height * dpr));

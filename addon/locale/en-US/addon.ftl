@@ -48,6 +48,7 @@ workspace-only-translation = Translation only
 workspace-side-by-side = Side by side
 workspace-only-translation-tooltip = Hide the native PDF and show only the translation
 workspace-side-by-side-tooltip = Restore the original and translated pages
+workspace-export-pdf-tooltip = Export native vector translated PDF (Chinese / Bilingual)
 workspace-auto-translate = Auto translate
 workspace-auto-translate-tooltip = Translate each newly selected page automatically
 workspace-fit-page = Fit page

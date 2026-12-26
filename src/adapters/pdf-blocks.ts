@@ -349,9 +349,220 @@ interface ZebraGroup {
   stripes: BlockRect[];
 }
 
+export interface DocumentLayoutProfile {
+  /** Repeating top-margin templates (digits normalized to '#'). */
+  repeatingTopHeaders: ReadonlySet<string>;
+  /** Repeating bottom-margin templates (digits normalized to '#'). */
+  repeatingBottomFooters: ReadonlySet<string>;
+  /** Document-wide median body font size across sampled interior pages. */
+  bodyFontSize: number | null;
+  /** Document-wide two-column center gutter when interior pages share one. */
+  twoColumnGutter: { lo: number; hi: number } | null;
+}
+
+export function normalizeMarginTemplate(text: string): string {
+  return text.trim().toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ");
+}
+
+/**
+ * Samples up to 8 pages across a PDF using lightweight text-layer geometry to
+ * establish document-wide invariants: repeating running headers/footers,
+ * dominant body font size, and consistent two-column center gutters.
+ */
+export async function analyzeDocumentLayout(
+  attachmentID: number,
+  totalPages: number,
+): Promise<DocumentLayoutProfile> {
+  const empty: DocumentLayoutProfile = {
+    repeatingTopHeaders: new Set(),
+    repeatingBottomFooters: new Set(),
+    bodyFontSize: null,
+    twoColumnGutter: null,
+  };
+  if (totalPages < 3) {
+    return empty;
+  }
+
+  const maxSamples = Math.min(8, totalPages);
+  const sampleIndices = new Set<number>();
+  for (let i = 0; i < maxSamples; i++) {
+    const idx = Math.min(
+      totalPages - 1,
+      Math.round((i * (totalPages - 1)) / Math.max(1, maxSamples - 1)),
+    );
+    sampleIndices.add(idx);
+  }
+  const orderedSamples = [...sampleIndices].sort((a, b) => a - b);
+
+  const topCounts = new Map<string, number>();
+  const bottomCounts = new Map<string, number>();
+  const interiorFontSizes: number[] = [];
+  const centerGutters: Array<{ lo: number; hi: number }> = [];
+  let interiorSampled = 0;
+
+  for (const pageIndex of orderedSamples) {
+    let handle: Awaited<ReturnType<typeof getPageHandle>>;
+    let items: Array<{
+      str: string;
+      transform: number[];
+      width: number;
+      height: number;
+      fontName: string;
+    }>;
+    try {
+      handle = await getPageHandle(attachmentID, pageIndex);
+      items = (await handle.page.getTextContent()).items;
+    } catch {
+      continue;
+    }
+
+    const chars: TextChar[] = [];
+    for (const item of items) {
+      if (!item.str || !item.str.trim()) {
+        continue;
+      }
+      const m = handle.util.transform(handle.viewportTransform, item.transform);
+      if (Math.abs(m[1]) > Math.abs(m[0]) * 0.5) {
+        continue;
+      }
+      const fontSize = Math.hypot(m[2], m[3]) || item.height || 10;
+      const x = m[4];
+      const baseline = m[5];
+      chars.push({
+        str: item.str,
+        x,
+        x1: x + (item.width || 0),
+        baseline,
+        top: baseline - fontSize * 0.85,
+        bottom: baseline + fontSize * 0.3,
+        fontSize,
+        fontName: item.fontName ?? "",
+      });
+    }
+    if (!chars.length) {
+      continue;
+    }
+
+    chars.sort((a, b) => a.top - b.top || a.x - b.x);
+    const rows: TextChar[][] = [];
+    for (const c of chars) {
+      const row = rows[rows.length - 1];
+      if (row && Math.abs(c.top - row[0].top) <= row[0].fontSize * 0.5) {
+        row.push(c);
+      } else {
+        rows.push([c]);
+      }
+    }
+
+    const pageTopSet = new Set<string>();
+    const pageBottomSet = new Set<string>();
+    const topBand = handle.height * 0.088;
+    const bottomBand = handle.height * 0.912;
+    for (const row of rows) {
+      const sorted = [...row].sort((a, b) => a.x - b.x);
+      const rowTop = Math.min(...sorted.map((c) => c.top));
+      const rowBottom = Math.max(...sorted.map((c) => c.bottom));
+      const rowFont = dominantFontSize(sorted);
+      if (rowFont > 11.5) {
+        continue;
+      }
+      if (rowBottom <= topBand) {
+        const tmpl = normalizeMarginTemplate(makeLine(sorted).text);
+        if (tmpl.length >= 3 && tmpl.length <= 180) {
+          pageTopSet.add(tmpl);
+        }
+      } else if (rowTop >= bottomBand) {
+        const tmpl = normalizeMarginTemplate(makeLine(sorted).text);
+        if (tmpl.length >= 3 && tmpl.length <= 180) {
+          pageBottomSet.add(tmpl);
+        }
+      }
+    }
+    for (const tmpl of pageTopSet) {
+      topCounts.set(tmpl, (topCounts.get(tmpl) ?? 0) + 1);
+    }
+    for (const tmpl of pageBottomSet) {
+      bottomCounts.set(tmpl, (bottomCounts.get(tmpl) ?? 0) + 1);
+    }
+
+    if (pageIndex > 0) {
+      interiorSampled++;
+      interiorFontSizes.push(dominantFontSize(chars));
+      const gutters = detectGutters(rows, handle.width);
+      const center = gutters
+        .filter((g) => {
+          const mid = (g.lo + g.hi) / 2;
+          return (
+            mid >= handle.width * 0.42 &&
+            mid <= handle.width * 0.58 &&
+            g.hi - g.lo >= 8 &&
+            g.rows >= 5
+          );
+        })
+        .sort((a, b) => b.rows - a.rows)[0];
+      if (center) {
+        centerGutters.push({ lo: center.lo, hi: center.hi });
+      }
+    }
+  }
+
+  const repeatThreshold = Math.max(3, Math.ceil(orderedSamples.length * 0.45));
+  const repeatingTopHeaders = new Set<string>();
+  for (const [tmpl, count] of topCounts) {
+    if (count >= repeatThreshold) {
+      repeatingTopHeaders.add(tmpl);
+    }
+  }
+  const repeatingBottomFooters = new Set<string>();
+  for (const [tmpl, count] of bottomCounts) {
+    if (count >= repeatThreshold) {
+      repeatingBottomFooters.add(tmpl);
+    }
+  }
+
+  let bodyFontSize: number | null = null;
+  if (interiorFontSizes.length >= 2) {
+    const sortedFs = [...interiorFontSizes].sort((a, b) => a - b);
+    bodyFontSize = sortedFs[Math.floor(sortedFs.length / 2)];
+  }
+
+  let twoColumnGutter: { lo: number; hi: number } | null = null;
+  if (
+    interiorSampled >= 2 &&
+    centerGutters.length >= Math.max(2, Math.ceil(interiorSampled * 0.4))
+  ) {
+    const los = centerGutters.map((g) => g.lo).sort((a, b) => a - b);
+    const his = centerGutters.map((g) => g.hi).sort((a, b) => a - b);
+    const medLo = los[Math.floor(los.length / 2)];
+    const medHi = his[Math.floor(his.length / 2)];
+    const consistent = centerGutters.filter(
+      (g) => Math.abs(g.lo - medLo) <= 12 && Math.abs(g.hi - medHi) <= 12,
+    );
+    if (consistent.length >= Math.max(2, Math.ceil(interiorSampled * 0.4))) {
+      twoColumnGutter = { lo: medLo, hi: medHi };
+    }
+  }
+
+  logger.debug(
+    MODULE,
+    `document layout profile (${orderedSamples.length} sampled pages): ` +
+      `topHeaders=${repeatingTopHeaders.size} bottomFooters=${repeatingBottomFooters.size} ` +
+      `bodyFont=${bodyFontSize?.toFixed(1) ?? "n/a"} ` +
+      `twoCol=${twoColumnGutter ? `${twoColumnGutter.lo.toFixed(1)}-${twoColumnGutter.hi.toFixed(1)}` : "none"}`,
+  );
+
+  return {
+    repeatingTopHeaders,
+    repeatingBottomFooters,
+    bodyFontSize,
+    twoColumnGutter,
+  };
+}
+
 export async function extractPageLayout(
   attachmentID: number,
   pageIndex: number,
+  profile?: DocumentLayoutProfile,
 ): Promise<PageLayout> {
   const handle = await getPageHandle(attachmentID, pageIndex);
   let images: BlockRect[] = [];
@@ -383,6 +594,7 @@ export async function extractPageLayout(
       images,
       zebraGroups,
       hRules,
+      profile,
     );
   const blocks = groupBlocks(
     lines,
@@ -438,6 +650,7 @@ function buildLines(
   images: BlockRect[] = [],
   zebraGroups: ZebraGroup[] = [],
   hRules: BlockRect[] = [],
+  profile?: DocumentLayoutProfile,
 ): {
   lines: Line[];
   corridors: Corridor[];
@@ -785,13 +998,14 @@ function buildLines(
     activeFigures,
     hRules,
     pageWidth,
+    profile?.twoColumnGutter ?? null,
   );
   const tables = mergeTableContinuations(
     dedupeTableCandidates([...gridTables, ...zebraTables]),
     rows,
   );
   const tableGutters = new Set(tables.flatMap((table) => table.gutters));
-  const corridors = extendOffsetBaselineCorridors(
+  let corridors = extendOffsetBaselineCorridors(
     rows,
     removeWeakNestedGutters(
       allGutters.filter((gutter) => !tableGutters.has(gutter)),
@@ -799,6 +1013,37 @@ function buildLines(
     pageWidth,
     tables.map((t) => t.region.rect),
   );
+  // If the document is consistently two-column and this page has a band of
+  // rows cleanly split by the document-wide center gutter (without prose
+  // running across it), reinforce that gutter so sparse/figure-heavy pages
+  // keep clean two-column alignment.
+  if (profile?.twoColumnGutter && rows.length >= 6) {
+    const docG = profile.twoColumnGutter;
+    const hasCenter = corridors.some(
+      (c) => Math.abs(c.lo - docG.lo) <= 18 && Math.abs(c.hi - docG.hi) <= 18,
+    );
+    if (!hasCenter) {
+      const top = Math.min(...rows.map((r) => r[0].top));
+      const bottom = Math.max(...rows.map((r) => r[0].bottom));
+      const agreement = corridorAgreement(rows, top, bottom, docG.lo, docG.hi);
+      if (
+        agreement.band >= 6 &&
+        agreement.agree >= 5 &&
+        agreement.agree / agreement.band >= 0.78
+      ) {
+        corridors = [
+          ...corridors,
+          {
+            lo: docG.lo,
+            hi: docG.hi,
+            rows: agreement.agree,
+            top,
+            bottom,
+          },
+        ];
+      }
+    }
+  }
   if (corridors.length) {
     logger.debug(
       MODULE,
@@ -881,7 +1126,7 @@ function buildLines(
       lines.push(makeLine(cleanedRow.slice(start)));
     }
   }
-  const filteredLines = filterRunningHeaders(lines, pageHeight);
+  const filteredLines = filterRunningHeaders(lines, pageHeight, profile);
   return {
     lines: filteredLines.sort((a, b) => a.top - b.top),
     corridors,
@@ -1032,6 +1277,7 @@ function findProtectedCaptionRegions(allChars: TextChar[]): {
 export function filterRunningHeaders(
   lines: Line[],
   pageHeight: number,
+  profile?: DocumentLayoutProfile,
 ): Line[] {
   if (pageHeight <= 0 || lines.length < 4) {
     return lines;
@@ -1039,10 +1285,24 @@ export function filterRunningHeaders(
   const sorted = [...lines].sort((a, b) => a.top - b.top);
   const topLimit = pageHeight * 0.072;
   const bottomLimit = pageHeight * 0.935;
+  const profileTopLimit = pageHeight * 0.088;
+  const profileBottomLimit = pageHeight * 0.912;
   const dropped = new Set<Line>();
 
   for (const line of sorted) {
     const text = line.text.trim();
+    if (profile && line.fontSize <= 11.5) {
+      const tmpl = normalizeMarginTemplate(text);
+      if (
+        (line.bottom <= profileTopLimit &&
+          profile.repeatingTopHeaders.has(tmpl)) ||
+        (line.top >= profileBottomLimit &&
+          profile.repeatingBottomFooters.has(tmpl))
+      ) {
+        dropped.add(line);
+        continue;
+      }
+    }
     const inTopMargin = line.bottom <= topLimit;
     const inBottomMargin = line.top >= bottomLimit;
     if (!inTopMargin && !inBottomMargin) {
@@ -1539,6 +1799,7 @@ function detectTables(
   figures: BlockRect[],
   hRules: BlockRect[] = [],
   pageWidth = 0,
+  docTwoColumnGutter: { lo: number; hi: number } | null = null,
 ): TableCandidate[] {
   if (corridors.length < 2) {
     return [];
@@ -1583,7 +1844,12 @@ function detectTables(
         const othersBottom = Math.max(...others.map((g) => g.bottom));
         const centerSpan = centerGutter.bottom - centerGutter.top;
         const othersSpan = othersBottom - othersTop;
+        const matchesDocGutter =
+          docTwoColumnGutter !== null &&
+          Math.abs(centerGutter.lo - docTwoColumnGutter.lo) <= 14 &&
+          Math.abs(centerGutter.hi - docTwoColumnGutter.hi) <= 14;
         if (
+          matchesDocGutter ||
           centerSpan > othersSpan + 40 ||
           centerGutter.top < othersTop - 25 ||
           centerGutter.bottom > othersBottom + 25

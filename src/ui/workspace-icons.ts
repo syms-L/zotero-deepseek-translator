@@ -3,6 +3,7 @@ export type WorkspaceIconName =
   | "auto-active"
   | "edit"
   | "edit-active"
+  | "export"
   | "fit"
   | "log"
   | "only"
@@ -17,6 +18,10 @@ const ICONS: Record<WorkspaceIconName, string> = {
   fit: `
     <rect x="1.5" y="4.75" width="17" height="10.5" rx=".5"/>
     <path d="M3 10l3-3v2h8V7l3 3-3 3v-2H6v2z" fill="currentColor" stroke="none"/>
+  `,
+  export: `
+    <path d="M10 3v9m0 0l-3.2-3.2M10 12l3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M4 13.5v2a1.5 1.5 0 001.5 1.5h9a1.5 1.5 0 001.5-1.5v-2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
   `,
   log: `
     <g transform="translate(0 3.28) scale(.10582)">
