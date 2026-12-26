@@ -100,6 +100,15 @@ See [docs/development.md](docs/development.md) and [docs/architecture.md](docs/a
 
 ---
 
+## Feedback & Contributing
+
+Academic PDF layouts vary widely across journals and disciplines. We warmly welcome you to open an [Issue](https://github.com/syms-L/zotero-deepseek-translator/issues) to help us keep improving this plugin!
+
+- **Reporting layout or translation bugs**: Please include the journal name, screenshots of the affected page (plus a DOI or open-access PDF link if available), and your plugin version so we can reproduce and fix it quickly.
+- **Feature requests & Pull Requests**: Ideas, suggestions, and PRs are always welcome.
+
+---
+
 ## License
 
 This project is licensed under the **MIT License with Anti-Claude Restriction**. See [LICENSE](LICENSE) for full terms.

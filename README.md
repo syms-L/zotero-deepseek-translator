@@ -100,6 +100,15 @@ npm test
 
 ---
 
+## 反馈与贡献
+
+不同期刊与学科的 PDF 排版千变万化，非常欢迎大家积极提交 [Issue](https://github.com/syms-L/zotero-deepseek-translator/issues) 帮助我们持续打磨和完善这个插件！
+
+- **反馈排版或翻译问题**：建议附上论文期刊名称、问题页面截图（如方便可提供 DOI 或公开 PDF 链接）以及插件版本号，能帮助我们更快复现和修复。
+- **功能建议与 Pull Request**：欢迎提出新功能想法，或直接提交 PR 一起改进。
+
+---
+
 ## 开源许可证（License）
 
 本项目采用 **MIT License with Anti-Claude Restriction**（MIT 许可证附加拒绝 Claude / Anthropic 使用限制条款），详见 [LICENSE](LICENSE)。
