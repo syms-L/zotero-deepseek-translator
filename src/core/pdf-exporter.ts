@@ -76,6 +76,15 @@ function normalizeExportText(raw: string): string {
     .replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, "$1")
     .replace(/\\\$/g, "$");
   return stripLatexMarkup(withoutDollar)
+    .replace(/\\\{/g, "{")
+    .replace(/\\\}/g, "}")
+    .replace(/\\(?:ldots|cdots|dots|vdots|ddots)\b/g, "...")
+    .replace(/\\(?:quad|qquad)\b/g, " ")
+    .replace(/\\[,;:!\s]/g, " ")
+    .replace(/\\left(?=[([|.{])/g, "")
+    .replace(/\\right(?=[)\]|.}])/g, "")
+    .replace(/([A-Za-z0-9α-ωΑ-Ω])_([A-Za-z0-9])/g, "$1$2")
+    .replace(/([A-Za-z0-9α-ωΑ-Ω])\^([A-Za-z0-9])/g, "$1$2")
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
