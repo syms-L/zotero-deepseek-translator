@@ -344,7 +344,7 @@ export function createWorkspaceView(
       if (!destroyed) {
         syncContinuousWindow(centerIndex);
       }
-    }, 110);
+    }, 50);
   }
   let sourceZoom = 1;
   let targetZoom = 1;
@@ -579,17 +579,20 @@ export function createWorkspaceView(
 
   function paintContinuousSlot(slot: ContinuousPageSlot): void {
     const page = document_?.pages[slot.index];
+    if (destroyed || !page || !slot.mounted) {
+      return;
+    }
     if (
-      destroyed ||
-      !page ||
-      !slot.mounted ||
       !slot.sourceCanvas ||
+      slot.sourceCanvas.width <= 0 ||
+      slot.sourceCanvas.height <= 0 ||
       !slot.targetCanvas ||
       !slot.richLayer ||
       !slot.textLayer ||
       !slot.mathLayer ||
       slot.renderedScale <= 0
     ) {
+      ensureContinuousSlotRendered(slot, continuousLayoutGeneration);
       return;
     }
     const scale = slot.renderedScale;
@@ -650,7 +653,18 @@ export function createWorkspaceView(
 
   function scheduleContinuousSlotRepaint(index: number): void {
     const slot = continuousSlots[index];
-    if (destroyed || !slot || !slot.mounted) {
+    if (destroyed || !slot) {
+      return;
+    }
+    if (
+      !slot.mounted ||
+      !slot.sourceCanvas ||
+      slot.sourceCanvas.width <= 0 ||
+      slot.renderedScale <= 0
+    ) {
+      if (Math.abs(index - pageIndex) <= CONTINUOUS_WINDOW_RADIUS) {
+        ensureContinuousSlotRendered(slot, continuousLayoutGeneration);
+      }
       return;
     }
     if (slot.repaintTimer !== null) {
@@ -659,7 +673,7 @@ export function createWorkspaceView(
     slot.repaintTimer = setTimeout(() => {
       slot.repaintTimer = null;
       paintContinuousSlot(slot);
-    }, 90);
+    }, 60);
   }
 
   function ensureContinuousSlotRendered(
@@ -696,11 +710,13 @@ export function createWorkspaceView(
           targetW,
           maxDevicePixelRatio,
         );
-        if (
-          destroyed ||
-          !slot.mounted ||
-          generation !== continuousLayoutGeneration
-        ) {
+        if (destroyed || !slot.mounted) {
+          return;
+        }
+        if (generation !== continuousLayoutGeneration) {
+          if (Math.abs(slot.index - pageIndex) <= CONTINUOUS_WINDOW_RADIUS) {
+            ensureContinuousSlotRendered(slot, continuousLayoutGeneration);
+          }
           return;
         }
         slot.renderedWidth = targetW;
@@ -2780,6 +2796,7 @@ export function createWorkspaceView(
   // ResizeObserver is not part of the add-on sandbox's global scope, so the
   // window's resize event is used instead.
   let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastObservedTargetWidth = 0;
   const scheduleResizeRender = () => {
     if (destroyed) {
       return;
@@ -2802,9 +2819,28 @@ export function createWorkspaceView(
       } else {
         requestPdfRender(pageIndex);
       }
-    }, 250);
+    }, 80);
   };
   const viewWindow = doc.defaultView;
+  const PaneResizeObserver = (
+    viewWindow as unknown as {
+      ResizeObserver?: new (cb: () => void) => {
+        observe(el: Element): void;
+        disconnect(): void;
+      };
+    } | null
+  )?.ResizeObserver;
+  if (PaneResizeObserver) {
+    const bodyResizeObserver = new PaneResizeObserver(() => {
+      const w = elements.targetBody.clientWidth;
+      if (w > 40 && Math.abs(w - lastObservedTargetWidth) >= 4) {
+        lastObservedTargetWidth = w;
+        scheduleResizeRender();
+      }
+    });
+    bodyResizeObserver.observe(elements.targetBody);
+    disposers.push(() => bodyResizeObserver.disconnect());
+  }
   const onWorkspaceKeyDown = (event: KeyboardEvent): void => {
     if (!elements.root.getClientRects().length) {
       return;
@@ -3694,10 +3730,14 @@ export function renderRichTranslationLayer(
       readerTheme,
       sourceRevision,
     );
+    const leadInEnd =
+      segment.leadInBold && !segment.bold ? findLeadInBoundary(richText) : 0;
+    const hasInlineMath = /\$|\\\(|\\\[/.test(richText);
     const isMultiLineBody =
       !segment.bold &&
       width >= 140 &&
       segment.rect.height >= segment.fontSize * 2.1;
+    const useJustify = isMultiLineBody && !hasInlineMath && leadInEnd === 0;
     applyLayout(block, {
       position: "absolute",
       left: `${left}px`,
@@ -3712,7 +3752,7 @@ export function renderRichTranslationLayer(
       fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
       fontWeight: segment.bold ? "700" : "400",
       lineHeight: "1.48",
-      textAlign: isMultiLineBody ? "justify" : "left",
+      textAlign: useJustify ? "justify" : "left",
       overflowWrap: "break-word",
       wordBreak: "normal",
       whiteSpace: "normal",
@@ -3720,27 +3760,26 @@ export function renderRichTranslationLayer(
       textRendering: "optimizeLegibility",
     });
     block.style.setProperty("-webkit-font-smoothing", "antialiased");
-    if (isMultiLineBody) {
+    if (useJustify) {
       block.style.setProperty("text-justify", "inter-ideograph");
     }
-    const leadInEnd =
-      segment.leadInBold && !segment.bold ? findLeadInBoundary(richText) : 0;
     if (leadInEnd > 0) {
       const strong = createHtmlElement(doc, "strong", {
         className: "dsat-ws-leadin",
       });
       strong.style.fontWeight = "700";
+      strong.style.marginRight = "0.28em";
       appendRichText(
         doc,
         strong,
-        richText.slice(0, leadInEnd),
+        richText.slice(0, leadInEnd).trimEnd(),
         segment.attachmentID,
       );
       block.append(strong);
       appendRichText(
         doc,
         block,
-        richText.slice(leadInEnd),
+        richText.slice(leadInEnd).trimStart(),
         segment.attachmentID,
       );
     } else {
@@ -4037,7 +4076,12 @@ export function appendRichText(
         .slice(cursor, match.index)
         .replaceAll(ESCAPED_DOLLAR, "$");
       if (!display) {
-        // Trim redundant spaces between CJK punctuation/text and inline math.
+        if (cursor > 0) {
+          beforeText = beforeText.replace(
+            /^\s+([\u4e00-\u9fff，。、；：！？）)】》」』,.;:!?])/,
+            "$1",
+          );
+        }
         beforeText = beforeText.replace(
           /([\u4e00-\u9fff，。、；：！？（(【《「『])\s+$/,
           "$1",
@@ -4077,11 +4121,16 @@ export function appendRichText(
     cursor = match.index + token.length;
   }
   if (cursor < safeText.length) {
-    root.append(
-      doc.createTextNode(
-        safeText.slice(cursor).replaceAll(ESCAPED_DOLLAR, "$"),
-      ),
-    );
+    let tailText = safeText.slice(cursor).replaceAll(ESCAPED_DOLLAR, "$");
+    if (cursor > 0) {
+      tailText = tailText.replace(
+        /^\s+([\u4e00-\u9fff，。、；：！？）)】》」』,.;:!?])/,
+        "$1",
+      );
+    }
+    if (tailText) {
+      root.append(doc.createTextNode(tailText));
+    }
   }
 }
 
@@ -4182,7 +4231,7 @@ const programmaticScroll = new WeakMap<
 function setScrollTop(element: HTMLElement, value: number): void {
   const max = Math.max(0, element.scrollHeight - element.clientHeight);
   const clamped = Math.min(Math.max(0, Math.round(value)), max);
-  const until = Date.now() + 120;
+  const until = Date.now() + 55;
   if (Math.abs(element.scrollTop - clamped) < 1) {
     // Nothing to do: writing the same offset again is what makes a pane quiver.
     programmaticScroll.set(element, {
@@ -4203,7 +4252,7 @@ function setScrollTop(element: HTMLElement, value: number): void {
 function setScrollLeft(element: HTMLElement, value: number): void {
   const max = Math.max(0, element.scrollWidth - element.clientWidth);
   const clamped = Math.min(Math.max(0, Math.round(value)), max);
-  const until = Date.now() + 120;
+  const until = Date.now() + 55;
   if (Math.abs(element.scrollLeft - clamped) < 1) {
     programmaticScroll.set(element, {
       top: element.scrollTop,
@@ -4234,7 +4283,7 @@ function setScrollPosition(
     leftMax,
     Math.max(0, Math.round(position.horizontalRatio * leftMax)),
   );
-  const until = Date.now() + 120;
+  const until = Date.now() + 55;
   if (
     Math.abs(element.scrollTop - top) < 1 &&
     Math.abs(element.scrollLeft - left) < 1

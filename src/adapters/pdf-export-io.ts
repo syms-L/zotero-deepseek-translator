@@ -43,6 +43,12 @@ const BOLD_FONT_CANDIDATES: readonly string[] = [
 
 let cachedFonts: { regular: Uint8Array; bold?: Uint8Array } | null = null;
 
+function copyToLocalUint8Array(data: ArrayLike<number>): Uint8Array {
+  const out = new Uint8Array(data.length);
+  out.set(data);
+  return out;
+}
+
 async function loadSystemCjkFonts(): Promise<{
   regular: Uint8Array;
   bold?: Uint8Array;
@@ -54,7 +60,7 @@ async function loadSystemCjkFonts(): Promise<{
   for (const candidate of REGULAR_FONT_CANDIDATES) {
     try {
       if (await IOUtils.exists(candidate)) {
-        regular = await IOUtils.read(candidate);
+        regular = copyToLocalUint8Array(await IOUtils.read(candidate));
         logger.info(MODULE, `using CJK export font: ${candidate}`);
         break;
       }
@@ -71,7 +77,7 @@ async function loadSystemCjkFonts(): Promise<{
   for (const candidate of BOLD_FONT_CANDIDATES) {
     try {
       if (await IOUtils.exists(candidate)) {
-        bold = await IOUtils.read(candidate);
+        bold = copyToLocalUint8Array(await IOUtils.read(candidate));
         break;
       }
     } catch {
@@ -137,11 +143,11 @@ export async function exportDocumentToPdfFile(
   }
 
   const destPath = fp.file.path;
-  const sourcePdfBytes = await IOUtils.read(sourcePath);
+  const sourcePdfBytes = copyToLocalUint8Array(await IOUtils.read(sourcePath));
   const fonts = await loadSystemCjkFonts();
 
   const result = await exportTranslatedPdf({
-    sourcePdfBytes: new Uint8Array(sourcePdfBytes),
+    sourcePdfBytes,
     pages: document.pages,
     fontBytes: fonts.regular,
     boldFontBytes: fonts.bold,

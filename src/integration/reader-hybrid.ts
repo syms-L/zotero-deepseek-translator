@@ -358,7 +358,7 @@ async function attachHybridPane(
         return;
       }
       const serial = ++nativeSyncSerial;
-      armSuppressReaderEcho(160);
+      armSuppressReaderEcho(65);
       void setNativeReaderPosition(reader, pending.pageIndex, pending.position)
         .catch((error: unknown) => {
           logger.debug(
@@ -368,7 +368,7 @@ async function attachHybridPane(
         })
         .finally(() => {
           if (nativeSyncSerial === serial) {
-            armSuppressReaderEcho(140);
+            armSuppressReaderEcho(55);
           }
         });
     };

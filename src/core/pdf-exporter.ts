@@ -227,11 +227,23 @@ function wrapTextForPdf(
  * Translated prose blocks erase only their source rectangles and draw embedded
  * subsetted CJK vector glyphs in place.
  */
+function toLocalUint8Array(data: ArrayLike<number>): Uint8Array {
+  const out = new Uint8Array(data.length);
+  out.set(data);
+  return out;
+}
+
 export async function exportTranslatedPdf(
   options: PdfExportOptions,
 ): Promise<PdfExportResult> {
-  const { sourcePdfBytes, pages, fontBytes, boldFontBytes, mode, onProgress } =
-    options;
+  const { pages, mode, onProgress } = options;
+  // Always materialize into local-compartment Uint8Array instances so pdf-lib's
+  // `instanceof Uint8Array` checks succeed in Zotero's multi-compartment sandbox.
+  const sourcePdfBytes = toLocalUint8Array(options.sourcePdfBytes);
+  const fontBytes = toLocalUint8Array(options.fontBytes);
+  const boldFontBytes = options.boldFontBytes
+    ? toLocalUint8Array(options.boldFontBytes)
+    : undefined;
 
   const translatedDoc = await PDFDocument.load(sourcePdfBytes, {
     ignoreEncryption: true,
