@@ -18,7 +18,10 @@ import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { getTranslationSettings } from "../core/settings";
 import { stripLatexMarkup } from "../core/text-segmenter";
-import type { ReaderThemePalette } from "../core/reader-layout";
+import {
+  computeContinuousPageCoordinate,
+  type ReaderThemePalette,
+} from "../core/reader-layout";
 import { appendViewLog } from "../core/view-log";
 import {
   cancelPrefetch,
@@ -117,6 +120,9 @@ export interface WorkspaceView {
 export interface WorkspaceScrollPosition {
   verticalRatio: number;
   horizontalRatio: number;
+  /** Continuous multi-page coordinate: top-visible page and offset ratio [0, 1). */
+  pageIndex?: number;
+  pageOffsetRatio?: number;
 }
 
 export interface WorkspaceViewOptions {
@@ -252,6 +258,8 @@ export function createWorkspaceView(
   let pageIndex = Math.max(0, Math.floor(options.initialPageIndex ?? 0));
   let pendingPageIndex: number | null = null;
   let pendingScrollRatio: number | null = null;
+  let pendingContinuousPage: number | null = null;
+  let pendingContinuousOffset: number | null = null;
   let pendingHorizontalRatio = 0;
   let readerTheme = options.readerTheme ?? defaultReaderTheme(doc);
   let colorScheme = colorSchemeForTheme(readerTheme);
@@ -265,6 +273,39 @@ export function createWorkspaceView(
   let pageNavigationVisible = !externalPageNavigation;
   let loadPromise: Promise<void> | null = null;
   let translationOnly = options.presentation === "translation-only";
+  const continuousMode = options.presentation === "translation-only";
+  const CONTINUOUS_GAP_PX = 10;
+  const CONTINUOUS_WINDOW_RADIUS = 1;
+
+  interface ContinuousPageSlot {
+    index: number;
+    host: HTMLElement;
+    mounted: boolean;
+    sourceCanvas: HTMLCanvasElement | null;
+    sourceRevision: number;
+    renderedWidth: number;
+    renderedScale: number;
+    fitScale: number;
+    targetCanvas: HTMLCanvasElement | null;
+    richLayer: HTMLElement | null;
+    textLayer: HTMLElement | null;
+    mathLayer: HTMLElement | null;
+    editLayer: HTMLElement | null;
+    repaintTimer: ReturnType<typeof setTimeout> | null;
+  }
+
+  const targetStack = createHtmlElement(doc, "div", {
+    className: "dsat-ws-page-stack",
+  });
+  applyLayout(targetStack, {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: `${CONTINUOUS_GAP_PX}px`,
+    paddingBottom: "16px",
+  });
+  const continuousSlots: ContinuousPageSlot[] = [];
+  let continuousLayoutGeneration = 0;
   let sourceZoom = 1;
   let targetZoom = 1;
   let lastTranslatedScale = 0;
@@ -339,11 +380,407 @@ export function createWorkspaceView(
     elements.pageInput.style.display = display;
   }
 
+  function ensureContinuousSlots(): boolean {
+    if (!continuousMode || !document_) {
+      return false;
+    }
+    const targetW = Math.max(120, sourceTargetWidth() * targetZoom);
+    const total = document_.pageCount;
+    if (continuousSlots.length !== total) {
+      for (const slot of continuousSlots) {
+        unmountContinuousSlot(slot);
+      }
+      continuousSlots.length = 0;
+      targetStack.replaceChildren();
+      for (let i = 0; i < total; i++) {
+        const host = createHtmlElement(doc, "div", {
+          className: "dsat-ws-page dsat-ws-page-slot",
+          attrs: { "data-page-index": String(i) },
+        });
+        applyLayout(host, {
+          position: "relative",
+          margin: "0 auto",
+          background: readerTheme.background,
+          lineHeight: "0",
+          flex: "0 0 auto",
+          boxShadow: "0 1px 4px rgba(0, 0, 0, 0.12)",
+        });
+        continuousSlots.push({
+          index: i,
+          host,
+          mounted: false,
+          sourceCanvas: null,
+          sourceRevision: 0,
+          renderedWidth: 0,
+          renderedScale: 0,
+          fitScale: 0,
+          targetCanvas: null,
+          richLayer: null,
+          textLayer: null,
+          mathLayer: null,
+          editLayer: null,
+          repaintTimer: null,
+        });
+        targetStack.append(host);
+      }
+    }
+    for (let i = 0; i < continuousSlots.length; i++) {
+      const slot = continuousSlots[i];
+      const page = document_.pages[i];
+      const pWidth = page && page.width > 0 ? page.width : 595;
+      const pHeight = page && page.height > 0 ? page.height : 842;
+      const pScale = targetW / pWidth;
+      const cssW = Math.max(1, Math.round(pWidth * pScale));
+      const cssH = Math.max(1, Math.round(pHeight * pScale));
+      slot.host.style.width = `${cssW}px`;
+      slot.host.style.minHeight = `${cssH}px`;
+      slot.host.style.background = readerTheme.background;
+      if (slot.fitScale <= 0) {
+        slot.fitScale = pScale / Math.max(0.1, targetZoom);
+      }
+    }
+    if (!elements.targetBody.contains(targetStack)) {
+      elements.targetBody.replaceChildren(targetStack);
+    }
+    return true;
+  }
+
+  function unmountContinuousSlot(slot: ContinuousPageSlot): void {
+    if (slot.repaintTimer !== null) {
+      clearTimeout(slot.repaintTimer);
+      slot.repaintTimer = null;
+    }
+    if (!slot.mounted) {
+      return;
+    }
+    slot.mounted = false;
+    slot.renderedWidth = 0;
+    slot.renderedScale = 0;
+    if (slot.sourceCanvas) {
+      slot.sourceCanvas.width = 0;
+      slot.sourceCanvas.height = 0;
+      slot.sourceCanvas = null;
+    }
+    if (slot.targetCanvas) {
+      slot.targetCanvas.width = 0;
+      slot.targetCanvas.height = 0;
+      slot.targetCanvas = null;
+    }
+    slot.richLayer = null;
+    slot.textLayer = null;
+    slot.mathLayer = null;
+    slot.editLayer = null;
+    slot.host.replaceChildren();
+  }
+
+  function mountContinuousSlot(slot: ContinuousPageSlot): void {
+    if (slot.mounted) {
+      return;
+    }
+    slot.mounted = true;
+    slot.sourceCanvas = createHtmlElement(doc, "canvas", {
+      className: "dsat-ws-page-canvas",
+    });
+    const targetCanvas = createHtmlElement(doc, "canvas", {
+      className: "dsat-ws-page-canvas",
+    });
+    applyLayout(targetCanvas, { display: "block" });
+    const richLayer = createHtmlElement(doc, "div", {
+      className: "dsat-ws-rich-layer",
+    });
+    applyLayout(richLayer, {
+      position: "absolute",
+      inset: "0",
+      overflow: "visible",
+      pointerEvents: "none",
+    });
+    const textLayer = createHtmlElement(doc, "div", {
+      className: "dsat-ws-text-layer",
+    });
+    applyLayout(textLayer, {
+      position: "absolute",
+      inset: "0",
+      overflow: "hidden",
+      lineHeight: "1",
+    });
+    textLayer.style.userSelect = "text";
+    const mathLayer = createHtmlElement(doc, "div", {
+      className: "dsat-ws-math-layer",
+    });
+    applyLayout(mathLayer, {
+      position: "absolute",
+      inset: "0",
+      overflow: "hidden",
+      pointerEvents: "none",
+    });
+    const editLayer = createHtmlElement(doc, "div", {
+      className: "dsat-ws-edit-layer",
+    });
+    applyLayout(editLayer, {
+      position: "absolute",
+      inset: "0",
+      pointerEvents: "none",
+    });
+    slot.targetCanvas = targetCanvas;
+    slot.richLayer = richLayer;
+    slot.textLayer = textLayer;
+    slot.mathLayer = mathLayer;
+    slot.editLayer = editLayer;
+    slot.host.replaceChildren(
+      targetCanvas,
+      richLayer,
+      mathLayer,
+      textLayer,
+      editLayer,
+    );
+  }
+
+  function paintContinuousSlot(slot: ContinuousPageSlot): void {
+    const page = document_?.pages[slot.index];
+    if (
+      destroyed ||
+      !page ||
+      !slot.mounted ||
+      !slot.sourceCanvas ||
+      !slot.targetCanvas ||
+      !slot.richLayer ||
+      !slot.textLayer ||
+      !slot.mathLayer ||
+      slot.renderedScale <= 0
+    ) {
+      return;
+    }
+    const scale = slot.renderedScale;
+    const result = renderTranslatedPage({
+      page,
+      sourceCanvas: slot.sourceCanvas,
+      canvas: slot.targetCanvas,
+      scale,
+      devicePixelRatio: Math.min(
+        maxDevicePixelRatio,
+        Math.max(2, Zotero.getMainWindow()?.devicePixelRatio ?? 1),
+      ),
+      hiddenSegments,
+      readerTheme,
+      sourceRevision: slot.sourceRevision,
+    });
+    buildTranslatedTextLayer(doc, slot.textLayer, result.textItems);
+    renderMathLayer(doc, slot.mathLayer, result.mathItems);
+    const richBottom = renderRichTranslationLayer(
+      doc,
+      slot.richLayer,
+      page,
+      hiddenSegments,
+      scale,
+      readerTheme,
+      slot.sourceCanvas,
+      slot.sourceRevision,
+    );
+    const canvasCssHeight =
+      Number.parseFloat(slot.targetCanvas.style.height) || 0;
+    const baseHeight = Math.max(
+      canvasCssHeight,
+      Math.round(page.height * scale),
+    );
+    if (richBottom > baseHeight + 4) {
+      slot.host.style.minHeight = `${Math.ceil(richBottom + 8)}px`;
+    } else {
+      slot.host.style.minHeight = `${Math.round(baseHeight)}px`;
+    }
+    if (slot.index === pageIndex) {
+      lastTranslatedScale = scale;
+      lastRendered = {
+        pageIndex: slot.index,
+        scale,
+        fitScale: slot.fitScale,
+        pageWidth: page.width,
+        pageHeight: page.height,
+      };
+      buildEditLayer();
+    }
+  }
+
+  function scheduleContinuousSlotRepaint(index: number): void {
+    const slot = continuousSlots[index];
+    if (destroyed || !slot || !slot.mounted) {
+      return;
+    }
+    if (slot.repaintTimer !== null) {
+      return;
+    }
+    slot.repaintTimer = setTimeout(() => {
+      slot.repaintTimer = null;
+      paintContinuousSlot(slot);
+    }, 90);
+  }
+
+  function ensureContinuousSlotRendered(
+    slot: ContinuousPageSlot,
+    generation: number,
+  ): void {
+    const targetW = Math.round(Math.max(120, sourceTargetWidth() * targetZoom));
+    if (targetW <= 0) {
+      return;
+    }
+    mountContinuousSlot(slot);
+    if (
+      slot.renderedWidth === targetW &&
+      slot.renderedScale > 0 &&
+      slot.sourceRevision > 0
+    ) {
+      paintContinuousSlot(slot);
+      return;
+    }
+    void pdfWork
+      .run(async () => {
+        if (
+          destroyed ||
+          !slot.mounted ||
+          !slot.sourceCanvas ||
+          generation !== continuousLayoutGeneration
+        ) {
+          return;
+        }
+        const rendered = await renderPageToCanvas(
+          attachmentID,
+          slot.index,
+          slot.sourceCanvas,
+          targetW,
+          maxDevicePixelRatio,
+        );
+        if (
+          destroyed ||
+          !slot.mounted ||
+          generation !== continuousLayoutGeneration
+        ) {
+          return;
+        }
+        slot.renderedWidth = targetW;
+        slot.renderedScale = rendered.scale;
+        slot.fitScale = rendered.scale / Math.max(0.1, targetZoom);
+        slot.sourceRevision++;
+        paintContinuousSlot(slot);
+      })
+      .catch((error: unknown) => {
+        logger.error(
+          MODULE,
+          `continuous render failed for page ${slot.index + 1}`,
+          error,
+        );
+      });
+  }
+
+  function syncContinuousWindow(centerIndex: number): void {
+    if (!continuousMode || !continuousSlots.length) {
+      return;
+    }
+    const gen = continuousLayoutGeneration;
+    for (const slot of continuousSlots) {
+      if (Math.abs(slot.index - centerIndex) > CONTINUOUS_WINDOW_RADIUS) {
+        unmountContinuousSlot(slot);
+      }
+    }
+    // Render current page first, then next page, then previous page.
+    const order = [centerIndex, centerIndex + 1, centerIndex - 1];
+    for (const idx of order) {
+      if (idx >= 0 && idx < continuousSlots.length) {
+        ensureContinuousSlotRendered(continuousSlots[idx], gen);
+      }
+    }
+  }
+
+  function readContinuousScrollPosition(): WorkspaceScrollPosition {
+    if (!continuousSlots.length) {
+      return readScrollPosition(elements.targetBody);
+    }
+    const pageTops = continuousSlots.map((slot) => slot.host.offsetTop);
+    const last = continuousSlots[continuousSlots.length - 1];
+    const lastStride = Math.max(1, last.host.offsetHeight + CONTINUOUS_GAP_PX);
+    const coord = computeContinuousPageCoordinate(
+      elements.targetBody.scrollTop,
+      pageTops,
+      lastStride,
+    );
+    return {
+      pageIndex: coord.pageIndex,
+      pageOffsetRatio: coord.pageOffsetRatio,
+      verticalRatio: scrollRatio(elements.targetBody),
+      horizontalRatio: horizontalScrollRatio(elements.targetBody),
+    };
+  }
+
+  function applyContinuousScrollPosition(
+    targetPage: number,
+    pageOffsetRatio: number,
+    horizontalRatio: number,
+  ): void {
+    if (!continuousSlots.length) {
+      pendingContinuousPage = targetPage;
+      pendingContinuousOffset = pageOffsetRatio;
+      pendingHorizontalRatio = horizontalRatio;
+      return;
+    }
+    const clampedPage = Math.max(
+      0,
+      Math.min(continuousSlots.length - 1, Math.floor(targetPage)),
+    );
+    const slot = continuousSlots[clampedPage];
+    const nextSlot = continuousSlots[clampedPage + 1];
+    const stride =
+      nextSlot && nextSlot.host.offsetTop > slot.host.offsetTop
+        ? nextSlot.host.offsetTop - slot.host.offsetTop
+        : Math.max(1, slot.host.offsetHeight + CONTINUOUS_GAP_PX);
+    const clampedOffset = Math.min(0.999, Math.max(0, pageOffsetRatio));
+    const targetTop = slot.host.offsetTop + clampedOffset * stride;
+    const maxLeft = Math.max(
+      0,
+      elements.targetBody.scrollWidth - elements.targetBody.clientWidth,
+    );
+    setScrollTop(elements.targetBody, targetTop);
+    setScrollLeft(
+      elements.targetBody,
+      Math.min(1, Math.max(0, horizontalRatio)) * maxLeft,
+    );
+    if (clampedPage !== pageIndex) {
+      pageIndex = clampedPage;
+      updateToolbar();
+      updateTranslateButton();
+      updateProgress();
+      syncContinuousWindow(pageIndex);
+      scheduleBackgroundTranslation();
+    }
+  }
+
   function setTranslatedScrollPosition(
     position: WorkspaceScrollPosition,
   ): void {
     const verticalRatio = Math.min(1, Math.max(0, position.verticalRatio));
     const horizontalRatio = Math.min(1, Math.max(0, position.horizontalRatio));
+    if (continuousMode) {
+      const targetPage =
+        typeof position.pageIndex === "number" ? position.pageIndex : pageIndex;
+      const offsetRatio =
+        typeof position.pageOffsetRatio === "number"
+          ? position.pageOffsetRatio
+          : verticalRatio;
+      if (
+        document_ &&
+        continuousSlots.length > 0 &&
+        elements.targetBody.contains(targetStack)
+      ) {
+        applyContinuousScrollPosition(targetPage, offsetRatio, horizontalRatio);
+      } else {
+        pendingContinuousPage = targetPage;
+        pendingContinuousOffset = offsetRatio;
+        pendingScrollRatio = verticalRatio;
+        pendingHorizontalRatio = horizontalRatio;
+        if (targetPage !== pageIndex) {
+          pageIndex = Math.max(0, Math.floor(targetPage));
+          updateToolbar();
+        }
+      }
+      return;
+    }
     if (
       document_?.pages[pageIndex] &&
       lastRendered?.pageIndex === pageIndex &&
@@ -385,6 +822,34 @@ export function createWorkspaceView(
       );
       updateTranslateButton();
       updateProgress();
+      return;
+    }
+
+    if (continuousMode) {
+      if (!page) {
+        return;
+      }
+      ensureContinuousSlots();
+      if (pendingContinuousPage !== null) {
+        const p = pendingContinuousPage;
+        const off = pendingContinuousOffset ?? 0;
+        const hr = pendingHorizontalRatio;
+        pendingContinuousPage = null;
+        pendingContinuousOffset = null;
+        pendingScrollRatio = null;
+        pendingHorizontalRatio = 0;
+        applyContinuousScrollPosition(p, off, hr);
+      } else {
+        const landing = pendingScrollRatio ?? 0;
+        const hr = pendingHorizontalRatio;
+        pendingScrollRatio = null;
+        pendingHorizontalRatio = 0;
+        applyContinuousScrollPosition(pageIndex, landing, hr);
+      }
+      syncContinuousWindow(pageIndex);
+      updateTranslateButton();
+      updateProgress();
+      scheduleBackgroundTranslation();
       return;
     }
 
@@ -594,7 +1059,12 @@ export function createWorkspaceView(
     }
     /** Callbacks must not touch the toolbar once the reader moved on. */
     const requestedPage = pageIndex;
-    await requestPdfRender(requestedPage);
+    if (continuousMode) {
+      ensureContinuousSlots();
+      syncContinuousWindow(requestedPage);
+    } else {
+      await requestPdfRender(requestedPage);
+    }
     if (destroyed || pageIndex !== requestedPage) {
       return;
     }
@@ -711,6 +1181,10 @@ export function createWorkspaceView(
   let translatedPageTimer: ReturnType<typeof setTimeout> | null = null;
   function scheduleTranslatedPageRender(): void {
     if (destroyed) {
+      return;
+    }
+    if (continuousMode && continuousSlots.length > 0) {
+      scheduleContinuousSlotRepaint(pageIndex);
       return;
     }
     if (translatedPageTimer !== null) {
@@ -1044,6 +1518,15 @@ export function createWorkspaceView(
     pageIndex = clamped;
     pendingScrollRatio = targetVertical;
     pendingHorizontalRatio = 0;
+    if (continuousMode && continuousSlots.length > 0) {
+      applyContinuousScrollPosition(clamped, targetVertical ?? 0, 0);
+      syncContinuousWindow(clamped);
+      updateToolbar();
+      updateTranslateButton();
+      updateProgress();
+      scheduleBackgroundTranslation();
+      return;
+    }
     renderPage({ immediateRender: true });
   }
 
@@ -1215,11 +1698,18 @@ export function createWorkspaceView(
    * click marks them for translation.
    */
   function buildEditLayer(): void {
-    const layer = elements.targetEditLayer;
+    const activeSlot =
+      continuousMode && continuousSlots.length > 0
+        ? continuousSlots[pageIndex]
+        : null;
+    const layer = activeSlot?.editLayer ?? elements.targetEditLayer;
     layer.replaceChildren();
     const page = document_?.pages[pageIndex];
-    const scale =
-      lastRendered?.pageIndex === pageIndex ? lastTranslatedScale : 0;
+    const scale = activeSlot
+      ? activeSlot.renderedScale
+      : lastRendered?.pageIndex === pageIndex
+        ? lastTranslatedScale
+        : 0;
     if (!editMode || !page || !scale) {
       return;
     }
@@ -1528,7 +2018,19 @@ export function createWorkspaceView(
       zoomSourceDirty = false;
       zoomTargetDirty = false;
       if (rerenderSource) {
-        requestPdfRender(pageIndex);
+        if (continuousMode && continuousSlots.length > 0) {
+          const anchor = readContinuousScrollPosition();
+          continuousLayoutGeneration++;
+          ensureContinuousSlots();
+          applyContinuousScrollPosition(
+            anchor.pageIndex ?? pageIndex,
+            anchor.pageOffsetRatio ?? 0,
+            anchor.horizontalRatio,
+          );
+          syncContinuousWindow(pageIndex);
+        } else {
+          requestPdfRender(pageIndex);
+        }
       } else if (rerenderTarget) {
         scheduleTranslatedPageRender();
       }
@@ -1563,6 +2065,11 @@ export function createWorkspaceView(
         return;
       }
       if (Math.abs(delta) < 1) {
+        return;
+      }
+      // In continuous multi-page mode, targetBody scrolls naturally across all
+      // pages without artificial boundary jump-cuts.
+      if (continuousMode && pane === "target" && continuousSlots.length > 0) {
         return;
       }
       const atBottom =
@@ -1631,7 +2138,19 @@ export function createWorkspaceView(
     if (previousTargetZoom !== targetZoom) {
       options.onTranslationZoom?.(targetZoom / previousTargetZoom);
     }
-    requestPdfRender(pageIndex);
+    if (continuousMode && continuousSlots.length > 0) {
+      const anchor = readContinuousScrollPosition();
+      continuousLayoutGeneration++;
+      ensureContinuousSlots();
+      applyContinuousScrollPosition(
+        anchor.pageIndex ?? pageIndex,
+        anchor.pageOffsetRatio ?? 0,
+        anchor.horizontalRatio,
+      );
+      syncContinuousWindow(pageIndex);
+    } else {
+      requestPdfRender(pageIndex);
+    }
   });
   on(elements.syncZoomButton, "click", () => {
     if (!options.onToggleSynchronizedZoom) {
@@ -2052,11 +2571,20 @@ export function createWorkspaceView(
   // follows it rather than only the click handler that started the work.
   disposers.push(
     onPageUpdated((updatedAttachmentID, updatedPageIndex) => {
-      if (
-        !destroyed &&
-        updatedAttachmentID === attachmentID &&
-        updatedPageIndex === pageIndex
-      ) {
+      if (destroyed || updatedAttachmentID !== attachmentID) {
+        return;
+      }
+      if (continuousMode && continuousSlots.length > 0) {
+        if (continuousSlots[updatedPageIndex]?.mounted) {
+          scheduleContinuousSlotRepaint(updatedPageIndex);
+        }
+        if (updatedPageIndex === pageIndex) {
+          updateProgress();
+          updateTranslateButton();
+        }
+        return;
+      }
+      if (updatedPageIndex === pageIndex) {
         scheduleTranslatedPageRender();
         updateProgress();
         updateTranslateButton();
@@ -2079,6 +2607,19 @@ export function createWorkspaceView(
   };
   const onTargetScroll = () => {
     if (isOwnScroll(elements.targetBody)) {
+      return;
+    }
+    if (continuousMode && continuousSlots.length > 0) {
+      const pos = readContinuousScrollPosition();
+      if (typeof pos.pageIndex === "number" && pos.pageIndex !== pageIndex) {
+        pageIndex = pos.pageIndex;
+        updateToolbar();
+        updateTranslateButton();
+        updateProgress();
+        syncContinuousWindow(pageIndex);
+        scheduleBackgroundTranslation();
+      }
+      options.onTranslationScroll?.(pos);
       return;
     }
     options.onTranslationScroll?.(readScrollPosition(elements.targetBody));
@@ -2127,7 +2668,19 @@ export function createWorkspaceView(
     }
     resizeTimer = setTimeout(() => {
       resizeTimer = null;
-      requestPdfRender(pageIndex);
+      if (continuousMode && continuousSlots.length > 0) {
+        const anchor = readContinuousScrollPosition();
+        continuousLayoutGeneration++;
+        ensureContinuousSlots();
+        applyContinuousScrollPosition(
+          anchor.pageIndex ?? pageIndex,
+          anchor.pageOffsetRatio ?? 0,
+          anchor.horizontalRatio,
+        );
+        syncContinuousWindow(pageIndex);
+      } else {
+        requestPdfRender(pageIndex);
+      }
     }, 250);
   };
   const viewWindow = doc.defaultView;
@@ -2286,6 +2839,10 @@ export function createWorkspaceView(
         clearTimeout(translatedPageTimer);
         translatedPageTimer = null;
       }
+      for (const slot of continuousSlots) {
+        unmountContinuousSlot(slot);
+      }
+      continuousSlots.length = 0;
       for (const dispose of disposers) {
         dispose();
       }
@@ -2299,6 +2856,9 @@ export function createWorkspaceView(
       return pageIndex;
     },
     currentScrollPosition(): WorkspaceScrollPosition {
+      if (continuousMode && continuousSlots.length > 0) {
+        return readContinuousScrollPosition();
+      }
       return readScrollPosition(elements.targetBody);
     },
     setPageNavigationVisible,
@@ -2332,7 +2892,16 @@ export function createWorkspaceView(
       readerTheme = { ...next };
       colorScheme = colorSchemeForTheme(readerTheme);
       applyReaderTheme(doc, readerTheme);
-      scheduleTranslatedPageRender();
+      if (continuousMode && continuousSlots.length > 0) {
+        for (const slot of continuousSlots) {
+          slot.host.style.background = readerTheme.background;
+          if (slot.mounted) {
+            scheduleContinuousSlotRepaint(slot.index);
+          }
+        }
+      } else {
+        scheduleTranslatedPageRender();
+      }
     },
   };
 }

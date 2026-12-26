@@ -367,9 +367,9 @@ async function attachHybridPane(
               if (nativeSyncSerial === serial) {
                 suppressReaderEcho = false;
               }
-            }, 120);
+            }, 90);
           });
-      }, 32);
+      }, 16);
     };
     const toggleNativeReader = (): boolean => {
       onlyTranslation = !onlyTranslation;
@@ -433,7 +433,10 @@ async function attachHybridPane(
         if (onlyTranslation) {
           return;
         }
-        const currentPage = translationView?.currentPageIndex();
+        const currentPage =
+          typeof position.pageIndex === "number"
+            ? position.pageIndex
+            : translationView?.currentPageIndex();
         if (typeof currentPage !== "number") {
           return;
         }
@@ -476,6 +479,8 @@ async function attachHybridPane(
       previousRollback();
     };
     view.setScrollPosition({
+      pageIndex: initialSnapshot.pageIndex,
+      pageOffsetRatio: initialSnapshot.pageOffsetRatio,
       verticalRatio: initialSnapshot.scrollRatio,
       horizontalRatio: initialSnapshot.horizontalRatio,
     });
@@ -517,11 +522,20 @@ async function attachHybridPane(
       if (!pane) {
         return;
       }
-      pane.view.goToPage(snapshot.pageIndex);
-      pane.view.setScrollPosition({
-        verticalRatio: snapshot.scrollRatio,
-        horizontalRatio: snapshot.horizontalRatio,
-      });
+      if (typeof snapshot.pageOffsetRatio === "number") {
+        pane.view.setScrollPosition({
+          pageIndex: snapshot.pageIndex,
+          pageOffsetRatio: snapshot.pageOffsetRatio,
+          verticalRatio: snapshot.scrollRatio,
+          horizontalRatio: snapshot.horizontalRatio,
+        });
+      } else {
+        pane.view.goToPage(snapshot.pageIndex);
+        pane.view.setScrollPosition({
+          verticalRatio: snapshot.scrollRatio,
+          horizontalRatio: snapshot.horizontalRatio,
+        });
+      }
     });
     const rollbackView = rollback;
     rollback = (): void => {
@@ -722,11 +736,22 @@ async function setNativeReaderPosition(
     return;
   }
   let app = getActivePdfApplication(reader);
-  const currentPage = readerPageNumberToIndex(
-    app?.pdfViewer?.currentPageNumber,
-  );
-  if (currentPage !== pageIndex) {
-    await reader.navigate({ pageIndex });
+  const existingPageEl = app?.pdfViewer?.getPageView?.(pageIndex)?.div as
+    | HTMLElement
+    | null
+    | undefined;
+  const hasContinuousCoord = typeof position.pageOffsetRatio === "number";
+  if (
+    !hasContinuousCoord ||
+    !existingPageEl ||
+    existingPageEl.clientHeight <= 0
+  ) {
+    const currentPage = readerPageNumberToIndex(
+      app?.pdfViewer?.currentPageNumber,
+    );
+    if (currentPage !== pageIndex) {
+      await reader.navigate({ pageIndex });
+    }
   }
 
   const deadline = Date.now() + 1000;
@@ -735,18 +760,36 @@ async function setNativeReaderPosition(
     const container = app?.pdfViewer?.container;
     const pageView = app?.pdfViewer?.getPageView?.(pageIndex);
     const pageElement = pageView?.div as HTMLElement | null | undefined;
-    if (container && pageElement) {
-      const verticalRange = Math.max(
-        0,
-        pageElement.clientHeight - container.clientHeight,
-      );
+    if (container && pageElement && pageElement.clientHeight > 0) {
       const horizontalRange = Math.max(
         0,
         container.scrollWidth - container.clientWidth,
       );
-      container.scrollTop =
-        pageElement.offsetTop +
-        Math.min(1, Math.max(0, position.verticalRatio)) * verticalRange;
+      if (typeof position.pageOffsetRatio === "number") {
+        const nextPageEl = app?.pdfViewer?.getPageView?.(pageIndex + 1)?.div as
+          | HTMLElement
+          | null
+          | undefined;
+        const stride =
+          nextPageEl && nextPageEl.offsetTop > pageElement.offsetTop
+            ? nextPageEl.offsetTop - pageElement.offsetTop
+            : pageElement.clientHeight + 9;
+        const clampedOffset = Math.min(
+          0.999,
+          Math.max(0, position.pageOffsetRatio),
+        );
+        container.scrollTop = Math.round(
+          pageElement.offsetTop + clampedOffset * stride,
+        );
+      } else {
+        const verticalRange = Math.max(
+          0,
+          pageElement.clientHeight - container.clientHeight,
+        );
+        container.scrollTop =
+          pageElement.offsetTop +
+          Math.min(1, Math.max(0, position.verticalRatio)) * verticalRange;
+      }
       container.scrollLeft =
         Math.min(1, Math.max(0, position.horizontalRatio)) * horizontalRange;
       return;
@@ -1004,6 +1047,8 @@ function observeReaderPages(
     if (
       snapshot.pageIndex !== last.pageIndex ||
       snapshot.pageCount !== last.pageCount ||
+      Math.abs((snapshot.pageOffsetRatio ?? 0) - (last.pageOffsetRatio ?? 0)) >=
+        0.002 ||
       Math.abs(snapshot.horizontalRatio - last.horizontalRatio) >= 0.005 ||
       Math.abs(snapshot.scrollRatio - last.scrollRatio) >= 0.005
     ) {
@@ -1043,9 +1088,15 @@ function observeReaderPages(
     }
     eventBus.on("pagechanging", schedulePublish);
     eventBus.on("updateviewarea", schedulePublish);
+    const scrollContainer =
+      view?._iframeWindow?.PDFViewerApplication?.pdfViewer?.container;
+    scrollContainer?.addEventListener("scroll", schedulePublish, {
+      passive: true,
+    });
     subscriptions.push(() => {
       eventBus.off("pagechanging", schedulePublish);
       eventBus.off("updateviewarea", schedulePublish);
+      scrollContainer?.removeEventListener("scroll", schedulePublish);
     });
   }
   const timer = setInterval(schedulePublish, 1000);
@@ -1095,6 +1146,8 @@ function readReaderSnapshot(
     typeof stats?.pagesCount === "number" ? stats.pagesCount : 0;
 
   let scrollRatio = 0;
+  let pageOffsetRatio: number | undefined;
+  let resolvedPageIndex = Math.max(0, pageIndex);
   let horizontalRatio = 0;
   const container = app?.pdfViewer?.container;
   if (container) {
@@ -1103,26 +1156,69 @@ function readReaderSnapshot(
       container.scrollWidth,
       container.clientWidth,
     );
-    const pageView = app?.pdfViewer?.getPageView?.(pageIndex);
-    const pageElement = pageView?.div as HTMLElement | null | undefined;
+    // Find the exact page whose top sits at or immediately above `container.scrollTop`
+    // so coordinates stay 1:1 continuous across page boundaries even before pdf.js
+    // fires `pagechanging` at the 50% viewport midpoint.
+    const maxPages =
+      pageCount > 0 ? pageCount : (app?.pdfViewer?.pagesCount ?? 0);
+    let candidate = resolvedPageIndex;
+    const scrollTop = container.scrollTop;
+    const getDiv = (idx: number): HTMLElement | null => {
+      if (idx < 0 || (maxPages > 0 && idx >= maxPages)) {
+        return null;
+      }
+      const el = app?.pdfViewer?.getPageView?.(idx)?.div as
+        | HTMLElement
+        | null
+        | undefined;
+      return el && el.clientHeight > 0 ? el : null;
+    };
+    let pageElement = getDiv(candidate);
     if (pageElement) {
+      while (candidate > 0 && pageElement.offsetTop > scrollTop + 2) {
+        const prev = getDiv(candidate - 1);
+        if (!prev) {
+          break;
+        }
+        candidate--;
+        pageElement = prev;
+      }
+      while (maxPages === 0 || candidate + 1 < maxPages) {
+        const next = getDiv(candidate + 1);
+        if (!next || next.offsetTop > scrollTop + 2) {
+          break;
+        }
+        candidate++;
+        pageElement = next;
+      }
+      resolvedPageIndex = candidate;
+      const nextEl = getDiv(candidate + 1);
+      const stride =
+        nextEl && nextEl.offsetTop > pageElement.offsetTop
+          ? nextEl.offsetTop - pageElement.offsetTop
+          : pageElement.clientHeight + 9;
+      pageOffsetRatio = Math.min(
+        0.999,
+        Math.max(0, (scrollTop - pageElement.offsetTop) / Math.max(1, stride)),
+      );
       scrollRatio = normalizedPageScrollRatio(
-        container.scrollTop,
+        scrollTop,
         pageElement.offsetTop,
         pageElement.clientHeight,
         container.clientHeight,
       );
     } else {
       scrollRatio = normalizedScrollRatio(
-        container.scrollTop,
+        scrollTop,
         container.scrollHeight,
         container.clientHeight,
       );
     }
   }
   return {
-    pageIndex: Math.max(0, pageIndex),
+    pageIndex: resolvedPageIndex,
     scrollRatio,
+    pageOffsetRatio,
     horizontalRatio,
     pageCount: Math.max(0, pageCount),
   };

@@ -17,6 +17,13 @@ export interface ReaderPageSnapshot {
   pageIndex: number;
   /** Normalized scroll position within the current native Reader document. */
   scrollRatio: number;
+  /**
+   * Continuous page-relative vertical offset in `[0, 1)`:
+   * `(scrollTop - pageTop) / pageStride`.
+   * Aligns both viewports' top edges to the exact same line even across page
+   * boundaries or when a page is shorter than the viewport.
+   */
+  pageOffsetRatio?: number;
   /** Normalized horizontal position when the Reader or translation is zoomed. */
   horizontalRatio: number;
   /** Total pages reported by the native Reader. */
@@ -103,4 +110,34 @@ export function normalizedHorizontalRatio(
   clientWidth: number,
 ): number {
   return normalizedScrollRatio(scrollLeft, scrollWidth, clientWidth);
+}
+
+/**
+ * Maps a continuous scroll offset into a `(pageIndex, pageOffsetRatio)` pair
+ * where `pageOffsetRatio` is the fraction `[0, 1)` of the page's vertical
+ * stride (`nextPageTop - pageTop`) scrolled past the top of `pageIndex`.
+ */
+export function computeContinuousPageCoordinate(
+  scrollTop: number,
+  pageTops: readonly number[],
+  lastPageStride: number,
+): { pageIndex: number; pageOffsetRatio: number } {
+  if (!pageTops.length || !Number.isFinite(scrollTop)) {
+    return { pageIndex: 0, pageOffsetRatio: 0 };
+  }
+  let idx = 0;
+  for (let i = 0; i < pageTops.length; i++) {
+    if (pageTops[i] <= scrollTop + 1) {
+      idx = i;
+    } else {
+      break;
+    }
+  }
+  const top = pageTops[idx];
+  const stride =
+    idx + 1 < pageTops.length
+      ? Math.max(1, pageTops[idx + 1] - top)
+      : Math.max(1, lastPageStride);
+  const ratio = Math.min(0.999, Math.max(0, (scrollTop - top) / stride));
+  return { pageIndex: idx, pageOffsetRatio: ratio };
 }
