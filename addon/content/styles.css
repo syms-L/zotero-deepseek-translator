@@ -117,11 +117,13 @@ html.dsat-reader-theme-root[data-color-scheme="dark"] {
   line-height: 1;
   vertical-align: baseline;
   margin: 0 0.12em;
+  text-indent: 0;
 }
 
 .dsat-ws-rich-block .dsat-ws-katex .katex {
   font-size: 1.02em;
   line-height: 1;
+  text-indent: 0;
 }
 
 .dsat-pref-details {
