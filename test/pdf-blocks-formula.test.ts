@@ -352,4 +352,32 @@ describe("inline formula interruptions", function () {
     assert.isAtLeast(stripes[0].width, 330);
     assert.isAtLeast(stripes[1].width, 330);
   });
+
+  it("filters IEEE running page-number headers and publisher download footers", function () {
+    const makeLine = (top: number, text: string, fontSize = 7) => ({
+      top,
+      bottom: top + fontSize,
+      x0: 42,
+      x1: 540,
+      fontSize,
+      text,
+      mathFont: false,
+      fontName: "meta",
+      mixedSizes: false,
+      inlineFormulas: [],
+    });
+    const lines = [
+      makeLine(32, "2738 IEEE TRANSACTIONS ON ROBOTICS, VOL. 40, 2024"),
+      makeLine(120, "Normal body paragraph in the middle of the page.", 10),
+      makeLine(200, "Another body paragraph line.", 10),
+      makeLine(
+        764,
+        "Authorized licensed use limited to: SUN YAT-SEN UNIVERSITY. Downloaded on April 02,2026 at 15:39:33 UTC from IEEE Xplore. Restrictions apply.",
+      ),
+    ];
+    const kept = filterRunningHeaders(lines, 792);
+    assert.lengthOf(kept, 2);
+    assert.isTrue(kept.every((line) => !line.text.includes("IEEE Xplore")));
+    assert.isTrue(kept.every((line) => !line.text.startsWith("2738 ")));
+  });
 });

@@ -31,7 +31,7 @@
  * table's dominant font, excludes similar colon-aligned caption rows, and joins
  * tall formula-cell fragments into the same protected table.
  */
-export const SEGMENTER_VERSION = 21;
+export const SEGMENTER_VERSION = 22;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article

@@ -355,7 +355,7 @@ export async function extractPageLayout(
 ): Promise<PageLayout> {
   const handle = await getPageHandle(attachmentID, pageIndex);
   let images: BlockRect[] = [];
-  let figures: BlockRect[] = [];
+  let figures: FigureRegionMeta[] = [];
   let zebraGroups: ZebraGroup[] = [];
   let hRules: BlockRect[] = [];
   try {
@@ -414,6 +414,12 @@ export async function extractPageLayout(
   };
 }
 
+interface FigureRegionMeta {
+  rect: BlockRect;
+  paths: number;
+  images: number;
+}
+
 function buildLines(
   items: Array<{
     str: string;
@@ -428,7 +434,7 @@ function buildLines(
   },
   pageWidth: number,
   pageHeight: number,
-  figures: BlockRect[],
+  figures: FigureRegionMeta[],
   images: BlockRect[] = [],
   zebraGroups: ZebraGroup[] = [],
   hRules: BlockRect[] = [],
@@ -479,12 +485,16 @@ function buildLines(
   const { chars: protectedCaptionChars, boxes: protectedCaptionBoxes } =
     findProtectedCaptionRegions(rawChars.map((entry) => entry.char));
 
-  // Reject vector-only "figure" regions that actually enclose multi-line body
-  // prose (e.g. shaded abstract boxes, framed callouts, underlined hyperlink
-  // paragraphs, or cover page borders). Real diagrams contain short labels, not
-  // paragraphs of running sentences.
+  // Reject sparse vector-only "figure" regions (paths < 24) that actually
+  // enclose multi-line body prose (e.g. shaded abstract boxes, framed callouts
+  // like BOX 1, or underlined hyperlink paragraphs). Dense multi-panel vector
+  // scientific plots (paths >= 24, or containing raster images) always stay
+  // protected even when they include multi-line schematic callout text.
   const activeFigures = figures
-    .filter((rect) => {
+    .filter(({ rect, paths, images: clusterImages }) => {
+      if (clusterImages > 0 || paths >= 24) {
+        return true;
+      }
       const rectArea = Math.max(1, rect.width * rect.height);
       const imageCoverage = images.reduce((sum, img) => {
         const hit = intersectRects(rect, img);
@@ -537,13 +547,13 @@ function buildLines(
             rect.x + rect.width
           ).toFixed(0)} y ${rect.y.toFixed(0)}-${(rect.y + rect.height).toFixed(
             0,
-          )} (${proseRows} prose rows, ${proseChars} chars)`,
+          )} (${proseRows} prose rows, ${proseChars} chars, ${paths} paths)`,
         );
         return false;
       }
       return true;
     })
-    .map((rect) => trimFigureAroundCaptions(rect, protectedCaptionBoxes));
+    .map(({ rect }) => trimFigureAroundCaptions(rect, protectedCaptionBoxes));
 
   const chars: TextChar[] = [];
   let figureChars = 0;
@@ -975,13 +985,14 @@ export function filterRunningHeaders(
       continue;
     }
     if (
-      text.length <= 160 &&
+      text.length <= 180 &&
       line.fontSize <= 10.5 &&
       (/(?:^\d{1,4}\s*[|·•—–-]|\s*[|·•—–-]\s*\d{1,4}$|\|\s+.*\s\d{1,4}$)/.test(
         text,
       ) ||
+        (inTopMargin && /^\d{1,5}\s+[A-Z][A-Z0-9\s.,:&/-]{8,}$/.test(text)) ||
         (inBottomMargin &&
-          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier)/i.test(
+          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications)/i.test(
             text,
           )) ||
         (inTopMargin &&
@@ -2692,11 +2703,19 @@ export function assignColumn(
  * size of the sentence it starts, which split the paragraph and drew its
  * translation at the wrong scale.
  */
-function dominantFontSize(items: Array<{ fontSize: number }>): number {
+function dominantFontSize(
+  items: Array<{ fontSize: number; str?: string; text?: string }>,
+): number {
   const counts = new Map<number, number>();
   for (const item of items) {
     const size = Math.round(item.fontSize * 10) / 10;
-    counts.set(size, (counts.get(size) ?? 0) + 1);
+    // Weight by character length when available so a 1-character drop cap
+    // ("I" at 29pt) never ties with a 55-character body run (10pt) on the same
+    // row and inflates the entire paragraph's font size.
+    const raw = item.str ?? item.text;
+    const weight =
+      typeof raw === "string" ? Math.max(1, raw.replace(/\s+/g, "").length) : 1;
+    counts.set(size, (counts.get(size) ?? 0) + weight);
   }
   let best = items[0]?.fontSize ?? 10;
   let bestCount = -1;
@@ -2827,6 +2846,7 @@ function groupBlocks(
     prose,
     figures,
     initialZones,
+    corridors,
     pageWidth,
   );
   const nonCaptionProse = prose.filter(
@@ -3395,12 +3415,29 @@ function collectCaptionBlocks(
   lines: Line[],
   figures: BlockRect[],
   columnZones: ColumnZone[],
+  corridors: Corridor[],
   pageWidth: number,
 ): { blocks: PageBlock[]; lines: Set<Line> } {
   const ordered = [...lines].sort((a, b) => {
     const topDiff = a.top - b.top;
     return Math.abs(topDiff) <= 0.75 ? a.x0 - b.x0 : topDiff;
   });
+  const primaryCorridor =
+    corridors.length > 0
+      ? [...corridors].sort((a, b) => b.rows - a.rows)[0]
+      : null;
+  const sideOfPrimary = (line: Line): number => {
+    if (!primaryCorridor) {
+      return -1;
+    }
+    if (line.x1 <= primaryCorridor.hi + 4) {
+      return 0;
+    }
+    if (line.x0 >= primaryCorridor.lo - 4) {
+      return 1;
+    }
+    return -1;
+  };
   const claimed = new Set<Line>();
   const blocks: PageBlock[] = [];
   for (const start of ordered) {
@@ -3412,7 +3449,10 @@ function collectCaptionBlocks(
       continue;
     }
 
-    const startColumn = assignColumn(start, columnZones, pageWidth);
+    const zoneColumn = assignColumn(start, columnZones, pageWidth);
+    const inferredColumn =
+      zoneColumn !== -1 ? zoneColumn : sideOfPrimary(start);
+    const startWidth = start.x1 - start.x0;
     const activeZones = columnZones.filter(
       (zone) => start.bottom >= zone.zoneTop && start.top <= zone.zoneBottom,
     );
@@ -3420,7 +3460,7 @@ function collectCaptionBlocks(
       const below = start.top - (figure.y + figure.height);
       const above = figure.y - start.bottom;
       const verticallyNear =
-        (below >= -2 && below <= 40) || (above >= -2 && above <= 40);
+        (below >= -12 && below <= 55) || (above >= -12 && above <= 45);
       const horizontallyNear =
         start.x0 <= figure.x + figure.width + 8 && start.x1 >= figure.x - 8;
       if (!verticallyNear || !horizontallyNear) {
@@ -3435,7 +3475,26 @@ function collectCaptionBlocks(
         )
       );
     });
-    const isFullWidthCaption = startColumn === -1 || nearWideFigure;
+    // Two side-by-side single-column figures (e.g. Fig. 5 left, Fig. 6 right)
+    // often merge into one wide figure bbox. Keep each caption confined to its
+    // own column when `start` itself sits cleanly inside one column (does not
+    // cross the gutter and is narrower than half the page) unless the opposite
+    // column at the exact same baseline continues the same sentence.
+    const sameRowOppositeContinuation =
+      inferredColumn !== -1 &&
+      ordered.some(
+        (other) =>
+          other !== start &&
+          !claimed.has(other) &&
+          Math.abs(other.top - start.top) <= start.fontSize * 0.5 &&
+          Math.abs(other.fontSize - start.fontSize) <= 1.2 &&
+          !FIGURE_CAPTION_START.test(other.text.trim()) &&
+          sideOfPrimary(other) !== inferredColumn,
+      );
+    const isFullWidthCaption =
+      inferredColumn === -1 ||
+      (nearWideFigure &&
+        (startWidth >= pageWidth * 0.55 || sameRowOppositeContinuation));
 
     const members: Line[] = [];
     let bottom = start.bottom;
@@ -3447,12 +3506,19 @@ function collectCaptionBlocks(
       ) {
         continue;
       }
+      // Never swallow a second distinct caption (e.g. Fig. 5 beside Fig. 6).
+      if (line !== start && FIGURE_CAPTION_START.test(line.text.trim())) {
+        continue;
+      }
       if (line.top - bottom > start.fontSize * 1.1) {
         continue;
       }
       if (!isFullWidthCaption) {
-        const lineColumn = assignColumn(line, columnZones, pageWidth);
-        if (lineColumn !== startColumn) {
+        const lineColumn =
+          assignColumn(line, columnZones, pageWidth) !== -1
+            ? assignColumn(line, columnZones, pageWidth)
+            : sideOfPrimary(line);
+        if (lineColumn !== inferredColumn) {
           continue;
         }
       }
@@ -3466,9 +3532,9 @@ function collectCaptionBlocks(
       kind: "paragraph",
       text: joinLines(members),
       rect: rectOf(members),
-      fontSize: Math.max(...members.map((line) => line.fontSize)),
+      fontSize: dominantFontSize(members),
       indent: 0,
-      column: isFullWidthCaption ? -1 : startColumn,
+      column: isFullWidthCaption ? -1 : inferredColumn,
       fullWidth: isFullWidthCaption,
     });
     for (const line of members) {
@@ -3979,10 +4045,14 @@ function insideRect(x: number, y: number, rect: BlockRect): boolean {
  * stray rule near a figure cannot inflate a cluster into qualifying.
  */
 function mergeFigureRegions(
-  rects: BlockRect[],
+  regions: FigureRegionMeta[],
   pageArea = Number.POSITIVE_INFINITY,
-): BlockRect[] {
-  const out = rects.map((rect) => ({ ...rect }));
+): FigureRegionMeta[] {
+  const out = regions.map((r) => ({
+    rect: { ...r.rect },
+    paths: r.paths,
+    images: r.images,
+  }));
   /**
    * Repeats until stable: absorbing a region widens its host, which can pull in
    * a region that was checked (and skipped) before the host grew.
@@ -3992,8 +4062,8 @@ function mergeFigureRegions(
     merged = false;
     for (let i = 0; i < out.length && !merged; i++) {
       for (let j = out.length - 1; j > i; j--) {
-        const a = out[i];
-        const b = out[j];
+        const a = out[i].rect;
+        const b = out[j].rect;
         const overlapY =
           Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
         const overlapX =
@@ -4015,7 +4085,11 @@ function mergeFigureRegions(
         if (mergedArea >= pageArea * 0.65) {
           continue;
         }
-        out[i] = { x, y, width: x1 - x, height: y1 - y };
+        out[i] = {
+          rect: { x, y, width: x1 - x, height: y1 - y },
+          paths: out[i].paths + out[j].paths,
+          images: out[i].images + out[j].images,
+        };
         out.splice(j, 1);
         merged = true;
         break;
@@ -4132,7 +4206,7 @@ async function collectFigureGeometry(handle: {
   width: number;
 }): Promise<{
   images: BlockRect[];
-  figures: BlockRect[];
+  figures: FigureRegionMeta[];
   zebraGroups: ZebraGroup[];
   hRules: BlockRect[];
 }> {
@@ -4459,7 +4533,11 @@ async function collectFigureGeometry(handle: {
           cluster.rect.width >= FIGURE_MIN_SIZE &&
           cluster.rect.height >= FIGURE_MIN_SIZE,
       )
-      .map((cluster) => cluster.rect),
+      .map((cluster) => ({
+        rect: cluster.rect,
+        paths: cluster.paths,
+        images: cluster.images,
+      })),
     pageArea,
   );
   if (figures.length) {
@@ -4467,10 +4545,10 @@ async function collectFigureGeometry(handle: {
       MODULE,
       `figure regions: ${figures
         .map(
-          (rect) =>
+          ({ rect, paths }) =>
             `x ${rect.x.toFixed(0)}-${(rect.x + rect.width).toFixed(0)} y ${rect.y.toFixed(
               0,
-            )}-${(rect.y + rect.height).toFixed(0)}`,
+            )}-${(rect.y + rect.height).toFixed(0)} (${paths}p)`,
         )
         .join(", ")}`,
     );
