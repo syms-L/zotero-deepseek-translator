@@ -41,14 +41,13 @@ export function resolveReadableInkColor(foreground: string): string {
 }
 
 /**
- * Never shrink below this share of the original type size. Kept low because
- * leaving a block unreadably small is worse than losing layout fidelity, and
- * overflow pushes the following text out of place.
+ * Never shrink body prose below 85% of its source type size so adjacent
+ * paragraphs on the same page always share a harmonious, readable font size.
  */
-const MIN_FONT_SCALE = 0.52;
-/** Leading bounds used when stretching a translation to fill its box. */
-const MIN_LEADING = 1.06;
-const MAX_LEADING = 2.1;
+const MIN_FONT_SCALE = 0.85;
+/** Leading bounds kept in a narrow, cohesive CJK range (matching rich HTML). */
+const MIN_LEADING = 1.34;
+const MAX_LEADING = 1.58;
 /** Padding around an erased region, tight enough to avoid nibbling box borders. */
 const ERASE_PADDING = 1.0;
 

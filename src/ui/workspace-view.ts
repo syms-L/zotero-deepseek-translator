@@ -3730,8 +3730,8 @@ function fitRichBlock(
   let fontSize = baseFont;
   const minFontRatio =
     availableHeight !== undefined && targetHeight <= baseFont * 1.8
-      ? 0.6
-      : 0.66;
+      ? 0.72
+      : 0.86;
   for (let attempt = 0; attempt < 12; attempt++) {
     if (measuredHeight <= fitHeight * fitTolerance) {
       break;
