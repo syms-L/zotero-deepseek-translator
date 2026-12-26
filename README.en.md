@@ -114,6 +114,12 @@ Academic PDF layouts vary widely across journals and disciplines. We warmly welc
 - **Reporting layout or translation bugs**: Please include the journal name, screenshots of the affected page (plus a DOI or open-access PDF link if available), and your plugin version so we can reproduce and fix it quickly.
 - **Feature requests & Pull Requests**: Ideas, suggestions, and PRs are always welcome.
 
+### Acknowledgments
+
+Special thanks to the following community members for their thorough issue reports and reproducible test cases that significantly improved the stability and reliability of this plugin:
+
+- **[@Miraitowa-Z003](https://github.com/Miraitowa-Z003)**: Submitted 11 detailed, high-quality issues ([#8](https://github.com/syms-L/zotero-deepseek-translator/issues/8)–[#18](https://github.com/syms-L/zotero-deepseek-translator/issues/18)) complete with minimal reproductions and fix suggestions covering queue cancellation cleanup, global concurrency control, cache write serialization, provider compatibility, preference switches, and CI testing (all resolved in `v1.0.21`).
+
 ---
 
 ## License

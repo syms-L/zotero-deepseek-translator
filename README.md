@@ -114,6 +114,12 @@ npm test
 - **反馈排版或翻译问题**：建议附上论文期刊名称、问题页面截图（如方便可提供 DOI 或公开 PDF 链接）以及插件版本号，能帮助我们更快复现和修复。
 - **功能建议与 Pull Request**：欢迎提出新功能想法，或直接提交 PR 一起改进。
 
+### 致谢（Acknowledgments）
+
+特别感谢以下社区成员提交高质量的 Issue 反馈与复现案例，帮助本项目显著提升了稳定性与可靠性：
+
+- **[@Miraitowa-Z003](https://github.com/Miraitowa-Z003)**：深度排查并提交了 [#8](https://github.com/syms-L/zotero-deepseek-translator/issues/8)–[#18](https://github.com/syms-L/zotero-deepseek-translator/issues/18) 共 11 项附带最小复现与修复建议的高质量 Issue，涵盖了任务队列取消清理、全局并发控制、缓存写盘并发安全、多引擎兼容性、偏好设置开关及 CI 测试等核心改进（均已在 `v1.0.21` 中修复）。
+
 ---
 
 ## 开源许可证（License）
