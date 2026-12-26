@@ -5,8 +5,8 @@
 
 version: 2
 updates:
-  - package-ecosystem: "npm" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "npm"
+    directory: "/"
     schedule:
       interval: "weekly"
     groups:
@@ -14,3 +14,17 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # @zotero-plugin/eslint-config pins ESLint 9.x
+      - dependency-name: "eslint"
+        update-types: ["version-update:semver-major"]
+      # Keep TypeScript 5.x, Node 24 types, and Mocha 11.x aligned with Zotero plugin tooling
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "mocha"
+        update-types: ["version-update:semver-major"]
+      # pdfjs-dist 5.x requires Map.prototype.getOrInsertComputed (unavailable in Firefox 140 ESR)
+      - dependency-name: "pdfjs-components"
+        update-types: ["version-update:semver-major"]
