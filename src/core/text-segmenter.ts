@@ -31,7 +31,7 @@
  * table's dominant font, excludes similar colon-aligned caption rows, and joins
  * tall formula-cell fragments into the same protected table.
  */
-export const SEGMENTER_VERSION = 22;
+export const SEGMENTER_VERSION = 23;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -345,6 +345,13 @@ export function looksLikeOptimizationEquation(text: string): boolean {
 export function looksLikeSymbolOnlyEquation(text: string): boolean {
   const trimmed = text.trim();
   if (!hasMathSymbol(trimmed)) {
+    return false;
+  }
+  // A line with 4+ regular multi-letter English words (e.g. a comma-separated
+  // list of disease/cancer types with sample counts "(HNSC, n=506), Kidney
+  // Chromophobe (KICH, n=66)") is prose, never a symbol-only equation.
+  const longWords = (trimmed.match(/\b[A-Za-z]{4,}\b/g) ?? []).length;
+  if (longWords >= 4) {
     return false;
   }
   const proseConnectors =

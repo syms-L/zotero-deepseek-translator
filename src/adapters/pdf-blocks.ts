@@ -280,7 +280,7 @@ export function normalizeSpacedLabel(text: string): string {
  */
 const GUTTER_Y_MARGIN = 15;
 /** The whole run after a gap that is just an equation number, e.g. "(2)". */
-const EQUATION_NUMBER_RUN = /^\(\d{1,3}[a-z]?\)$/;
+const EQUATION_NUMBER_RUN = /^\((?:[A-Za-z]\.?)?\d{1,3}(?:\.\d{1,3})?[a-z]?\)$/;
 
 /**
  * A line set this much below its column's body size is a subscript or a
@@ -695,6 +695,59 @@ function buildLines(
       Math.min(...a.map((char) => char.top)) -
       Math.min(...b.map((char) => char.top)),
   );
+  // Attach detached pure-digit/chemical subscript rows (e.g. "2 3 2 3 2 3" from
+  // C₂F₃, C₂Cl₃, C₂Br₃ at 7.5pt below 9pt prose) to their enclosing prose row
+  // so they stay inside the sentence instead of spawning floating formula blocks.
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const subRow = rows[i];
+    if (!subRow.length) {
+      continue;
+    }
+    const subCompact = subRow
+      .map((c) => c.str)
+      .join("")
+      .replace(/\s+/gu, "");
+    if (!subCompact || !/^[0-9+\-\u2212]+$/.test(subCompact)) {
+      continue;
+    }
+    const subFont = dominantFontSize(subRow);
+    const subLeft = Math.min(...subRow.map((c) => c.x));
+    const subRight = Math.max(...subRow.map((c) => c.x1));
+    const subBaseline = subRow[0].baseline;
+    let parentIdx = -1;
+    let bestGap = Number.POSITIVE_INFINITY;
+    for (let j = 0; j < rows.length; j++) {
+      if (j === i) {
+        continue;
+      }
+      const cand = rows[j];
+      if (!cand.length) {
+        continue;
+      }
+      const candFont = dominantFontSize(cand);
+      if (subFont > candFont * 0.88) {
+        continue;
+      }
+      const gap = Math.abs(subBaseline - cand[0].baseline);
+      if (gap > candFont * 0.72) {
+        continue;
+      }
+      const candLeft = Math.min(...cand.map((c) => c.x));
+      const candRight = Math.max(...cand.map((c) => c.x1));
+      if (
+        subLeft >= candLeft - 2 &&
+        subRight <= candRight + 2 &&
+        gap < bestGap
+      ) {
+        bestGap = gap;
+        parentIdx = j;
+      }
+    }
+    if (parentIdx >= 0) {
+      rows[parentIdx].push(...subRow);
+      rows.splice(i, 1);
+    }
+  }
 
   /**
    * 2. Find the page's gutters, then split every row at the one it crosses.
@@ -726,7 +779,13 @@ function buildLines(
     allGutters,
     activeFigures,
   );
-  const gridTables = detectTables(rows, allGutters, activeFigures, hRules);
+  const gridTables = detectTables(
+    rows,
+    allGutters,
+    activeFigures,
+    hRules,
+    pageWidth,
+  );
   const tables = mergeTableContinuations(
     dedupeTableCandidates([...gridTables, ...zebraTables]),
     rows,
@@ -999,9 +1058,12 @@ export function filterRunningHeaders(
       (/(?:^\d{1,4}\s*[|·•—–-]|\s*[|·•—–-]\s*\d{1,4}$|\|\s+.*\s\d{1,4}$)/.test(
         text,
       ) ||
-        (inTopMargin && /^\d{1,5}\s+[A-Z][A-Z0-9\s.,:&/-]{8,}$/.test(text)) ||
+        (inTopMargin &&
+          /(?:^\d{1,5}\s+[A-Z][A-Z0-9\s.,:&/-]{8,}$|(?:bioRxiv|medRxiv|chemRxiv|Research Square)\s+preprint\b|\bpreprint\s+doi\s*:)/i.test(
+            text,
+          )) ||
         (inBottomMargin &&
-          /(?:©|\bcopyright\b|\bdoi\s*:|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications|^vol[.:]*\(\d+\)$)/i.test(
+          /(?:©|\bcopyright\b|\bdoi\s*:|https?:\/\/doi\.org\/|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications|^vol[.:]*\(\d+\)$)/i.test(
             text,
           )) ||
         (inTopMargin &&
@@ -1476,6 +1538,7 @@ function detectTables(
   corridors: Corridor[],
   figures: BlockRect[],
   hRules: BlockRect[] = [],
+  pageWidth = 0,
 ): TableCandidate[] {
   if (corridors.length < 2) {
     return [];
@@ -1493,10 +1556,56 @@ function detectTables(
   }
 
   const tables: TableCandidate[] = [];
-  for (const band of bands) {
-    if (band.length < 2) {
+  for (const rawBand of bands) {
+    if (rawBand.length < 2) {
       continue;
     }
+    // If a single-column table shares a vertical band with the page's center
+    // two-column gutter, all of the table's own internal gutters sit strictly
+    // on one side of that center gutter while the center gutter extends beyond
+    // the table. Peel the page gutter out and clip rows to the table's column
+    // so the table never swallows the opposite column's prose.
+    let band = rawBand;
+    let columnClip: { minX: number; maxX: number } | null = null;
+    if (pageWidth > 0 && rawBand.length >= 3) {
+      const centerCandidates = rawBand.filter((g) => {
+        const mid = (g.lo + g.hi) / 2;
+        return mid >= pageWidth * 0.42 && mid <= pageWidth * 0.58;
+      });
+      for (const centerGutter of centerCandidates) {
+        const others = rawBand.filter((g) => g !== centerGutter);
+        const allLeft = others.every((g) => g.hi <= centerGutter.lo + 2);
+        const allRight = others.every((g) => g.lo >= centerGutter.hi - 2);
+        if (!allLeft && !allRight) {
+          continue;
+        }
+        const othersTop = Math.min(...others.map((g) => g.top));
+        const othersBottom = Math.max(...others.map((g) => g.bottom));
+        const centerSpan = centerGutter.bottom - centerGutter.top;
+        const othersSpan = othersBottom - othersTop;
+        if (
+          centerSpan > othersSpan + 40 ||
+          centerGutter.top < othersTop - 25 ||
+          centerGutter.bottom > othersBottom + 25
+        ) {
+          band = others;
+          columnClip = allLeft
+            ? { minX: 0, maxX: centerGutter.hi }
+            : { minX: centerGutter.lo, maxX: pageWidth };
+          break;
+        }
+      }
+    }
+    const candidateRows = columnClip
+      ? rows
+          .map((row) =>
+            row.filter(
+              (char) =>
+                char.x1 >= columnClip!.minX && char.x <= columnClip!.maxX,
+            ),
+          )
+          .filter((row) => row.length > 0)
+      : rows;
     // Inside the margin a corridor keeps for its own band sits the rows that
     // actually carried the gutters - the table, without its caption.
     const topLimit =
@@ -1504,9 +1613,9 @@ function detectTables(
     const bottomLimit =
       Math.max(...band.map((item) => item.bottom)) - GUTTER_Y_MARGIN;
     // A 3-column table has 2 gutters (< MIN_TABLE_GUTTERS=3). Admit it when
-    // supported by horizontal table rules or compact tabular rows so 3-column
-    // tables (e.g. Wiley Table 1, IEEE/booktabs tables) are not shattered.
-    if (band.length < MIN_TABLE_GUTTERS) {
+    // supported by horizontal table rules, or when isolated to a single column
+    // of a two-column page (peeled away from the page center gutter).
+    if (band.length < MIN_TABLE_GUTTERS && !columnClip) {
       const bandRules = hRules.filter(
         (rule) =>
           rule.y >= topLimit - 24 &&
@@ -1518,7 +1627,7 @@ function detectTables(
       }
     }
     const gridRows: TextChar[][] = [];
-    for (const row of rows) {
+    for (const row of candidateRows) {
       const rowTop = Math.min(...row.map((char) => char.top));
       if (rowTop < topLimit || rowTop > bottomLimit) {
         continue;
@@ -1638,7 +1747,7 @@ function detectTables(
       const clusterTopLimit =
         clusterTop - Math.max(TABLE_ROW_TOLERANCE, tableFontSize * 4);
       const clusterBottomLimit = clusterBottom + TABLE_ROW_TOLERANCE;
-      const tableRows = rows.filter((row) => {
+      const tableRows = candidateRows.filter((row) => {
         const top = Math.min(...row.map((char) => char.top));
         if (top < clusterTopLimit || top > clusterBottomLimit) {
           return false;
@@ -1894,6 +2003,11 @@ function detectGutters(rows: TextChar[][], pageWidth: number): Corridor[] {
       const lo = Math.max(...group.map((gap) => gap.lo));
       const hi = Math.min(...group.map((gap) => gap.hi));
       if (hi <= lo) {
+        return null;
+      }
+      // A tiny 3-4 row cluster whose intersected gap is narrower than 8.5pt is
+      // almost always an accidental justified-text space river, not a gutter.
+      if (group.length <= 4 && hi - lo < 8.5) {
         return null;
       }
       const top = Math.min(...group.map((gap) => rows[gap.row][0].top));
@@ -2763,6 +2877,29 @@ function isFragmentLine(line: Line, bodyFontSize: number): boolean {
   // above tall display equations) are never prose paragraphs.
   if (!/[\p{L}\p{N}]/u.test(compact)) {
     return true;
+  }
+  // Detached Unicode math-decoration scraps (e.g. norm bars "⃦⃦⃦ ⃦⃦⃦ 2 ⃦⃦⃦ ⃦⃦⃦"
+  // or tall presentation delimiters with a lone exponent digit).
+  if (!/\p{L}/u.test(compact) && (compact.match(/\p{N}/gu) ?? []).length <= 2) {
+    let mathDecorCount = 0;
+    for (const ch of compact) {
+      const cp = ch.codePointAt(0) ?? 0;
+      if (
+        cp === 0x20e6 ||
+        cp === 0x2016 ||
+        cp === 0x2211 ||
+        cp === 0x222b ||
+        cp === 0x221a ||
+        cp === 0x27e8 ||
+        cp === 0x27e9 ||
+        (cp >= 0xfe00 && cp <= 0xfe19)
+      ) {
+        mathDecorCount++;
+      }
+    }
+    if (mathDecorCount >= 2) {
+      return true;
+    }
   }
   if (line.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE) {
     // Only discard short sub/superscript or symbol scraps — never drop real
