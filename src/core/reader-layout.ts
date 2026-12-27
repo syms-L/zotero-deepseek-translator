@@ -35,13 +35,7 @@ export function parseReaderLayoutMode(value: unknown): ReaderLayoutMode {
 }
 
 export function getReaderLayoutMode(): ReaderLayoutMode {
-  try {
-    return parseReaderLayoutMode(
-      Zotero.Prefs.get(`${config.prefsPrefix}.ui.readerMode`, true),
-    );
-  } catch {
-    return "hybrid";
-  }
+  return "hybrid";
 }
 
 export function clampReaderSplit(value: unknown): number {

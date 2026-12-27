@@ -18,28 +18,32 @@
   <html:link rel="localization" href="__addonRef__-preferences.ftl" />
 </linkset>
 <html:style>
-  .dsat-pref-group { margin-bottom: 14px; padding: 12px 14px; border: 1px solid
+  .dsat-pref-group { margin-bottom: 12px; padding: 11px 14px; border: 1px solid
   var(--fill-quinary, rgba(128, 128, 128, 0.24)); border-radius: 8px;
   background: var(--material-sidepane, rgba(128, 128, 128, 0.03)); }
-  .dsat-pref-group h2 { margin: 0 0 10px 0; font-size: 1.05em; font-weight: 600;
-  } .dsat-pref-row { display: flex; align-items: center; gap: 8px; margin: 6px
-  0; flex-wrap: wrap; } .dsat-pref-label { min-width: 118px; white-space:
-  nowrap; flex: 0 0 118px; font-weight: 500; } .dsat-pref-label-wide {
-  min-width: 148px; white-space: nowrap; flex: 0 0 148px; } .dsat-pref-input {
-  width: 280px; max-width: 100%; padding: 4px 8px; } .dsat-pref-input-short {
-  width: 180px; padding: 4px 8px; } .dsat-pref-number { width: 72px; padding:
-  4px 6px; } .dsat-pref-desc { margin: 2px 0 8px 0; opacity: 0.78; font-size:
-  0.92em; line-height: 1.45; } .dsat-pref-grid-2 { display: grid;
-  grid-template-columns: repeat(2, minmax(180px, 1fr)); gap: 6px 16px; margin:
-  4px 0 10px 0; } .dsat-pref-actions { display: flex; align-items: center; gap:
-  8px; flex-wrap: wrap; margin: 6px 0; } .dsat-pref-help { display: inline-flex;
-  align-items: center; justify-content: center; width: 18px; height: 18px;
-  border-radius: 50%; border: 1px solid var(--fill-quinary, rgba(128, 128, 128,
-  0.45)); font-size: 11px; font-weight: 600; cursor: help; user-select: none;
-  opacity: 0.8; } .dsat-pref-details { margin-top: 8px; padding: 8px 10px;
-  border: 1px solid var(--fill-quinary, rgba(128, 128, 128, 0.22));
-  border-radius: 6px; } .dsat-pref-details > summary { cursor: pointer;
-  font-weight: 600; user-select: none; padding: 2px 0; } .dsat-pref-footer {
+  .dsat-pref-group h2 { margin: 0 0 8px 0; font-size: 1.04em; font-weight: 600;
+  } .dsat-pref-row { display: flex; align-items: center; gap: 6px; margin: 5px
+  0; flex-wrap: wrap; } .dsat-pref-row-inline { display: flex; align-items:
+  center; gap: 6px; margin: 5px 0; flex-wrap: nowrap; } .dsat-pref-label {
+  min-width: 96px; white-space: nowrap; flex: 0 0 96px; font-weight: 500; }
+  .dsat-pref-label-auto { white-space: nowrap; flex: 0 0 auto; font-weight: 500;
+  margin-left: 10px; } .dsat-pref-label-wide { min-width: 148px; white-space:
+  nowrap; flex: 0 0 148px; } .dsat-pref-input { width: 280px; max-width: 100%;
+  padding: 4px 8px; } .dsat-pref-input-short { width: 180px; padding: 4px 8px; }
+  .dsat-pref-number { width: 68px; padding: 4px 6px; } .dsat-pref-status {
+  margin: 2px 0 4px 0; opacity: 0.82; font-size: 0.9em; line-height: 1.4; }
+  .dsat-pref-grid-2 { display: grid; grid-template-columns: repeat(2,
+  minmax(160px, 1fr)); gap: 5px 14px; margin: 4px 0 8px 0; } .dsat-pref-actions
+  { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 6px
+  0; } .dsat-pref-help { display: inline-flex; align-items: center;
+  justify-content: center; width: 16px; height: 16px; border-radius: 50%;
+  border: 1px solid var(--fill-quinary, rgba(128, 128, 128, 0.45)); font-size:
+  11px; font-weight: 600; cursor: help; user-select: none; opacity: 0.78;
+  flex-shrink: 0; } .dsat-pref-help:hover { opacity: 1; } .dsat-pref-details {
+  margin-top: 8px; padding: 7px 10px; border: 1px solid var(--fill-quinary,
+  rgba(128, 128, 128, 0.22)); border-radius: 6px; } .dsat-pref-details > summary
+  { cursor: pointer; font-weight: 600; user-select: none; padding: 2px 0;
+  display: flex; align-items: center; gap: 6px; } .dsat-pref-footer {
   margin-top: 4px; opacity: 0.65; font-size: 0.88em; }
 </html:style>
 
@@ -48,108 +52,32 @@
   onload="Zotero.__addonInstance__.hooks.onPrefsEvent('load', { window })"
 >
   <label><html:h2 data-l10n-id="pref-general-header"></html:h2></label>
-  <checkbox
-    id="zotero-prefpane-__addonRef__-enable"
-    preference="enable"
-    data-l10n-id="pref-enable"
-  />
-  <description
-    class="pref-description dsat-pref-desc"
-    data-l10n-id="pref-enable-desc"
-  ></description>
   <hbox align="center" class="dsat-pref-row">
-    <html:label
-      class="dsat-pref-label"
-      data-l10n-id="pref-reader-layout"
-    ></html:label>
-    <menulist
-      id="zotero-prefpane-__addonRef__-reader-layout"
-      preference="ui.readerMode"
-      native="true"
-      style="min-width: 22em"
-      data-search-strings-raw="阅读布局,原生阅读器,混合模式,双栏,PDF reader,layout,native"
+    <checkbox
+      id="zotero-prefpane-__addonRef__-enable"
+      preference="enable"
+      data-l10n-id="pref-enable"
+    />
+    <html:span
+      id="zotero-prefpane-__addonRef__-enablehelp"
+      class="dsat-help dsat-pref-help"
+      >?</html:span
     >
-      <menupopup>
-        <menuitem data-l10n-id="pref-reader-layout-hybrid" value="hybrid" />
-        <menuitem data-l10n-id="pref-reader-layout-classic" value="classic" />
-      </menupopup>
-    </menulist>
   </hbox>
-  <description
-    class="pref-description dsat-pref-desc"
-    data-l10n-id="pref-reader-layout-desc"
-  ></description>
-  <checkbox
-    id="zotero-prefpane-__addonRef__-selection-popup"
-    preference="reader.selectionPopup"
-    data-l10n-id="pref-selection-popup"
-    data-search-strings-raw="划词翻译,弹窗,selection popup,token"
-  />
-  <description
-    class="pref-description dsat-pref-desc"
-    data-l10n-id="pref-selection-popup-desc"
-  ></description>
-</groupbox>
+  <hbox align="center" class="dsat-pref-row">
+    <checkbox
+      id="zotero-prefpane-__addonRef__-selection-popup"
+      preference="reader.selectionPopup"
+      data-l10n-id="pref-selection-popup"
+      data-search-strings-raw="划词翻译,弹窗,selection popup,token"
+    />
+    <html:span
+      id="zotero-prefpane-__addonRef__-selectionhelp"
+      class="dsat-help dsat-pref-help"
+      >?</html:span
+    >
+  </hbox>
 
-<groupbox class="dsat-pref-group">
-  <label><html:h2 data-l10n-id="pref-api-header"></html:h2></label>
-  <hbox align="center" class="dsat-pref-row">
-    <html:label
-      class="dsat-pref-label"
-      data-l10n-id="pref-api-baseurl"
-    ></html:label>
-    <html:input
-      type="text"
-      id="zotero-prefpane-__addonRef__-baseurl"
-      class="dsat-pref-input"
-      preference="api.baseUrl"
-    ></html:input>
-  </hbox>
-  <hbox align="center" class="dsat-pref-row">
-    <html:label
-      class="dsat-pref-label"
-      data-l10n-id="pref-api-model"
-    ></html:label>
-    <html:input
-      type="text"
-      id="zotero-prefpane-__addonRef__-model"
-      class="dsat-pref-input-short"
-      preference="api.model"
-    ></html:input>
-  </hbox>
-  <hbox align="center" class="dsat-pref-row">
-    <html:label
-      class="dsat-pref-label"
-      data-l10n-id="pref-api-key"
-    ></html:label>
-    <html:input
-      type="password"
-      id="zotero-prefpane-__addonRef__-apikey"
-      class="dsat-pref-input"
-      data-search-strings-raw="API Key,密钥,DeepSeek key,token"
-    ></html:input>
-    <button
-      id="zotero-prefpane-__addonRef__-savekey"
-      data-l10n-id="pref-api-save-key"
-    ></button>
-    <button
-      id="zotero-prefpane-__addonRef__-clearkey"
-      data-l10n-id="pref-api-clear-key"
-    ></button>
-    <button
-      id="zotero-prefpane-__addonRef__-testkey"
-      data-l10n-id="pref-api-test"
-      data-search-strings-raw="连接测试,test connection,连通性"
-    ></button>
-  </hbox>
-  <description
-    id="zotero-prefpane-__addonRef__-keystatus"
-    class="pref-description dsat-pref-desc"
-  ></description>
-</groupbox>
-
-<groupbox class="dsat-pref-group">
-  <label><html:h2 data-l10n-id="pref-provider-header"></html:h2></label>
   <hbox align="center" class="dsat-pref-row">
     <html:label
       class="dsat-pref-label"
@@ -159,7 +87,7 @@
       id="zotero-prefpane-__addonRef__-provider"
       preference="translate.provider"
       native="true"
-      style="min-width: 18em"
+      style="min-width: 17em"
       data-search-strings-raw="翻译来源,翻译服务,免费,translate service,provider,google,bing,deepl,libretranslate,自动"
     >
       <menupopup>
@@ -204,10 +132,6 @@
       data-l10n-id="pref-provider-test-all"
     ></button>
   </hbox>
-  <description
-    class="pref-description dsat-pref-desc"
-    data-l10n-id="pref-provider-desc"
-  ></description>
   <vbox
     id="zotero-prefpane-__addonRef__-providerlist"
     class="dsat-provider-list"
@@ -215,8 +139,9 @@
   ></vbox>
   <description
     id="zotero-prefpane-__addonRef__-providerstatus"
-    class="pref-description dsat-pref-desc"
+    class="pref-description dsat-pref-status"
   ></description>
+
   <html:details class="dsat-pref-details">
     <html:summary data-l10n-id="pref-provider-advanced-summary"></html:summary>
     <hbox align="center" class="dsat-pref-row">
@@ -366,6 +291,63 @@
 </groupbox>
 
 <groupbox class="dsat-pref-group">
+  <label><html:h2 data-l10n-id="pref-api-header"></html:h2></label>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-baseurl"
+    ></html:label>
+    <html:input
+      type="text"
+      id="zotero-prefpane-__addonRef__-baseurl"
+      class="dsat-pref-input"
+      preference="api.baseUrl"
+    ></html:input>
+  </hbox>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-model"
+    ></html:label>
+    <html:input
+      type="text"
+      id="zotero-prefpane-__addonRef__-model"
+      class="dsat-pref-input-short"
+      preference="api.model"
+    ></html:input>
+  </hbox>
+  <hbox align="center" class="dsat-pref-row">
+    <html:label
+      class="dsat-pref-label"
+      data-l10n-id="pref-api-key"
+    ></html:label>
+    <html:input
+      type="password"
+      id="zotero-prefpane-__addonRef__-apikey"
+      class="dsat-pref-input"
+      data-search-strings-raw="API Key,密钥,DeepSeek key,token"
+    ></html:input>
+    <button
+      id="zotero-prefpane-__addonRef__-savekey"
+      data-l10n-id="pref-api-save-key"
+    ></button>
+    <button
+      id="zotero-prefpane-__addonRef__-clearkey"
+      data-l10n-id="pref-api-clear-key"
+    ></button>
+    <button
+      id="zotero-prefpane-__addonRef__-testkey"
+      data-l10n-id="pref-api-test"
+      data-search-strings-raw="连接测试,test connection,连通性"
+    ></button>
+  </hbox>
+  <description
+    id="zotero-prefpane-__addonRef__-keystatus"
+    class="pref-description dsat-pref-status"
+  ></description>
+</groupbox>
+
+<groupbox class="dsat-pref-group">
   <label><html:h2 data-l10n-id="pref-maintenance-header"></html:h2></label>
   <html:div class="dsat-pref-grid-2">
     <checkbox
@@ -395,12 +377,16 @@
     />
   </html:div>
 
-  <hbox align="center" class="dsat-pref-row">
+  <hbox align="center" class="dsat-pref-row-inline">
     <html:label
       class="dsat-pref-label"
       data-l10n-id="pref-source-lang"
     ></html:label>
-    <menulist preference="translate.sourceLang" style="min-width: 10em">
+    <menulist
+      preference="translate.sourceLang"
+      native="true"
+      style="min-width: 8.5em"
+    >
       <menupopup>
         <menuitem value="auto" data-l10n-id="pref-lang-auto" />
         <menuitem value="en" label="English" />
@@ -411,11 +397,14 @@
       </menupopup>
     </menulist>
     <html:label
-      class="dsat-pref-label"
-      style="margin-left: 16px"
+      class="dsat-pref-label-auto"
       data-l10n-id="pref-target-lang"
     ></html:label>
-    <menulist preference="translate.targetLang" style="min-width: 12em">
+    <menulist
+      preference="translate.targetLang"
+      native="true"
+      style="min-width: 10.5em"
+    >
       <menupopup>
         <menuitem value="zh-CN" label="简体中文 (zh-CN)" />
         <menuitem value="zh-TW" label="繁體中文 (zh-TW)" />
@@ -425,7 +414,7 @@
     </menulist>
   </hbox>
 
-  <hbox align="center" class="dsat-pref-row">
+  <hbox align="center" class="dsat-pref-row-inline">
     <html:label
       class="dsat-pref-label"
       data-l10n-id="pref-concurrency"
@@ -438,8 +427,7 @@
       max="10"
     ></html:input>
     <html:label
-      class="dsat-pref-label"
-      style="margin-left: 16px"
+      class="dsat-pref-label-auto"
       data-l10n-id="pref-prefetch-radius"
     ></html:label>
     <html:input
@@ -466,11 +454,14 @@
   </hbox>
 
   <html:details class="dsat-pref-details" style="margin-top: 8px">
-    <html:summary data-l10n-id="pref-glossary-header"></html:summary>
-    <description
-      class="pref-description dsat-pref-desc"
-      data-l10n-id="pref-glossary-desc"
-    ></description>
+    <html:summary>
+      <html:span data-l10n-id="pref-glossary-header"></html:span>
+      <html:span
+        id="zotero-prefpane-__addonRef__-glossaryhelp"
+        class="dsat-help dsat-pref-help"
+        >?</html:span
+      >
+    </html:summary>
     <hbox align="center" class="dsat-pref-actions">
       <button
         id="zotero-prefpane-__addonRef__-importglossary"
@@ -489,7 +480,13 @@
       id="zotero-prefpane-__addonRef__-glossarycsv"
       preference="translate.glossaryCsv"
       rows="4"
-      style="width: 100%; box-sizing: border-box; font-family: monospace; font-size: 12px; margin-top: 4px"
+      style="
+        width: 100%;
+        box-sizing: border-box;
+        font-family: monospace;
+        font-size: 12px;
+        margin-top: 4px;
+      "
       placeholder="source,target&#10;AgentNet,AgentNet&#10;active matter,活性物质"
     ></html:textarea>
   </html:details>
@@ -531,11 +528,12 @@
       data-l10n-id="pref-reset-defaults"
       data-search-strings-raw="恢复默认值,重置设置,reset,restore,defaults"
     />
+    <html:span
+      id="zotero-prefpane-__addonRef__-resethelp"
+      class="dsat-help dsat-pref-help"
+      >?</html:span
+    >
   </hbox>
-  <description
-    class="pref-description dsat-pref-desc"
-    data-l10n-id="pref-reset-defaults-desc"
-  ></description>
 </groupbox>
 
 <vbox class="dsat-pref-footer">

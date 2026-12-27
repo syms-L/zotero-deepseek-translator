@@ -248,10 +248,23 @@ function bindApiKeyFields(win: Window, doc: Document): void {
    * the same string is also used as the panel's description and one lookup keeps
    * the two from drifting.
    */
-  const help = doc.getElementById(
-    `zotero-prefpane-${config.addonRef}-autohelp`,
-  ) as HTMLElement | null;
-  help?.setAttribute("title", getString("pref-provider-auto-help"));
+  const helpTooltips: Array<[string, Parameters<typeof getString>[0]]> = [
+    ["enablehelp", "pref-enable-desc"],
+    ["selectionhelp", "pref-selection-popup-desc"],
+    ["autohelp", "pref-provider-auto-help"],
+    ["glossaryhelp", "pref-glossary-desc"],
+    ["resethelp", "pref-reset-defaults-desc"],
+  ];
+  for (const [suffix, l10nKey] of helpTooltips) {
+    const el = doc.getElementById(
+      `zotero-prefpane-${config.addonRef}-${suffix}`,
+    ) as HTMLElement | null;
+    if (el) {
+      const tip = getString(l10nKey);
+      el.setAttribute("title", tip);
+      el.setAttribute("tooltiptext", tip);
+    }
+  }
 
   /**
    * The source list for smart translation.

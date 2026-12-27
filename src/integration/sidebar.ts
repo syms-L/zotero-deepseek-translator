@@ -1,4 +1,5 @@
 import { config } from "../../package.json";
+import { getRegisteredPreferencePaneID } from "./preferences-pane";
 
 /**
  * Opens whichever Zotero sidebar belongs to the current main-window tab and
@@ -60,6 +61,7 @@ export async function showZoteroSidebar(doc: Document): Promise<boolean> {
  * Opens Zotero's Preferences window directly on this plugin's settings pane.
  */
 export function openPluginPreferences(doc?: Document | null): void {
+  const paneID = getRegisteredPreferencePaneID() ?? config.addonID;
   const candidates = [
     doc?.defaultView as unknown as {
       Zotero?: {
@@ -80,11 +82,11 @@ export function openPluginPreferences(doc?: Document | null): void {
   ];
   for (const win of candidates) {
     if (win?.Zotero?.Utilities?.Internal?.openPreferences) {
-      win.Zotero.Utilities.Internal.openPreferences(config.addonID);
+      win.Zotero.Utilities.Internal.openPreferences(paneID);
       return;
     }
     if (win?.openPreferences) {
-      win.openPreferences(config.addonID);
+      win.openPreferences(paneID);
       return;
     }
   }
@@ -94,5 +96,5 @@ export function openPluginPreferences(doc?: Document | null): void {
         Internal?: { openPreferences?: (paneID?: string) => void };
       };
     }
-  ).Utilities?.Internal?.openPreferences?.(config.addonID);
+  ).Utilities?.Internal?.openPreferences?.(paneID);
 }

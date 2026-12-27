@@ -124,6 +124,11 @@ export interface CrossHighlightTarget {
   ny0: number;
   nx1: number;
   ny1: number;
+  /** Optional full segment bounding box in normalized page coordinates for DOM disambiguation. */
+  segNx0?: number;
+  segNy0?: number;
+  segNx1?: number;
+  segNy1?: number;
   /** Raw text selected on the initiating pane (for Left->Right sentence mapping). */
   selectedText?: string;
   /** Mapped opposite-language sentence strings (for Right->Left exact DOM highlight). */
@@ -227,6 +232,7 @@ interface ViewElements {
   /** Translation source, so the controls are reachable inside the workspace. */
   sourceSelect: HTMLSelectElement;
   status: HTMLElement;
+  toastStack: HTMLElement;
   /** Scroll container holding the rendered PDF page. */
   sourceBody: HTMLElement;
   sourcePane: HTMLElement;
@@ -415,9 +421,96 @@ export function createWorkspaceView(
     disposers.push(() => target.removeEventListener(type, listener));
   }
 
+  const activeToasts = new Map<
+    string,
+    { el: HTMLElement; timer: ReturnType<typeof setTimeout> | null }
+  >();
+  let toastSeq = 0;
+
+  function dismissToast(key: string): void {
+    const entry = activeToasts.get(key);
+    if (!entry) {
+      return;
+    }
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    activeToasts.delete(key);
+    entry.el.classList.remove("dsat-ws-toast-visible");
+    setTimeout(() => {
+      entry.el.remove();
+    }, 240);
+  }
+
+  function pushToast(
+    text: string,
+    kind: "info" | "error" = "info",
+    replaceKey?: string,
+  ): void {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      if (replaceKey) {
+        dismissToast(replaceKey);
+      }
+      return;
+    }
+    const key = replaceKey ?? `toast-${++toastSeq}`;
+    let entry = activeToasts.get(key);
+    if (!entry) {
+      // Keep at most 4 stacked toasts so the bottom-right stays tidy.
+      while (activeToasts.size >= 4) {
+        const oldestKey = activeToasts.keys().next().value;
+        if (!oldestKey) {
+          break;
+        }
+        dismissToast(oldestKey);
+      }
+      const el = createHtmlElement(doc, "div", {
+        className: "dsat-ws-toast",
+        text: trimmed,
+      });
+      elements.toastStack.append(el);
+      entry = { el, timer: null };
+      activeToasts.set(key, entry);
+      const win = doc.defaultView;
+      if (win?.requestAnimationFrame) {
+        win.requestAnimationFrame(() => {
+          el.classList.add("dsat-ws-toast-visible");
+        });
+      } else {
+        el.classList.add("dsat-ws-toast-visible");
+      }
+    } else {
+      entry.el.textContent = trimmed;
+      entry.el.classList.add("dsat-ws-toast-visible");
+    }
+    entry.el.classList.toggle("dsat-ws-toast-error", kind === "error");
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+    }
+    const durationMs = kind === "error" ? 5000 : 3200;
+    entry.timer = setTimeout(() => {
+      dismissToast(key);
+    }, durationMs);
+  }
+
+  disposers.push(() => {
+    for (const entry of activeToasts.values()) {
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+      }
+      entry.el.remove();
+    }
+    activeToasts.clear();
+  });
+
   function setStatus(text: string, kind: "info" | "error" = "info"): void {
     elements.status.textContent = text;
     elements.status.classList.toggle("dsat-ws-status-error", kind === "error");
+    if (text.trim()) {
+      pushToast(text, kind);
+    }
   }
 
   function knownPageCount(): number {
@@ -1036,7 +1129,9 @@ export function createWorkspaceView(
     }, 260);
   }
 
-  /** One line under the toolbar: what the background is doing right now. */
+  let lastQueueToastText = "";
+
+  /** Routes background queue status to the bottom-right toast stack. */
   function updateQueueStatus(): void {
     const snapshot = queueSnapshot();
     const background = snapshot.byPriority.prefetch;
@@ -1044,6 +1139,8 @@ export function createWorkspaceView(
     if (!snapshot.pending && !snapshot.running) {
       elements.queueLabel.textContent = "";
       elements.cancelBackgroundButton.hidden = true;
+      lastQueueToastText = "";
+      dismissToast("queue");
       return;
     }
     const parts: string[] = [];
@@ -1066,8 +1163,13 @@ export function createWorkspaceView(
         }),
       );
     }
-    elements.queueLabel.textContent = parts.join(" · ");
+    const text = parts.join(" · ");
+    elements.queueLabel.textContent = text;
     elements.cancelBackgroundButton.hidden = background === 0;
+    if (text && text !== lastQueueToastText) {
+      lastQueueToastText = text;
+      pushToast(text, "info", "queue");
+    }
   }
 
   function updateTranslateButton(): void {
@@ -2872,12 +2974,15 @@ export function createWorkspaceView(
     });
 
     const hostRect = host.getBoundingClientRect();
+    const hostOriginLeft = hostRect.left + (host.clientLeft || 0);
+    const hostOriginTop = hostRect.top + (host.clientTop || 0);
     let drewAnyExact = false;
 
     // Pass 1: exact sentence-level DOM Range rects when left selection text is available.
     if (target.selectedText?.trim()) {
       for (const seg of matched) {
-        if (!seg.targetText) {
+        const zhSource = seg.renderText ?? seg.targetText;
+        if (!zhSource) {
           continue;
         }
         const blockEl = host.querySelector<HTMLElement>(
@@ -2887,11 +2992,20 @@ export function createWorkspaceView(
           continue;
         }
         const enSents = splitEnglishSentences(seg.sourceText);
-        const zhSents = splitChineseSentences(seg.targetText);
+        const zhSents = splitChineseSentences(zhSource);
+        const approxRatio = Math.max(
+          0,
+          Math.min(
+            1,
+            ((selY0 + selY1) * 0.5 - seg.rect.y) / Math.max(1, seg.rect.height),
+          ),
+        );
         const mappedZh = mapSelectedSentences(
           target.selectedText,
           enSents,
           zhSents,
+          null,
+          approxRatio,
         );
         const rawRects: DOMRect[] = [];
         for (const zhSent of mappedZh) {
@@ -2903,8 +3017,8 @@ export function createWorkspaceView(
           });
           applyLayout(overlay, {
             position: "absolute",
-            left: `${Math.max(0, cr.left - hostRect.left - 1)}px`,
-            top: `${Math.max(0, cr.top - hostRect.top - 1)}px`,
+            left: `${Math.max(0, cr.left - hostOriginLeft - 1)}px`,
+            top: `${Math.max(0, cr.top - hostOriginTop - 1)}px`,
             width: `${cr.width + 2}px`,
             height: `${cr.height + 2}px`,
             pointerEvents: "none",
@@ -3031,16 +3145,30 @@ export function createWorkspaceView(
       const selStr = sel.toString();
       const offsets = getDomSelectionOffsets(block, range);
       const zhSents = splitChineseSentences(
-        foundSeg.targetText ?? block.textContent ?? "",
+        foundSeg.renderText ?? foundSeg.targetText ?? block.textContent ?? "",
       );
       const enSents = splitEnglishSentences(foundSeg.sourceText);
       const mappedEn = mapSelectedSentences(selStr, zhSents, enSents, offsets);
+      let fallbackStart = ratioStart;
+      let fallbackEnd = ratioEnd;
+      if (mappedEn.length > 0 && foundSeg.sourceText.length > 0) {
+        const srcLen = Math.max(1, foundSeg.sourceText.length);
+        fallbackStart = Math.max(0, Math.min(0.95, mappedEn[0].start / srcLen));
+        fallbackEnd = Math.max(
+          fallbackStart + 0.08,
+          Math.min(1, mappedEn[mappedEn.length - 1].end / srcLen),
+        );
+      }
       const item: CrossHighlightTarget = {
         pageIndex: foundPage.pageIndex,
         nx0: Math.max(0, r.x / foundPage.width),
         nx1: Math.min(1, (r.x + r.width) / foundPage.width),
-        ny0: Math.max(0, (r.y + r.height * ratioStart) / foundPage.height),
-        ny1: Math.min(1, (r.y + r.height * ratioEnd) / foundPage.height),
+        ny0: Math.max(0, (r.y + r.height * fallbackStart) / foundPage.height),
+        ny1: Math.min(1, (r.y + r.height * fallbackEnd) / foundPage.height),
+        segNx0: Math.max(0, r.x / foundPage.width),
+        segNy0: Math.max(0, r.y / foundPage.height),
+        segNx1: Math.min(1, (r.x + r.width) / foundPage.width),
+        segNy1: Math.min(1, (r.y + r.height) / foundPage.height),
         matchedTexts: mappedEn.map((s) => s.text),
       };
       if (mappedEn.length > 0) {
@@ -3340,6 +3468,7 @@ function buildSkeleton(
 ): ViewElements {
   const root = createHtmlElement(doc, "div", { className: "dsat-workspace" });
   applyLayout(root, {
+    position: "relative",
     display: "flex",
     flexDirection: "column",
     height: "100%",
@@ -3354,8 +3483,8 @@ function buildSkeleton(
     flex: "0 0 auto",
     flexWrap: "nowrap",
     alignItems: "center",
-    gap: "8px",
-    padding: "6px 10px",
+    gap: "3px",
+    padding: "4px 6px",
     overflowX: "hidden",
   });
   const prevButton = createHtmlElement(doc, "button", {
@@ -3398,6 +3527,7 @@ function buildSkeleton(
   const progressLabel = createHtmlElement(doc, "span", {
     className: "dsat-ws-progress",
   });
+  progressLabel.hidden = true;
   const autoTranslateButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-auto-translate dsat-ws-icon-button",
   });
@@ -3459,18 +3589,22 @@ function buildSkeleton(
   const status = createHtmlElement(doc, "span", {
     className: "dsat-ws-status dsat-ws-status-right",
   });
-  applyLayout(status, {
-    flex: "1 1 0",
-    minWidth: "0",
-    marginLeft: "auto",
-    overflow: "hidden",
-    whiteSpace: "nowrap",
-    textOverflow: "ellipsis",
+  status.hidden = true;
+  const spacer = createHtmlElement(doc, "span", {
+    className: "dsat-ws-spacer",
+  });
+  applyLayout(spacer, {
+    flex: "1 1 auto",
+    minWidth: "4px",
   });
   // Background work is visible and interruptible: a prefetch is a courtesy, not
   // something the reader should have to guess about or wait for.
   const queueLabel = createHtmlElement(doc, "span", {
     className: "dsat-ws-queue",
+  });
+  queueLabel.hidden = true;
+  const toastStack = createHtmlElement(doc, "div", {
+    className: "dsat-ws-toast-stack",
   });
   const cancelBackgroundButton = createHtmlElement(doc, "button", {
     className: "dsat-ws-cancel-background",
@@ -3503,11 +3637,45 @@ function buildSkeleton(
     "export",
     getString("workspace-export-pdf-tooltip"),
   );
+  const showExportToast = (
+    text: string,
+    kind: "info" | "error" = "info",
+  ): void => {
+    status.textContent = text;
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return;
+    }
+    let el = toastStack.querySelector<HTMLElement>(
+      '[data-dsat-toast="export"]',
+    );
+    if (!el) {
+      el = createHtmlElement(doc, "div", {
+        className: "dsat-ws-toast dsat-ws-toast-visible",
+        attrs: { "data-dsat-toast": "export" },
+      });
+      toastStack.append(el);
+    }
+    el.textContent = trimmed;
+    el.classList.toggle("dsat-ws-toast-error", kind === "error");
+    const prevTimer = Number(el.dataset.timerId ?? "0");
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+    }
+    const timer = setTimeout(
+      () => {
+        el?.classList.remove("dsat-ws-toast-visible");
+        setTimeout(() => el?.remove(), 240);
+      },
+      kind === "error" ? 5000 : 3200,
+    );
+    el.dataset.timerId = String(timer);
+  };
   exportButton.addEventListener("click", () => {
     const currentDoc = getDocument(attachmentID);
     const win = Zotero.getMainWindow() ?? doc.defaultView;
     if (!currentDoc || !win) {
-      status.textContent = "请先等待文档加载完成后再导出 PDF。";
+      showExportToast("请先等待文档加载完成后再导出 PDF。", "error");
       return;
     }
     const p = Services.prompt;
@@ -3531,14 +3699,14 @@ function buildSkeleton(
     }
     const mode = choice === 2 ? "dual" : "mono";
     exportButton.disabled = true;
-    status.textContent = "正在导出原生矢量 PDF…";
+    showExportToast("正在导出原生矢量 PDF…");
     void exportDocumentToPdfFile(
       win,
       attachmentID,
       currentDoc,
       mode,
       (done, total) => {
-        status.textContent = `正在导出矢量 PDF（${done}/${total} 页）…`;
+        showExportToast(`正在导出矢量 PDF（${done}/${total} 页）…`);
       },
     )
       .then((saved) => {
@@ -3547,12 +3715,14 @@ function buildSkeleton(
           return;
         }
         const kb = Math.round(saved.result.bytes.length / 1024);
-        status.textContent = `导出完成（${saved.result.exportedPages} 页，${kb} KB）`;
+        showExportToast(
+          `导出完成（${saved.result.exportedPages} 页，${kb} KB）`,
+        );
       })
       .catch((error: unknown) => {
         const msg = error instanceof Error ? error.message : String(error);
         logger.error(MODULE, "export vector PDF failed", error);
-        status.textContent = `导出失败：${msg}`;
+        showExportToast(`导出失败：${msg}`, "error");
       })
       .finally(() => {
         exportButton.disabled = false;
@@ -3611,6 +3781,7 @@ function buildSkeleton(
     cancelBackgroundButton,
     queueLabel,
     status,
+    spacer,
     exportButton,
     prefsButton,
     settingsButton,
@@ -3794,7 +3965,7 @@ function buildSkeleton(
   const targetPane = buildPane(doc, "target", targetBody);
   panes.append(sourcePane, targetPane);
 
-  root.append(toolbar, panes);
+  root.append(toolbar, panes, toastStack);
   container.append(root);
 
   return {
@@ -3818,6 +3989,7 @@ function buildSkeleton(
     cancelBackgroundButton,
     sourceSelect,
     status,
+    toastStack,
     sourceBody,
     sourcePane,
     sourcePage,

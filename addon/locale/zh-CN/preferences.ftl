@@ -1,17 +1,12 @@
 # DeepSeek 翻译设置面板的字符串。
 # zotero-plugin-scaffold 会自动为每个消息 id 加上 "deepseek-translator-" 前缀。
 
-pref-general-header = 常规
+pref-general-header = 常规与翻译来源
 pref-enable =
     .label = 启用 DeepSeek 学术翻译
 pref-enable-desc = 停用后，条目面板入口与全部翻译功能将不可用。
-pref-reader-layout = PDF 阅读布局
-pref-reader-layout-hybrid =
-    .label = 原生 Reader + 译文右栏（推荐）
-pref-reader-layout-classic =
-    .label = 经典自绘双栏
-pref-reader-layout-desc = 混合模式保留 Zotero 原生 PDF 的选择、搜索、目录、链接、高亮和笔记能力；遇到兼容问题时可以切回经典双栏。
-pref-selection-popup = 启用左侧划词弹窗翻译
+pref-selection-popup =
+    .label = 启用左侧划词弹窗翻译
 pref-selection-popup-desc = 在左侧原生 PDF 中划词时调用 API 在弹窗底部显示译文（会额外消耗 token，默认关闭）。
 
 pref-maintenance-header = 维护
@@ -112,25 +107,34 @@ pref-provider-youdao-appkey = 有道应用 ID
 pref-provider-youdao-secret = 有道应用密钥
 
 pref-provider-advanced-summary = 第三方 / 自托管翻译服务配置（可选）
-pref-auto-translate = 打开页面时自动翻译
-pref-prefetch-enabled = 自动预翻译相邻页面
-pref-translate-references = 翻译参考文献
-pref-thinking-enabled = 启用深度思考模式
+pref-auto-translate =
+    .label = 打开页面时自动翻译
+pref-prefetch-enabled =
+    .label = 自动预翻译相邻页面
+pref-translate-references =
+    .label = 翻译参考文献
+pref-thinking-enabled =
+    .label = 启用深度思考模式
 pref-source-lang = 源语言
 pref-target-lang = 目标语言
 pref-lang-auto =
     .label = 自动检测
 pref-concurrency = 最大并发请求数
 pref-prefetch-radius = 预翻译前后页数
-pref-cache-enabled = 启用缓存
+pref-cache-enabled =
+    .label = 启用缓存
 pref-log-lines = 侧栏日志行数
-pref-cache-clear = 清理全部缓存
+pref-cache-clear =
+    .label = 清理全部缓存
 pref-cache-cleared = 缓存已清理
-pref-stats-reset = 清零统计
+pref-stats-reset =
+    .label = 清零统计
 pref-stats-reset-done = 统计已清零
 pref-usage-title = 用量：
 pref-cache-status = 缓存 { $entries } 段（{ $size }）
 pref-glossary-header = 自定义学术术语表（CSV，可选）
 pref-glossary-desc = 每行一条 `原文,译文`（支持导入 UTF-8 CSV/TSV）。仅自动注入当前段落命中的术语，不浪费多余 token。
-pref-glossary-import = 导入 CSV 文件…
-pref-glossary-clear = 清空术语表
+pref-glossary-import =
+    .label = 导入 CSV 文件…
+pref-glossary-clear =
+    .label = 清空术语表

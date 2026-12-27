@@ -1,17 +1,12 @@
 # Strings for the DeepSeek Translator preferences pane.
 # zotero-plugin-scaffold prefixes every message id with "deepseek-translator-".
 
-pref-general-header = General
+pref-general-header = General & Translation Source
 pref-enable =
     .label = Enable DeepSeek Academic Translator
 pref-enable-desc = When disabled, the item pane entry and every translation feature become unavailable.
-pref-reader-layout = PDF reading layout
-pref-reader-layout-hybrid =
-    .label = Native Reader + translation pane (recommended)
-pref-reader-layout-classic =
-    .label = Classic custom two-pane workspace
-pref-reader-layout-desc = Hybrid mode keeps Zotero's native selection, search, outline, links, highlights, and notes. Switch to the classic workspace if a compatibility problem appears.
-pref-selection-popup = Enable selection popup translation on the left pane
+pref-selection-popup =
+    .label = Enable selection popup translation on the left pane
 pref-selection-popup-desc = Translates text selected in the native PDF reader popup (makes extra API calls and consumes tokens; off by default).
 
 pref-maintenance-header = Maintenance
@@ -112,25 +107,34 @@ pref-provider-youdao-appkey = Youdao app key
 pref-provider-youdao-secret = Youdao app secret
 
 pref-provider-advanced-summary = Third-party & self-hosted provider credentials (optional)
-pref-auto-translate = Translate the page when it is opened
-pref-prefetch-enabled = Pre-translate neighboring pages
-pref-translate-references = Translate references
-pref-thinking-enabled = Enable thinking mode
+pref-auto-translate =
+    .label = Translate the page when it is opened
+pref-prefetch-enabled =
+    .label = Pre-translate neighboring pages
+pref-translate-references =
+    .label = Translate references
+pref-thinking-enabled =
+    .label = Enable thinking mode
 pref-source-lang = Source language
 pref-target-lang = Target language
 pref-lang-auto =
     .label = Auto-detect
 pref-concurrency = Max concurrent requests
 pref-prefetch-radius = Pre-translate pages each side
-pref-cache-enabled = Use the cache
+pref-cache-enabled =
+    .label = Use the cache
 pref-log-lines = Sidebar log lines
-pref-cache-clear = Clear all caches
+pref-cache-clear =
+    .label = Clear all caches
 pref-cache-cleared = Cache cleared
-pref-stats-reset = Reset statistics
+pref-stats-reset =
+    .label = Reset statistics
 pref-stats-reset-done = Statistics cleared
 pref-usage-title = Usage:
 pref-cache-status = Cache: { $entries } segment(s) ({ $size })
 pref-glossary-header = Custom Academic Glossary (CSV, optional)
 pref-glossary-desc = One `source,target` pair per line (or import a UTF-8 CSV/TSV). Only terms matched in the current paragraph are injected into the prompt.
-pref-glossary-import = Import CSV…
-pref-glossary-clear = Clear Glossary
+pref-glossary-import =
+    .label = Import CSV…
+pref-glossary-clear =
+    .label = Clear Glossary

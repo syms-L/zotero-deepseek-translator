@@ -921,6 +921,31 @@ function clearNativeCrossHighlights(reader: _ZoteroTypes.ReaderInstance): void {
   }
 }
 
+/**
+ * Returns `pageEl`'s padding box in viewport coordinates.
+ * pdf.js `.page` elements carry a transparent border (typically 9px), and
+ * absolutely-positioned overlays inside `.page` resolve `%` coordinates against
+ * the padding box rather than the border box returned by `getBoundingClientRect()`.
+ */
+function getPageContentBox(pageEl: HTMLElement): {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+} {
+  const rect = pageEl.getBoundingClientRect();
+  const borderLeft = pageEl.clientLeft || 0;
+  const borderTop = pageEl.clientTop || 0;
+  const width = pageEl.clientWidth > 0 ? pageEl.clientWidth : rect.width;
+  const height = pageEl.clientHeight > 0 ? pageEl.clientHeight : rect.height;
+  return {
+    left: rect.left + borderLeft,
+    top: rect.top + borderTop,
+    width,
+    height,
+  };
+}
+
 function renderNativeCrossHighlights(
   reader: _ZoteroTypes.ReaderInstance,
   targets: readonly CrossHighlightTarget[],
@@ -941,27 +966,39 @@ function renderNativeCrossHighlights(
       continue;
     }
     let drewExact = false;
-    const textLayer = pageEl.querySelector(".textLayer");
-    const pageRect = pageEl.getBoundingClientRect();
+    const textLayer = pageEl.querySelector(".textLayer") ?? pageEl;
+    const contentBox = getPageContentBox(pageEl);
     if (
       textLayer &&
-      pageRect.width > 0 &&
-      pageRect.height > 0 &&
+      contentBox.width > 0 &&
+      contentBox.height > 0 &&
       target.matchedTexts?.length
     ) {
+      const bx0 = target.segNx0 ?? target.nx0;
+      const by0 = target.segNy0 ?? target.ny0;
+      const bx1 = target.segNx1 ?? target.nx1;
+      const by1 = target.segNy1 ?? target.ny1;
+      const preferredBounds = {
+        left: contentBox.left + bx0 * contentBox.width,
+        top: contentBox.top + by0 * contentBox.height,
+        right: contentBox.left + bx1 * contentBox.width,
+        bottom: contentBox.top + by1 * contentBox.height,
+      };
       const rawRects: DOMRect[] = [];
       for (const sentenceText of target.matchedTexts) {
-        rawRects.push(...findDomTextClientRects(textLayer, sentenceText));
+        rawRects.push(
+          ...findDomTextClientRects(textLayer, sentenceText, preferredBounds),
+        );
       }
       for (const cr of mergeLineRects(rawRects)) {
         const overlay = doc.createElement("div");
         overlay.className = "dsat-native-cross-highlight";
         Object.assign(overlay.style, {
           position: "absolute",
-          left: `${(((cr.left - pageRect.left) / pageRect.width) * 100).toFixed(3)}%`,
-          top: `${(((cr.top - pageRect.top) / pageRect.height) * 100).toFixed(3)}%`,
-          width: `${((cr.width / pageRect.width) * 100).toFixed(3)}%`,
-          height: `${((cr.height / pageRect.height) * 100).toFixed(3)}%`,
+          left: `${(((cr.left - contentBox.left) / contentBox.width) * 100).toFixed(3)}%`,
+          top: `${(((cr.top - contentBox.top) / contentBox.height) * 100).toFixed(3)}%`,
+          width: `${((cr.width / contentBox.width) * 100).toFixed(3)}%`,
+          height: `${((cr.height / contentBox.height) * 100).toFixed(3)}%`,
           background: "rgba(255, 208, 40, 0.34)",
           borderRadius: "2px",
           pointerEvents: "none",
@@ -1036,7 +1073,7 @@ function observeReaderSelection(
         listener(null);
         return;
       }
-      const pRect = pageEl.getBoundingClientRect();
+      const pRect = getPageContentBox(pageEl);
       if (pRect.width <= 0 || pRect.height <= 0) {
         listener(null);
         return;

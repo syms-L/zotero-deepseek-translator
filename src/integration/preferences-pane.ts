@@ -37,6 +37,16 @@ export function registerPreferencePane(): void {
     });
 }
 
+export function getRegisteredPreferencePaneID(): string | null {
+  if (registeredPaneID) {
+    return registeredPaneID;
+  }
+  const match = Zotero.PreferencePanes?.pluginPanes?.find(
+    (pane) => pane.pluginID === config.addonID,
+  );
+  return match?.id ?? null;
+}
+
 export function unregisterPreferencePane(): void {
   if (!registeredPaneID) {
     return;

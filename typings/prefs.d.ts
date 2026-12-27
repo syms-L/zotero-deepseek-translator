@@ -18,6 +18,8 @@ declare namespace _ZoteroTypes {
       "translate.translateReferences": boolean;
       "translate.thinkingEnabled": boolean;
       "translate.reasoningEffort": string;
+      "translate.glossaryCsv": string;
+      "ai.autoSummary": boolean;
       "provider.auto.order": string;
       "provider.google.endpoint": string;
       "provider.libretranslate.endpoint": string;
@@ -51,6 +53,7 @@ declare namespace _ZoteroTypes {
       "ui.logLines": number;
       "ui.readerMode": string;
       "ui.readerSplit": number;
+      "reader.selectionPopup": boolean;
     };
   }
 }
