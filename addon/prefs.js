@@ -18,6 +18,8 @@ pref("translate.systemPrompt", "");
 pref("translate.translateReferences", false);
 pref("translate.thinkingEnabled", false);
 pref("translate.reasoningEffort", "high");
+pref("translate.glossaryCsv", "");
+pref("ai.autoSummary", false);
 
 // Translation sources other than DeepSeek.
 // The automatic mode probes these in order and spreads segments across the ones
