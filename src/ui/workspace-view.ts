@@ -20,6 +20,7 @@ import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import {
   findDomTextClientRects,
+  getDomSelectionOffsets,
   mapSelectedSentences,
   splitChineseSentences,
   splitEnglishSentences,
@@ -3026,11 +3027,12 @@ export function createWorkspaceView(
       );
       const r = foundSeg.rect;
       const selStr = sel.toString();
+      const offsets = getDomSelectionOffsets(block, range);
       const zhSents = splitChineseSentences(
         foundSeg.targetText ?? block.textContent ?? "",
       );
       const enSents = splitEnglishSentences(foundSeg.sourceText);
-      const mappedEn = mapSelectedSentences(selStr, zhSents, enSents);
+      const mappedEn = mapSelectedSentences(selStr, zhSents, enSents, offsets);
       const item: CrossHighlightTarget = {
         pageIndex: foundPage.pageIndex,
         nx0: Math.max(0, r.x / foundPage.width),
