@@ -18,6 +18,12 @@ import { isProviderId, providerLabel } from "../adapters/provider-registry";
 import { config } from "../../package.json";
 import { ensureDocument, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
+import {
+  findDomTextClientRects,
+  mapSelectedSentences,
+  splitChineseSentences,
+  splitEnglishSentences,
+} from "../core/sentence-align";
 import { getTranslationSettings } from "../core/settings";
 import { stripLatexMarkup } from "../core/text-segmenter";
 import {
@@ -116,6 +122,10 @@ export interface CrossHighlightTarget {
   ny0: number;
   nx1: number;
   ny1: number;
+  /** Raw text selected on the initiating pane (for Left->Right sentence mapping). */
+  selectedText?: string;
+  /** Mapped opposite-language sentence strings (for Right->Left exact DOM highlight). */
+  matchedTexts?: string[];
 }
 
 export interface WorkspaceView {
@@ -2856,6 +2866,7 @@ export function createWorkspaceView(
       return overlapX > 2 && overlapY > 2;
     });
 
+    const hostRect = host.getBoundingClientRect();
     for (const seg of matched) {
       const r = seg.rect;
       const segH = Math.max(1, r.height);
@@ -2867,6 +2878,41 @@ export function createWorkspaceView(
       const blockEl = host.querySelector<HTMLElement>(
         `.dsat-ws-rich-block[data-segment-id="${CSS.escape(seg.segmentID)}"]`,
       );
+
+      // Prefer exact sentence-level DOM Range rects when left selection text is available.
+      let drewExact = false;
+      if (blockEl && target.selectedText && seg.targetText) {
+        const enSents = splitEnglishSentences(seg.sourceText);
+        const zhSents = splitChineseSentences(seg.targetText);
+        const mappedZh = mapSelectedSentences(
+          target.selectedText,
+          enSents,
+          zhSents,
+        );
+        for (const zhSent of mappedZh) {
+          const clientRects = findDomTextClientRects(blockEl, zhSent.text);
+          for (const cr of clientRects) {
+            const overlay = createHtmlElement(doc, "div", {
+              className: "dsat-ws-cross-highlight",
+            });
+            applyLayout(overlay, {
+              position: "absolute",
+              left: `${Math.max(0, cr.left - hostRect.left - 1)}px`,
+              top: `${Math.max(0, cr.top - hostRect.top - 1)}px`,
+              width: `${cr.width + 2}px`,
+              height: `${cr.height + 2}px`,
+              pointerEvents: "none",
+              zIndex: "4",
+            });
+            host.append(overlay);
+            drewExact = true;
+          }
+        }
+      }
+      if (drewExact) {
+        continue;
+      }
+
       let left: number;
       let width: number;
       let top: number;
@@ -2960,12 +3006,19 @@ export function createWorkspaceView(
         Math.min(1, (rangeRect.bottom - bRect.top) / bh),
       );
       const r = foundSeg.rect;
+      const selStr = sel.toString();
+      const zhSents = splitChineseSentences(
+        foundSeg.targetText ?? block.textContent ?? "",
+      );
+      const enSents = splitEnglishSentences(foundSeg.sourceText);
+      const mappedEn = mapSelectedSentences(selStr, zhSents, enSents);
       targets.push({
         pageIndex: foundPage.pageIndex,
         nx0: Math.max(0, r.x / foundPage.width),
         nx1: Math.min(1, (r.x + r.width) / foundPage.width),
         ny0: Math.max(0, (r.y + r.height * ratioStart) / foundPage.height),
         ny1: Math.min(1, (r.y + r.height * ratioEnd) / foundPage.height),
+        matchedTexts: mappedEn.map((s) => s.text),
       });
     }
     options.onTranslatedSelectionChange?.(targets);
