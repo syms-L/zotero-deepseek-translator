@@ -128,3 +128,7 @@ pref-stats-reset = 清零统计
 pref-stats-reset-done = 统计已清零
 pref-usage-title = 用量：
 pref-cache-status = 缓存 { $entries } 段（{ $size }）
+pref-glossary-header = 自定义学术术语表（CSV，可选）
+pref-glossary-desc = 每行一条 `原文,译文`（支持导入 UTF-8 CSV/TSV）。仅自动注入当前段落命中的术语，不浪费多余 token。
+pref-glossary-import = 导入 CSV 文件…
+pref-glossary-clear = 清空术语表

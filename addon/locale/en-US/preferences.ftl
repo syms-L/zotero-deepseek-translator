@@ -128,3 +128,7 @@ pref-stats-reset = Reset statistics
 pref-stats-reset-done = Statistics cleared
 pref-usage-title = Usage:
 pref-cache-status = Cache: { $entries } segment(s) ({ $size })
+pref-glossary-header = Custom Academic Glossary (CSV, optional)
+pref-glossary-desc = One `source,target` pair per line (or import a UTF-8 CSV/TSV). Only terms matched in the current paragraph are injected into the prompt.
+pref-glossary-import = Import CSV…
+pref-glossary-clear = Clear Glossary

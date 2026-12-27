@@ -6,6 +6,12 @@ import { dropCached, putCached } from "../storage/translation-cache";
 import { getDocument } from "./document-service";
 import { findSegmentNeighbors, type SegmentNeighbors } from "./continuation";
 import { TranslationError } from "./errors";
+import {
+  formatGlossaryBlock,
+  matchGlossaryTerms,
+  parseGlossaryCsv,
+  type GlossaryEntry,
+} from "./glossary";
 import { logger } from "./logger";
 import {
   buildFormulaMap,
@@ -510,6 +516,13 @@ async function runPageTranslation(
   const richSystemPrompt = buildRichSystemPrompt(promptOptions);
   const documentTopic = extractDocumentTopic(document_);
   const cachingEnabled = settings.cacheEnabled;
+  const glossaryEntries = parseGlossaryCsv(settings.glossaryCsv);
+  const glossaryCacheTag = (text: string): string => {
+    const matched = matchGlossaryTerms(text, glossaryEntries);
+    return matched.length
+      ? `|g:${matched.map((e) => `${e.source}=${e.target}`).join(";")}`
+      : "";
+  };
 
   /**
    * References join the queue only when the user asks for them
@@ -570,88 +583,157 @@ async function runPageTranslation(
     return progress;
   }
 
+  // Group consecutive short paragraphs into lightweight batches (up to 3
+  // segments, <= 900 chars total) when using DeepSeek LLM to cut repeated
+  // system-prompt token overhead; falls back seamlessly to per-segment mode.
+  const canBatch = dispatcher.id === "deepseek" && !settings.thinkingEnabled;
+  const workUnits: SegmentRecord[][] = [];
+  let qi = 0;
+  while (qi < queue.length) {
+    const first = queue[qi];
+    if (
+      canBatch &&
+      first.kind === "paragraph" &&
+      first.sourceText.length <= 360
+    ) {
+      const batch: SegmentRecord[] = [first];
+      let totalChars = first.sourceText.length;
+      while (
+        batch.length < 3 &&
+        qi + batch.length < queue.length &&
+        queue[qi + batch.length].kind === "paragraph" &&
+        queue[qi + batch.length].sourceText.length <= 360 &&
+        totalChars + queue[qi + batch.length].sourceText.length <= 900
+      ) {
+        const nextSeg = queue[qi + batch.length];
+        batch.push(nextSeg);
+        totalChars += nextSeg.sourceText.length;
+      }
+      workUnits.push(batch);
+      qi += batch.length;
+    } else {
+      workUnits.push([first]);
+      qi++;
+    }
+  }
+
   let fatal: TranslationError | null = null;
   const workers = Array.from(
-    { length: Math.max(1, Math.min(settings.concurrency, queue.length)) },
+    { length: Math.max(1, Math.min(settings.concurrency, workUnits.length)) },
     async () => {
-      while (queue.length) {
+      while (workUnits.length) {
         if (cancellation.cancelled || fatal) {
           return;
         }
-        const segment = queue.shift();
-        if (!segment) {
+        const unit = workUnits.shift();
+        if (!unit || !unit.length) {
           return;
         }
-        try {
-          const neighbors = findSegmentNeighbors(document_, segment);
-          await translateSegment({
+        if (unit.length > 1) {
+          const batchOk = await tryTranslateBatch({
             dispatcher,
-            systemPrompt,
             richSystemPrompt,
             documentTopic,
             page,
-            segment,
+            segments: unit,
             documentKey: document_.attachmentKey,
-            cacheKey: cachingEnabled
-              ? segmentCacheKey(document_, page, segment, {
-                  systemPrompt,
-                  contextKey: neighbors.cacheDiscriminator,
-                })
-              : null,
-            neighbors,
+            cachingEnabled,
+            systemPrompt,
+            document_,
+            glossaryEntries,
+            glossaryCacheTag,
             provider: dispatcher.id,
             settings,
             cancellation,
             callbacks,
           });
-          progress.done++;
-        } catch (error) {
+          if (batchOk) {
+            progress.done += unit.length;
+            emitAll();
+            continue;
+          }
           if (cancellation.cancelled) {
             return;
           }
-          const translationError =
-            error instanceof TranslationError
-              ? error
-              : new TranslationError(
-                  "unknown",
-                  error instanceof Error ? error.message : String(error),
-                );
-          progress.failed++;
-          segment.status = "failed";
-          segment.errorCode = translationError.code;
-          segment.updatedAt = Date.now();
-          callbacks.onSegmentUpdated?.(segment);
-          appendViewLog(
-            "error",
-            getString("log-segment-failed", {
-              args: {
-                page: pageIndex + 1,
-                ordinal: segment.ordinal + 1,
-                message: `${translationError.message} [${translationError.code}]`,
-              },
-            }),
-            attachmentID,
-          );
-          logger.warn(
-            MODULE,
-            `segment ${segment.ordinal + 1} of page ${pageIndex + 1} failed: ` +
-              `${translationError.code} - ${translationError.message}`,
-          );
-          // A bad key or an empty balance will fail every remaining request, so
-          // stop the page instead of burning quota on certain failures. Single-
-          // segment `bad_request` stays local so one awkward paragraph does not
-          // abort the rest of the page.
-          if (
-            translationError.code === "provider_unavailable" ||
-            translationError.code === "auth_failed" ||
-            translationError.code === "insufficient_balance" ||
-            translationError.code === "config_missing"
-          ) {
-            fatal = translationError;
+        }
+        for (const segment of unit) {
+          if (cancellation.cancelled || fatal) {
             return;
           }
-        } finally {
-          emitAll();
+          try {
+            const neighbors = findSegmentNeighbors(document_, segment);
+            await translateSegment({
+              dispatcher,
+              systemPrompt,
+              richSystemPrompt,
+              documentTopic,
+              page,
+              segment,
+              documentKey: document_.attachmentKey,
+              cacheKey: cachingEnabled
+                ? segmentCacheKey(document_, page, segment, {
+                    systemPrompt,
+                    contextKey:
+                      neighbors.cacheDiscriminator +
+                      glossaryCacheTag(segment.sourceText),
+                  })
+                : null,
+              neighbors,
+              glossaryEntries,
+              provider: dispatcher.id,
+              settings,
+              cancellation,
+              callbacks,
+            });
+            progress.done++;
+          } catch (error) {
+            if (cancellation.cancelled) {
+              return;
+            }
+            const translationError =
+              error instanceof TranslationError
+                ? error
+                : new TranslationError(
+                    "unknown",
+                    error instanceof Error ? error.message : String(error),
+                  );
+            progress.failed++;
+            segment.status = "failed";
+            segment.errorCode = translationError.code;
+            segment.updatedAt = Date.now();
+            callbacks.onSegmentUpdated?.(segment);
+            appendViewLog(
+              "error",
+              getString("log-segment-failed", {
+                args: {
+                  page: pageIndex + 1,
+                  ordinal: segment.ordinal + 1,
+                  message: `${translationError.message} [${translationError.code}]`,
+                },
+              }),
+              attachmentID,
+            );
+            logger.warn(
+              MODULE,
+              `segment ${segment.ordinal + 1} of page ${pageIndex + 1} failed: ` +
+                `${translationError.code} - ${translationError.message}`,
+            );
+            // A bad key or an empty balance will fail every remaining request, so
+            // stop the page instead of burning quota on certain failures. Single-
+            // segment `bad_request` stays local so one awkward paragraph does not
+            // abort the rest of the page.
+            if (
+              translationError.code === "provider_unavailable" ||
+              translationError.code === "auth_failed" ||
+              translationError.code === "insufficient_balance" ||
+              translationError.code === "config_missing"
+            ) {
+              fatal = translationError;
+              return;
+            }
+          } finally {
+            emitAll();
+          }
         }
       }
     },
@@ -731,6 +813,7 @@ interface TranslateSegmentArgs {
   /** Which backend this dispatcher is, for the cache's metadata. */
   provider: string;
   neighbors: SegmentNeighbors;
+  glossaryEntries?: readonly GlossaryEntry[];
   settings: ReturnType<typeof getTranslationSettings>;
   cancellation: Cancellation;
   callbacks: TranslatePageCallbacks;
@@ -840,15 +923,25 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
    * it works for the LLM providers too. The context around the segment stays
    * unmasked: it is only background for the model and is never rewritten here.
    */
+  const matchedGlossary = matchGlossaryTerms(
+    segment.sourceText,
+    args.glossaryEntries ?? [],
+  );
+  const glossaryBlock = formatGlossaryBlock(matchedGlossary);
+  const glossaryPrefix = glossaryBlock ? `${glossaryBlock}\n\n` : "";
+
   const { text: maskedSource, spans } = protectSymbolSpans(segment.sourceText);
   assignFormulaPlaceholders(segment.inlineFormulas ?? [], spans);
   const formulaMap = buildFormulaMap(spans, segment.inlineFormulas ?? []);
-  const userPrompt = buildUserPrompt({
-    sourceText: maskedSource,
-    ...sharedContext,
-  });
+  const userPrompt =
+    glossaryPrefix +
+    buildUserPrompt({
+      sourceText: maskedSource,
+      ...sharedContext,
+    });
   const repairedRichSource = repairFormulaPromptText(segment.sourceText);
   const richUserPrompt =
+    glossaryPrefix +
     buildUserPrompt({
       sourceText: repairedRichSource,
       ...sharedContext,
@@ -899,16 +992,67 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
     spans.length && !rich && response.structuredExpected
       ? parseStructuredFormulaResponse(response.targetText, spans.length)
       : null;
-  const renderText = rich
+  let renderText = rich
     ? rich.translation
     : stripLatexMarkup(structured?.translation ?? response.targetText);
-  const restored = rich
+  let restored = rich
     ? plainTextFromRich(rich.translation)
     : restoreSymbolSpans(renderText, spans);
+
+  // Placeholder integrity check & automatic one-shot retry when the model
+  // drops any protected formula placeholder `⟦k⟧`.
+  if (spans.length && !rich) {
+    const missing = findMissingPlaceholders(renderText, spans.length);
+    if (missing.length > 0) {
+      appendViewLog(
+        "info",
+        `第 ${page.pageIndex + 1} 页第 ${segment.ordinal + 1} 段缺失 ${missing.length} 个公式占位符，正在自动重试保护…`,
+        page.attachmentID,
+      );
+      try {
+        const reminder = `\n\nIMPORTANT: Your previous output omitted formula placeholder(s): ${missing.map((idx) => `\u27e6${idx}\u27e7`).join(", ")}. You MUST keep every placeholder verbatim.`;
+        await concurrencyGate.acquire(args.cancellation);
+        let retryResp;
+        try {
+          retryResp = await dispatcher.translate({
+            sourceText: maskedSource,
+            richSourceText: segment.sourceText,
+            systemPrompt,
+            richSystemPrompt,
+            userPrompt: userPrompt + reminder,
+            richUserPrompt,
+            formulaMap,
+            sourceLang: settings.sourceLang,
+            targetLang: settings.targetLang,
+            signal: args.cancellation,
+            maxOutputTokens: Math.min(8192, baseMaxTokens),
+          });
+        } finally {
+          concurrencyGate.release();
+        }
+        args.cancellation.throwIfCancelled();
+        const retryCandidate = stripLatexMarkup(retryResp.targetText);
+        const retryMissing = findMissingPlaceholders(
+          retryCandidate,
+          spans.length,
+        );
+        if (retryMissing.length < missing.length) {
+          renderText = retryCandidate;
+          restored = restoreSymbolSpans(renderText, spans);
+          appendViewLog(
+            "info",
+            retryMissing.length === 0
+              ? `第 ${page.pageIndex + 1} 页第 ${segment.ordinal + 1} 段公式占位符重试修复成功`
+              : `第 ${page.pageIndex + 1} 页第 ${segment.ordinal + 1} 段公式占位符部分恢复（剩余 ${retryMissing.length} 处）`,
+            page.attachmentID,
+          );
+        }
+      } catch {
+        // Keep the original readable translation on retry failure.
+      }
+    }
+  }
   if (spans.length && hasUnrestoredSpans(restored)) {
-    // The backend dropped or mangled a marker, so a formula came back missing.
-    // Keep the translation (it is still readable) but leave a trace to explain
-    // the gap instead of failing silently.
     logger.warn(
       MODULE,
       `provider ${args.provider} left ${spans.length} symbol placeholder(s) unrestored on page ${page.pageIndex + 1} segment ${segment.ordinal}`,
@@ -1025,6 +1169,162 @@ function applyFormulaMathML(
     if (formula) {
       formula.mathml = mathml[String(index)];
     }
+  }
+}
+
+export function findMissingPlaceholders(
+  text: string,
+  placeholderCount: number,
+): number[] {
+  const missing: number[] = [];
+  for (let i = 0; i < placeholderCount; i++) {
+    if (!text.includes(`\u27e6${i}\u27e7`)) {
+      missing.push(i);
+    }
+  }
+  return missing;
+}
+
+interface TryBatchArgs {
+  dispatcher: Dispatcher;
+  richSystemPrompt: string;
+  documentTopic: string;
+  page: PageRecord;
+  segments: SegmentRecord[];
+  documentKey: string;
+  cachingEnabled: boolean;
+  systemPrompt: string;
+  document_: AttachmentDocument;
+  glossaryEntries: readonly GlossaryEntry[];
+  glossaryCacheTag: (text: string) => string;
+  provider: string;
+  settings: ReturnType<typeof getTranslationSettings>;
+  cancellation: Cancellation;
+  callbacks: TranslatePageCallbacks;
+}
+
+async function tryTranslateBatch(args: TryBatchArgs): Promise<boolean> {
+  const { segments, page, settings } = args;
+  const combinedSource = segments.map((s) => s.sourceText).join("\n");
+  const matchedGlossary = matchGlossaryTerms(
+    combinedSource,
+    args.glossaryEntries,
+  );
+  const glossaryBlock = formatGlossaryBlock(matchedGlossary);
+
+  for (const seg of segments) {
+    seg.status = "translating";
+    seg.attempts++;
+    seg.updatedAt = Date.now();
+    args.callbacks.onSegmentUpdated?.(seg);
+  }
+
+  const payload = segments.map((seg, idx) => ({
+    id: idx,
+    text: repairFormulaPromptText(seg.sourceText),
+  }));
+  const batchPromptParts = [
+    ...(args.documentTopic
+      ? [`<document_topic>\n${args.documentTopic}\n</document_topic>`]
+      : []),
+    ...(glossaryBlock ? [glossaryBlock] : []),
+    "<segments_to_translate>",
+    JSON.stringify(payload, null, 2),
+    "</segments_to_translate>",
+    `Translate each item in <segments_to_translate> independently into ${targetLanguageName(settings.targetLang)} without merging or dropping items. Format genuine inline math with KaTeX $...$ delimiters.`,
+    `Return a single valid JSON object ONLY with exactly ${segments.length} strings in order: {"translations": ["...", ...]}. Double-escape all LaTeX backslashes.`,
+  ];
+  const richUserPrompt = batchPromptParts.join("\n\n");
+  const maxOut = Math.min(
+    8192,
+    Math.max(1200, Math.round(combinedSource.length * 3)),
+  );
+
+  try {
+    await concurrencyGate.acquire(args.cancellation);
+    let response;
+    try {
+      response = await args.dispatcher.translate({
+        sourceText: combinedSource,
+        richSourceText: combinedSource,
+        systemPrompt: args.systemPrompt,
+        richSystemPrompt: args.richSystemPrompt,
+        userPrompt: richUserPrompt,
+        richUserPrompt,
+        formulaMap: "",
+        sourceLang: settings.sourceLang,
+        targetLang: settings.targetLang,
+        signal: args.cancellation,
+        maxOutputTokens: maxOut,
+      });
+    } finally {
+      concurrencyGate.release();
+    }
+    args.cancellation.throwIfCancelled();
+
+    const cleaned = response.targetText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "");
+    const parsed = JSON.parse(cleaned) as { translations?: unknown };
+    if (
+      !parsed ||
+      !Array.isArray(parsed.translations) ||
+      parsed.translations.length !== segments.length ||
+      parsed.translations.some((t) => typeof t !== "string" || !t.trim())
+    ) {
+      appendViewLog(
+        "info",
+        `第 ${page.pageIndex + 1} 页批量翻译（${segments.length} 段）结构校验未通过，自动回退逐段翻译`,
+        page.attachmentID,
+      );
+      return false;
+    }
+
+    const now = Date.now();
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const richText = (parsed.translations[i] as string).trim();
+      seg.renderText = richText;
+      seg.targetText = plainTextFromRich(richText);
+      seg.richTextMode = true;
+      seg.status = "done";
+      seg.errorCode = null;
+      seg.updatedAt = now;
+      if (args.cachingEnabled) {
+        const neighbors = findSegmentNeighbors(args.document_, seg);
+        const ck = segmentCacheKey(args.document_, page, seg, {
+          systemPrompt: args.systemPrompt,
+          contextKey:
+            neighbors.cacheDiscriminator +
+            args.glossaryCacheTag(seg.sourceText),
+        });
+        putCached(args.documentKey, ck, {
+          targetText: seg.targetText,
+          renderText: seg.renderText,
+          richTextMode: true,
+          provider: args.provider,
+          model: response.model,
+          createdAt: now,
+        });
+      }
+      args.callbacks.onSegmentUpdated?.(seg);
+    }
+    appendViewLog(
+      "info",
+      `第 ${page.pageIndex + 1} 页批量合并翻译完成（${segments.length} 段/1 次请求）`,
+      page.attachmentID,
+    );
+    return true;
+  } catch (error) {
+    if (args.cancellation.cancelled) {
+      return false;
+    }
+    logger.debug(
+      MODULE,
+      `batch translation fallback on page ${page.pageIndex + 1}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
   }
 }
 

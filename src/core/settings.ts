@@ -38,6 +38,8 @@ export interface TranslationSettings {
   autoTranslatePage: boolean;
   /** Generate a compact AI summary automatically after translation (default off). */
   aiAutoSummary: boolean;
+  /** User-supplied CSV glossary (`source,target` per line). */
+  glossaryCsv: string;
   /** How many log lines the item pane's compact strip may show. */
   logLines: number;
 }
@@ -98,6 +100,7 @@ export function getTranslationSettings(): TranslationSettings {
     prefetchEnabled: getBoolean("prefetch.enabled", true),
     autoTranslatePage: getBoolean("translate.auto", false),
     aiAutoSummary: getBoolean("ai.autoSummary", false),
+    glossaryCsv: getString("translate.glossaryCsv", ""),
     logLines: Math.round(clamp(getNumber("ui.logLines", 5), 1, 15)),
   };
 }

@@ -455,6 +455,35 @@
     ></html:input>
   </hbox>
 
+  <html:details class="dsat-pref-details" style="margin-top: 8px">
+    <html:summary data-l10n-id="pref-glossary-header"></html:summary>
+    <description
+      class="pref-description dsat-pref-desc"
+      data-l10n-id="pref-glossary-desc"
+    ></description>
+    <hbox align="center" class="dsat-pref-actions">
+      <button
+        id="zotero-prefpane-__addonRef__-importglossary"
+        data-l10n-id="pref-glossary-import"
+      />
+      <button
+        id="zotero-prefpane-__addonRef__-clearglossary"
+        data-l10n-id="pref-glossary-clear"
+      />
+      <description
+        id="zotero-prefpane-__addonRef__-glossarystatus"
+        class="pref-description"
+      ></description>
+    </hbox>
+    <html:textarea
+      id="zotero-prefpane-__addonRef__-glossarycsv"
+      preference="translate.glossaryCsv"
+      rows="4"
+      style="width: 100%; box-sizing: border-box; font-family: monospace; font-size: 12px; margin-top: 4px"
+      placeholder="source,target&#10;AgentNet,AgentNet&#10;active matter,活性物质"
+    ></html:textarea>
+  </html:details>
+
   <hbox align="center" class="dsat-pref-actions">
     <button
       id="zotero-prefpane-__addonRef__-clearcache"

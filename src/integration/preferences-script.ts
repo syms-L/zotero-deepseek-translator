@@ -6,6 +6,7 @@ import {
   type ProbeResult,
 } from "../adapters/dispatcher";
 import { PROVIDER_DESCRIPTORS } from "../adapters/provider-registry";
+import { parseGlossaryCsv } from "../core/glossary";
 import { logger } from "../core/logger";
 import {
   clearApiKey,
@@ -51,6 +52,7 @@ export function registerPreferencesScript(win: Window): void {
   });
 
   bindApiKeyFields(win, doc);
+  bindGlossaryFields(win, doc);
 
   /**
    * Cache and usage maintenance.
@@ -74,6 +76,81 @@ export function registerPreferencesScript(win: Window): void {
   showUsageStatus(win);
 
   logger.debug(MODULE, "pane interactions bound");
+}
+
+function bindGlossaryFields(win: Window, doc: Document): void {
+  const textarea = doc.querySelector<HTMLTextAreaElement>(
+    `#zotero-prefpane-${config.addonRef}-glossarycsv`,
+  );
+  const updateCount = () => {
+    const raw =
+      textarea?.value ??
+      String(
+        Zotero.Prefs.get(`${config.prefsPrefix}.translate.glossaryCsv`, true) ??
+          "",
+      );
+    const count = parseGlossaryCsv(raw).length;
+    setStatusText(
+      win,
+      "glossarystatus",
+      count > 0 ? `已加载 ${count} 条术语` : "未配置术语",
+      "info",
+    );
+  };
+  if (textarea && !textarea.hasAttribute(BOUND_ATTR)) {
+    textarea.setAttribute(BOUND_ATTR, "1");
+    textarea.addEventListener("input", updateCount);
+  }
+  bindCommand(doc, "importglossary", () => {
+    void (async () => {
+      try {
+        const chromeWin = Zotero.getMainWindow() ?? win;
+        const fpParent =
+          (chromeWin as unknown as { browsingContext?: unknown })
+            .browsingContext ?? chromeWin;
+        const fp = Cc["@mozilla.org/filepicker;1"].createInstance(
+          Ci.nsIFilePicker,
+        );
+        fp.init(
+          fpParent as Parameters<typeof fp.init>[0],
+          "导入 CSV 术语表",
+          Ci.nsIFilePicker.modeOpen,
+        );
+        fp.appendFilter(
+          "CSV / 文本文件 (*.csv; *.tsv; *.txt)",
+          "*.csv;*.tsv;*.txt",
+        );
+        const picked = await new Promise<number>((resolve) => fp.open(resolve));
+        if (picked !== Ci.nsIFilePicker.returnOK || !fp.file?.path) {
+          return;
+        }
+        const content = await IOUtils.readUTF8(fp.file.path);
+        Zotero.Prefs.set(
+          `${config.prefsPrefix}.translate.glossaryCsv`,
+          content,
+          true,
+        );
+        if (textarea) {
+          textarea.value = content;
+        }
+        updateCount();
+      } catch (error) {
+        logger.warn(
+          MODULE,
+          `glossary import failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        setStatusText(win, "glossarystatus", "导入失败", "warn");
+      }
+    })();
+  });
+  bindCommand(doc, "clearglossary", () => {
+    Zotero.Prefs.set(`${config.prefsPrefix}.translate.glossaryCsv`, "", true);
+    if (textarea) {
+      textarea.value = "";
+    }
+    updateCount();
+  });
+  updateCount();
 }
 
 /**

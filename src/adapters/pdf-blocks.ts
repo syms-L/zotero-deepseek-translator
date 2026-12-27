@@ -91,7 +91,7 @@ export interface PageLayout {
  * web fonts.
  */
 const MATH_FONT =
-  /(CMMI|CMSY|CMEX|CMR\d*|MSAM|MSBM|Euler|EUSM|Symbol|MathematicalPi|STIX|XITS|LatinModern|mtmi|mtsy|MathJax|MJX|Dingbats)/i;
+  /(CMMI|CMSY|CMEX|CMR\d*|MSAM|MSBM|Euler|EUSM|Symbol|MathematicalPi|STIX|XITS|LatinModern|CambriaMath|Asana-?Math|TeXGyre\w*Math|LibertinusMath|MinionMath|MT-?Extra|EuclidMath|UniversalMath|AdvP4C4E|mtmi|mtsy|MathJax|MJX|Dingbats)/i;
 
 interface Line {
   top: number;
@@ -2754,11 +2754,28 @@ export function findInlineFormulaRuns(chars: TextChar[]): InlineFormulaRun[] {
       )
       .map((char) => char.fontName),
   );
-  const isSmall = (char: TextChar) => char.fontSize < bodySize * 0.72;
+  const bodyBaselines = sorted
+    .filter((char) => char.fontSize >= bodySize * 0.85)
+    .map((char) => char.baseline)
+    .sort((a, b) => a - b);
+  const dominantBaseline =
+    bodyBaselines.length > 0
+      ? bodyBaselines[Math.floor(bodyBaselines.length / 2)]
+      : sorted[0].baseline;
+  const isSuperscriptCitation = (char: TextChar): boolean =>
+    char.fontSize < bodySize * 0.84 &&
+    char.baseline < dominantBaseline - bodySize * 0.16 &&
+    /^[\d,\-\u2013\u2014\s]{1,12}$/.test(char.str.trim());
+  const isSmall = (char: TextChar) =>
+    !isSuperscriptCitation(char) &&
+    (char.fontSize < bodySize * 0.72 ||
+      (char.fontSize < bodySize * 0.84 &&
+        Math.abs(char.baseline - dominantBaseline) >= bodySize * 0.14));
   const isMath = (char: TextChar) =>
-    mathFonts.has(char.fontName) ||
-    hasMathSymbol(char.str) ||
-    hasArtifact(char.str);
+    !isSuperscriptCitation(char) &&
+    (mathFonts.has(char.fontName) ||
+      hasMathSymbol(char.str) ||
+      hasArtifact(char.str));
   const isKnownFunction = (char: TextChar): boolean =>
     /^(?:rank|det|trace|argmin|argmax)$/i.test(char.str.trim());
   const isFormulaAtom = (from: TextChar, char: TextChar): boolean => {

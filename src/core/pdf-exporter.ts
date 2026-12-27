@@ -1,9 +1,14 @@
 import { PDFDocument, rgb, type PDFFont } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
+import {
+  stripTranslatedTextFromPageStream,
+  type PdfBox,
+} from "./pdf-content-stream";
 import { stripLatexMarkup } from "./text-segmenter";
 import type { PageRecord, SegmentRecord } from "./types";
 import {
   collectFixedLayoutRegions,
+  findLeadInBoundary,
   finalizeBlockTop,
   hasVisibleTranslation,
   nextFixedTop,
@@ -423,9 +428,45 @@ export async function exportTranslatedPdf(
         });
       }
 
-      // Pass 1: erase all translated source rectangles first so later erasures
-      // never clip an earlier translated block that grew slightly downward.
-      for (const job of drawJobs) {
+      // Pass 1: strip translated English text directly from the PDF content
+      // stream so shaded abstract boxes, colored sidebars, borders, and vector
+      // backgrounds stay 100% intact. Fall back to a white cover rectangle only
+      // for blocks whose text lives inside nested Form XObjects.
+      const eraseBoxes: PdfBox[] = drawJobs.map((job) => {
+        const x0 = crop.x + job.eraseRect.x * scaleX;
+        const y0 =
+          crop.y +
+          crop.height -
+          (job.eraseRect.y + job.eraseRect.height) * scaleY;
+        return {
+          x0,
+          y0,
+          x1: x0 + job.eraseRect.width * scaleX,
+          y1: y0 + job.eraseRect.height * scaleY,
+        };
+      });
+      const protectedBoxes: PdfBox[] = fixedRegions.map((r) => {
+        const x0 = crop.x + r.x * scaleX;
+        const y0 = crop.y + crop.height - (r.y + r.height) * scaleY;
+        return {
+          x0,
+          y0,
+          x1: x0 + r.width * scaleX,
+          y1: y0 + r.height * scaleY,
+        };
+      });
+      const streamStripped = stripTranslatedTextFromPageStream(
+        translatedDoc,
+        pdfPage,
+        eraseBoxes,
+        protectedBoxes,
+      );
+
+      for (let jobIdx = 0; jobIdx < drawJobs.length; jobIdx++) {
+        if (streamStripped.has(jobIdx)) {
+          continue;
+        }
+        const job = drawJobs[jobIdx];
         const ex = crop.x + job.eraseRect.x * scaleX - ERASE_PAD;
         const ey =
           crop.y +
@@ -442,10 +483,15 @@ export async function exportTranslatedPdf(
         });
       }
 
-      // Pass 2: draw vector CJK text in exact PDF coordinates.
+      // Pass 2: draw vector CJK text in exact PDF coordinates (with true
+      // raised/lowered sub/superscripts and run-in bold lead-ins).
       const inkColor = rgb(0.11, 0.125, 0.15);
       for (const job of drawJobs) {
         const scaledFs = job.fontSize * scaleY;
+        let boldCharsRemaining =
+          job.segment.leadInBold && !job.segment.bold
+            ? findLeadInBoundary(job.lines.join(""))
+            : 0;
         for (let lineIdx = 0; lineIdx < job.lines.length; lineIdx++) {
           const lineText = job.lines[lineIdx];
           if (!lineText) {
@@ -471,14 +517,44 @@ export async function exportTranslatedPdf(
                 : run.script === "sub"
                   ? -scaledFs * 0.2
                   : 0;
-            pdfPage.drawText(run.text, {
-              x: curX,
-              y: pdfY + yShift,
-              size: runSize,
-              font: job.font,
-              color: inkColor,
-            });
-            curX += job.font.widthOfTextAtSize(run.text, runSize);
+            const useBold = !isScript && boldCharsRemaining > 0;
+            if (useBold && run.text.length > boldCharsRemaining) {
+              const head = run.text.slice(0, boldCharsRemaining);
+              const tail = run.text.slice(boldCharsRemaining);
+              pdfPage.drawText(head, {
+                x: curX,
+                y: pdfY + yShift,
+                size: runSize,
+                font: boldFont,
+                color: inkColor,
+              });
+              curX += boldFont.widthOfTextAtSize(head, runSize);
+              pdfPage.drawText(tail, {
+                x: curX,
+                y: pdfY + yShift,
+                size: runSize,
+                font: job.font,
+                color: inkColor,
+              });
+              curX += job.font.widthOfTextAtSize(tail, runSize);
+              boldCharsRemaining = 0;
+            } else {
+              const activeFont = useBold ? boldFont : job.font;
+              pdfPage.drawText(run.text, {
+                x: curX,
+                y: pdfY + yShift,
+                size: runSize,
+                font: activeFont,
+                color: inkColor,
+              });
+              curX += activeFont.widthOfTextAtSize(run.text, runSize);
+              if (useBold) {
+                boldCharsRemaining = Math.max(
+                  0,
+                  boldCharsRemaining - run.text.length,
+                );
+              }
+            }
           }
         }
         translatedBlocks++;
