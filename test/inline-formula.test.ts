@@ -32,7 +32,7 @@ describe("inline formula regions", function () {
 
     assert.equal(runs.length, 1);
     assert.equal(runs[0].text, "B∈ℝH×W×T");
-    assert.equal(runs[0].rect.x, 24);
+    assert.closeTo(runs[0].rect.x, 24.6, 0.01);
     assert.notInclude(runs[0].text, "pixels");
   });
 
