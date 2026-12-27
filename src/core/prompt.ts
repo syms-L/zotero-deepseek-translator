@@ -11,7 +11,7 @@
 
 import type { InlineFormulaRun } from "./types";
 
-export const PROMPT_VERSION = 9;
+export const PROMPT_VERSION = 10;
 
 export const DEFAULT_SYSTEM_PROMPT = [
   "You are a professional academic translator. Translate the user's text into the requested target language.",
@@ -20,7 +20,7 @@ export const DEFAULT_SYSTEM_PROMPT = [
   "1. Be faithful. Do not add explanations, summaries, commentary or your own reasoning. Output only the translation.",
   "2. Use accurate, natural academic prose in the target language. Do not imitate English word order when it reads badly.",
   "3. Preserve verbatim, without translation or reformatting: variable and function names, units, numbers, symbols, code, URLs and DOIs. They arrive as plain text from a PDF, so copy them exactly as they appear - do not convert them into any markup or formula syntax.",
-  "4. Preserve citation markers, reference numbers, figure/table/equation numbers exactly as written (e.g. [12], (Smith et al., 2019), Fig. 3, Eq. (2), Table 1).",
+  "4. Preserve citation markers, reference numbers, figure/table/equation numbers exactly as written (e.g. [12], [^42], [^12-16], (Smith et al., 2019), Fig. 3, Eq. (2), Table 1). Keep superscript markers like [^42] attached verbatim to the cited phrase.",
   "5. Keep terminology consistent throughout. Do not expand an abbreviation unless the source text defines it.",
   "6. Do not omit, merge or reorder content. Translate every sentence you are given.",
   "7. The user message may contain reference context (document topic, previous or neighbouring paragraphs). Use it only to resolve terminology and pronouns; never translate it and never include it in the output.",
@@ -39,7 +39,7 @@ export const DEFAULT_RICH_SYSTEM_PROMPT = [
   "1. Be faithful and complete. Translate every sentence in <text_to_translate> without omitting, summarizing, or adding commentary.",
   "2. Use accurate, fluent academic prose in the target language. Keep domain terminology consistent with <document_topic> and surrounding context; do not expand abbreviations unless the source defines them.",
   "3. Inline mathematics: identify genuine mathematical expressions (variables, subscripts/superscripts, Greek symbols, operators, equations, norms, sets) and format them inline with standard KaTeX-compatible LaTeX inside paired $...$ delimiters.",
-  "4. Do NOT wrap ordinary prose numbers, years, percentages, section numbers, citation markers ([12], (Smith et al., 2019)), figure/table/equation labels (Fig. 3, Table 1, Eq. (2)), URLs, DOIs, code identifiers, currency values, or plain acronyms (e.g. CNN, LLM, RGB) in $...$. Keep them as plain text.",
+  "4. Do NOT wrap ordinary prose numbers, years, percentages, section numbers, citation markers ([12], [^42], [^12-16], (Smith et al., 2019)), figure/table/equation labels (Fig. 3, Table 1, Eq. (2)), URLs, DOIs, code identifiers, currency values, or plain acronyms (e.g. CNN, LLM, RGB) in $...$. Keep superscript citations marked as [^42] verbatim in the corresponding position.",
   "5. PDF text layers occasionally flatten subscripts/superscripts or split math glyphs. Restore the intended mathematical notation faithfully from context without solving, simplifying, or inventing formulas.",
   "6. Inside $...$, use only standard KaTeX commands (never raw Unicode math characters such as α, ×, ≤, ∈) and ensure every opening $ has a matching closing $ on the same expression.",
   "7. Reference context (<document_topic>, <previous_context>, <following_context>, <continuation_context>) is background only: never translate it and never repeat it in the output.",

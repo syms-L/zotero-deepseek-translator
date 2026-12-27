@@ -2595,12 +2595,28 @@ function makeLine(
   }>,
 ): Line {
   chars.sort((a, b) => a.x - b.x);
+  const dominantSize = dominantFontSize(chars);
+  const bodyBaselines = chars
+    .filter((c) => c.fontSize >= dominantSize * 0.85)
+    .map((c) => c.baseline)
+    .sort((a, b) => a - b);
+  const dominantBaseline =
+    bodyBaselines.length > 0
+      ? bodyBaselines[Math.floor(bodyBaselines.length / 2)]
+      : (chars[0]?.baseline ?? 0);
+  const isSupCiteChar = (c: TextChar): boolean =>
+    c.fontSize < dominantSize * 0.84 &&
+    c.baseline < dominantBaseline - dominantSize * 0.16 &&
+    /^[\d,\-\u2013\u2014\s]+$/.test(c.str.trim()) &&
+    /\d/.test(c.str);
+
   let text = "";
   let previousEnd: number | null = null;
   let mathFont = false;
   let minSize = Number.POSITIVE_INFINITY;
   let maxSize = 0;
-  for (const char of chars) {
+  for (let ci = 0; ci < chars.length; ci++) {
+    const char = chars[ci];
     if (previousEnd !== null) {
       const gap = char.x - previousEnd;
       // pdf.js usually keeps spaces in `str`; this only repairs the gaps it
@@ -2608,6 +2624,33 @@ function makeLine(
       if (gap > char.fontSize * 0.25 && !text.endsWith(" ")) {
         text += " ";
       }
+    }
+    // Preserve superscript numeric citations (e.g. "Ising model42" -> "Ising model[^42]")
+    // when immediately following a multi-letter word or closing punctuation.
+    if (
+      isSupCiteChar(char) &&
+      /(?:[A-Za-z]{2,}|[)"'”’\].,;:])$/.test(text.trimEnd())
+    ) {
+      let cite = char.str.trim();
+      let endIdx = ci;
+      while (
+        endIdx + 1 < chars.length &&
+        chars[endIdx + 1].fontSize < dominantSize * 0.84 &&
+        chars[endIdx + 1].baseline < dominantBaseline - dominantSize * 0.16 &&
+        /^[\d,\-\u2013\u2014\s]+$/.test(chars[endIdx + 1].str.trim()) &&
+        chars[endIdx + 1].x - chars[endIdx].x1 <= dominantSize * 0.5
+      ) {
+        endIdx++;
+        cite += chars[endIdx].str.trim();
+      }
+      text = text.trimEnd() + `[^${cite}]`;
+      previousEnd = chars[endIdx].x1;
+      for (let k = ci; k <= endIdx; k++) {
+        minSize = Math.min(minSize, chars[k].fontSize);
+        maxSize = Math.max(maxSize, chars[k].fontSize);
+      }
+      ci = endIdx;
+      continue;
     }
     text += char.str;
     previousEnd = char.x1;
@@ -2617,17 +2660,6 @@ function makeLine(
     minSize = Math.min(minSize, char.fontSize);
     maxSize = Math.max(maxSize, char.fontSize);
   }
-  /**
-   * The line's type size.
-   *
-   * Use the size most of the line is set in rather than its tallest glyph.
-   * Drop caps and a single enlarged summation or operator are both exceptions
-   * to the body's type size. Taking the maximum made such a glyph look like a
-   * change of paragraph type size and cut a prose block immediately after it.
-   * A heading remains a heading because all of its ordinary glyphs share the
-   * larger size, so the same dominant-size rule still reports that size.
-   */
-  const dominantSize = dominantFontSize(chars);
   /**
    * The font the line is *mostly* set in, weighted by the text each glyph
    * contributes.

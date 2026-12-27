@@ -126,6 +126,26 @@ html.dsat-reader-theme-root[data-color-scheme="dark"] {
   text-indent: 0;
 }
 
+.dsat-ws-rich-block .dsat-ws-katex .katex-mathml {
+  user-select: none;
+  pointer-events: none;
+}
+
+.dsat-ws-rich-block .dsat-ws-cite {
+  font-size: 0.72em;
+  line-height: 0;
+  vertical-align: super;
+  margin-left: 0.06em;
+  color: var(--accent-blue, #2563eb);
+  font-weight: 500;
+}
+
+.dsat-ws-text-layer > span,
+.dsat-ws-target-text-layer > span {
+  pointer-events: auto;
+  user-select: text;
+}
+
 .dsat-ws-rich-block.dsat-ws-highlight-match {
   outline: 2px solid var(--accent-blue, #0a66c2);
   outline-offset: 2px;

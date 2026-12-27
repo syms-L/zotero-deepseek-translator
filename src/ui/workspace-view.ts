@@ -535,6 +535,7 @@ export function createWorkspaceView(
       inset: "0",
       overflow: "visible",
       pointerEvents: "none",
+      zIndex: "3",
     });
     const textLayer = createHtmlElement(doc, "div", {
       className: "dsat-ws-text-layer",
@@ -544,6 +545,8 @@ export function createWorkspaceView(
       inset: "0",
       overflow: "hidden",
       lineHeight: "1",
+      pointerEvents: "none",
+      zIndex: "2",
     });
     textLayer.style.userSelect = "text";
     const mathLayer = createHtmlElement(doc, "div", {
@@ -3516,7 +3519,8 @@ function buildSkeleton(
     inset: "0",
     overflow: "hidden",
     lineHeight: "1",
-    userSelect: "text",
+    pointerEvents: "none",
+    zIndex: "2",
   });
   const targetMathLayer = createHtmlElement(doc, "div", {
     className: "dsat-ws-math-layer",
@@ -3777,6 +3781,9 @@ export function renderRichTranslationLayer(
       whiteSpace: "normal",
       textIndent: `${Math.max(0, segment.indent * scale)}px`,
       textRendering: "optimizeLegibility",
+      pointerEvents: "auto",
+      userSelect: "text",
+      cursor: "text",
     });
     block.style.setProperty("-webkit-font-smoothing", "antialiased");
     if (useJustify) {
@@ -4107,7 +4114,7 @@ export function appendRichText(
         );
       }
       if (beforeText) {
-        root.append(doc.createTextNode(beforeText));
+        appendTextWithCitations(doc, root, beforeText);
       }
     }
 
@@ -4148,8 +4155,36 @@ export function appendRichText(
       );
     }
     if (tailText) {
-      root.append(doc.createTextNode(tailText));
+      appendTextWithCitations(doc, root, tailText);
     }
+  }
+}
+
+/**
+ * Renders plain prose while converting superscript citation markers (`[^42]`,
+ * `[^12–16]`) into clean raised `<sup>` elements matching academic journals.
+ */
+function appendTextWithCitations(
+  doc: Document,
+  root: HTMLElement,
+  text: string,
+): void {
+  const citeRe = /\[\^([\d,\-\u2013\u2014\s]+)\]/g;
+  let pos = 0;
+  let m: RegExpExecArray | null;
+  while ((m = citeRe.exec(text))) {
+    if (m.index > pos) {
+      root.append(doc.createTextNode(text.slice(pos, m.index)));
+    }
+    const sup = createHtmlElement(doc, "sup", {
+      className: "dsat-ws-cite",
+      text: m[1].trim(),
+    });
+    root.append(sup);
+    pos = m.index + m[0].length;
+  }
+  if (pos < text.length) {
+    root.append(doc.createTextNode(text.slice(pos)));
   }
 }
 

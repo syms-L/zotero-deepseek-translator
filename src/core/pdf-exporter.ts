@@ -79,22 +79,35 @@ function normalizeExportText(raw: string): string {
   const withoutDollar = raw
     .replace(/\$\$([\s\S]*?)\$\$/g, "$1")
     .replace(/(?<!\\)\$(?!\s)([^$\n]+?)(?<!\s)\$/g, "$1")
-    .replace(/\\\$/g, "$");
-  // Convert known LaTeX symbols and unescape braces/dots while preserving
-  // `_{...}`, `^{...}`, `_x`, `^x` markers so drawStyledPdfLine can render true
-  // raised superscripts and lowered subscripts in the exported vector PDF.
-  return withoutDollar
+    .replace(/\\\$/g, "$")
+    // Convert superscript citation markers `[^42]` -> `^{42}` for vector superscript rendering.
+    .replace(/\[\^([\d,\-\u2013\u2014\s]+)\]/g, "^{$1}");
+
+  let text = withoutDollar
     .replace(/\\\{/g, "{")
     .replace(/\\\}/g, "}")
     .replace(/\\(?:ldots|cdots|dots|vdots|ddots)\b/g, "...")
     .replace(/\\(?:quad|qquad)\b/g, " ")
     .replace(/\\[,;:!\s]/g, " ")
     .replace(/\\left(?=[([|.{])/g, "")
-    .replace(/\\right(?=[)\]|.}])/g, "")
-    .replace(
-      /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mbox|operatorname|textrm|textit|textbf)\s*\{([^{}]*)\}/g,
-      "$1",
-    )
+    .replace(/\\right(?=[)\]|.}])/g, "");
+
+  // Iteratively unwrap nested LaTeX formatting/accent commands and simple fractions.
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = text;
+    text = text
+      .replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "($1)/($2)")
+      .replace(/\\sqrt\s*\{([^{}]*)\}/g, "√($1)")
+      .replace(
+        /\\(?:text|mathrm|mathbf|mathit|mathsf|mathtt|mbox|operatorname\*?|textrm|textit|textbf|boldsymbol|bm|mathcal|mathbb|mathfrak|mathscr|bar|overline|underline|hat|widehat|tilde|widetilde|vec|dot|ddot|check|acute|grave|breve)\s*\{([^{}]*)\}/g,
+        "$1",
+      );
+    if (text === prev) {
+      break;
+    }
+  }
+
+  return text
     .replace(/\\([A-Za-z]+)/g, (match, name) => stripLatexMarkup(match) || name)
     .replace(/[\r\n]+/g, " ")
     .replace(/\s+/g, " ")
@@ -115,7 +128,7 @@ function parseScriptRuns(text: string): PdfScriptRun[] {
     if (match.index > cursor) {
       runs.push({ text: text.slice(cursor, match.index), script: "normal" });
     }
-    const content = match[2] ?? match[3] ?? "";
+    const content = (match[2] ?? match[3] ?? "").replace(/[_^]/g, "");
     if (content) {
       runs.push({
         text: content,
