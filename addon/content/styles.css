@@ -146,14 +146,11 @@ html.dsat-reader-theme-root[data-color-scheme="dark"] {
   user-select: text;
 }
 
-.dsat-ws-rich-block.dsat-ws-highlight-match {
-  outline: 2px solid var(--accent-blue, #0a66c2);
-  outline-offset: 2px;
+.dsat-ws-cross-highlight {
+  background: rgba(255, 208, 40, 0.34);
   border-radius: 3px;
-  box-shadow: 0 0 0 4px rgba(10, 102, 194, 0.14);
-  transition:
-    box-shadow 0.18s ease,
-    outline-color 0.18s ease;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
 }
 
 .dsat-ws-toolbar {

@@ -109,6 +109,15 @@ function applyLayout(
   Object.assign(element.style, style);
 }
 
+export interface CrossHighlightTarget {
+  pageIndex: number;
+  /** Normalized page coordinates in [0, 1] (top-left origin). */
+  nx0: number;
+  ny0: number;
+  nx1: number;
+  ny1: number;
+}
+
 export interface WorkspaceView {
   readonly attachmentID: number;
   destroy(): void;
@@ -121,6 +130,7 @@ export interface WorkspaceView {
   setScrollRatio(ratio: number): void;
   zoomBy(factor: number): void;
   setReaderTheme(theme: ReaderThemePalette): void;
+  setCrossHighlight(target: CrossHighlightTarget | null): void;
 }
 
 export interface WorkspaceScrollPosition {
@@ -160,6 +170,8 @@ export interface WorkspaceViewOptions {
   ) => void;
   /** Called when the user Ctrl/Command-wheel zooms the translated page. */
   onTranslationZoom?: (factor: number) => void;
+  /** Called when the user selects text on the translated pane for opposite-pane highlight. */
+  onTranslatedSelectionChange?: (targets: CrossHighlightTarget[]) => void;
   readerTheme?: ReaderThemePalette;
   /** Cap high-DPI canvas work; hybrid mode uses a slightly lower cap. */
   maxDevicePixelRatio?: number;
@@ -2795,24 +2807,168 @@ export function createWorkspaceView(
     elements.targetBody.focus({ preventScroll: true });
   });
 
-  elements.targetBody.addEventListener("mouseup", () => {
-    const sel = doc.defaultView?.getSelection?.();
-    const anchor = sel?.anchorNode;
-    const prev = elements.targetBody.querySelectorAll(
-      ".dsat-ws-highlight-match",
+  function clearCrossHighlights(): void {
+    const existing = elements.targetBody.querySelectorAll(
+      ".dsat-ws-cross-highlight",
     );
-    for (const el of Array.from(prev) as Element[]) {
-      el.classList.remove("dsat-ws-highlight-match");
+    for (const el of Array.from(existing) as Element[]) {
+      el.remove();
     }
-    if (!anchor || !sel || sel.isCollapsed) {
+  }
+
+  function setCrossHighlight(target: CrossHighlightTarget | null): void {
+    clearCrossHighlights();
+    if (!target || !document_ || destroyed) {
       return;
     }
-    const node =
-      anchor.nodeType === 1 ? (anchor as Element) : anchor.parentElement;
-    const block = node?.closest?.(".dsat-ws-rich-block");
-    if (block) {
-      block.classList.add("dsat-ws-highlight-match");
+    const page = document_.pages[target.pageIndex];
+    if (!page || page.width <= 0 || page.height <= 0) {
+      return;
     }
+    const host =
+      continuousMode && continuousSlots[target.pageIndex]
+        ? continuousSlots[target.pageIndex].host
+        : target.pageIndex === pageIndex
+          ? elements.targetPage
+          : null;
+    if (!host) {
+      return;
+    }
+    const scale =
+      continuousMode && continuousSlots[target.pageIndex]
+        ? continuousSlots[target.pageIndex].renderedScale
+        : lastTranslatedScale;
+    if (!scale || scale <= 0) {
+      return;
+    }
+    const selX0 = target.nx0 * page.width;
+    const selX1 = target.nx1 * page.width;
+    const selY0 = target.ny0 * page.height;
+    const selY1 = target.ny1 * page.height;
+
+    const matched = page.segments.filter((seg) => {
+      if (!hasVisibleTranslation(seg, hiddenSegments)) {
+        return false;
+      }
+      const r = seg.rect;
+      const overlapX = Math.min(r.x + r.width, selX1) - Math.max(r.x, selX0);
+      const overlapY = Math.min(r.y + r.height, selY1) - Math.max(r.y, selY0);
+      return overlapX > 2 && overlapY > 2;
+    });
+
+    for (const seg of matched) {
+      const r = seg.rect;
+      const segH = Math.max(1, r.height);
+      const ratioStart = Math.max(0, Math.min(0.95, (selY0 - r.y) / segH));
+      const ratioEnd = Math.max(
+        ratioStart + 0.08,
+        Math.min(1, (selY1 - r.y) / segH),
+      );
+      const blockEl = host.querySelector<HTMLElement>(
+        `.dsat-ws-rich-block[data-segment-id="${CSS.escape(seg.segmentID)}"]`,
+      );
+      let left: number;
+      let width: number;
+      let top: number;
+      let height: number;
+      if (blockEl) {
+        left = blockEl.offsetLeft;
+        width = blockEl.offsetWidth;
+        const bh = Math.max(10, blockEl.offsetHeight);
+        top = blockEl.offsetTop + bh * ratioStart;
+        height = Math.max(12, bh * (ratioEnd - ratioStart));
+      } else {
+        left = r.x * scale;
+        width = r.width * scale;
+        const bh = Math.max(10, r.height * scale);
+        top = r.y * scale + bh * ratioStart;
+        height = Math.max(12, bh * (ratioEnd - ratioStart));
+      }
+      const overlay = createHtmlElement(doc, "div", {
+        className: "dsat-ws-cross-highlight",
+      });
+      applyLayout(overlay, {
+        position: "absolute",
+        left: `${Math.max(0, left - 2)}px`,
+        top: `${Math.max(0, top - 1)}px`,
+        width: `${width + 4}px`,
+        height: `${height + 2}px`,
+        pointerEvents: "none",
+        zIndex: "4",
+      });
+      host.append(overlay);
+    }
+  }
+
+  elements.targetBody.addEventListener("mouseup", () => {
+    clearCrossHighlights();
+    const sel = doc.defaultView?.getSelection?.();
+    if (!sel || sel.isCollapsed || !sel.rangeCount || !document_) {
+      options.onTranslatedSelectionChange?.([]);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const rangeRect = range.getBoundingClientRect();
+    if (rangeRect.width < 2 && rangeRect.height < 2) {
+      options.onTranslatedSelectionChange?.([]);
+      return;
+    }
+    const blocks = elements.targetBody.querySelectorAll<HTMLElement>(
+      ".dsat-ws-rich-block[data-segment-id]",
+    );
+    const targets: CrossHighlightTarget[] = [];
+    for (const block of Array.from(blocks) as HTMLElement[]) {
+      const bRect = block.getBoundingClientRect();
+      const ox =
+        Math.min(bRect.right, rangeRect.right) -
+        Math.max(bRect.left, rangeRect.left);
+      const oy =
+        Math.min(bRect.bottom, rangeRect.bottom) -
+        Math.max(bRect.top, rangeRect.top);
+      if (ox <= 1 || oy <= 1) {
+        continue;
+      }
+      const segId = block.getAttribute("data-segment-id");
+      if (!segId) {
+        continue;
+      }
+      let foundSeg: SegmentRecord | null = null;
+      let foundPage: PageRecord | null = null;
+      for (const p of document_.pages) {
+        const hit = p.segments.find((s) => s.segmentID === segId);
+        if (hit) {
+          foundSeg = hit;
+          foundPage = p;
+          break;
+        }
+      }
+      if (
+        !foundSeg ||
+        !foundPage ||
+        foundPage.width <= 0 ||
+        foundPage.height <= 0
+      ) {
+        continue;
+      }
+      const bh = Math.max(1, bRect.height);
+      const ratioStart = Math.max(
+        0,
+        Math.min(0.95, (rangeRect.top - bRect.top) / bh),
+      );
+      const ratioEnd = Math.max(
+        ratioStart + 0.08,
+        Math.min(1, (rangeRect.bottom - bRect.top) / bh),
+      );
+      const r = foundSeg.rect;
+      targets.push({
+        pageIndex: foundPage.pageIndex,
+        nx0: Math.max(0, r.x / foundPage.width),
+        nx1: Math.min(1, (r.x + r.width) / foundPage.width),
+        ny0: Math.max(0, (r.y + r.height * ratioStart) / foundPage.height),
+        ny1: Math.min(1, (r.y + r.height * ratioEnd) / foundPage.height),
+      });
+    }
+    options.onTranslatedSelectionChange?.(targets);
   });
   // Re-render at the new width so the page keeps fitting its pane.
   // ResizeObserver is not part of the add-on sandbox's global scope, so the
@@ -3090,6 +3246,7 @@ export function createWorkspaceView(
         scheduleTranslatedPageRender();
       }
     },
+    setCrossHighlight,
   };
 }
 

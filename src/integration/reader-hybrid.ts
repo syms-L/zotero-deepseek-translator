@@ -12,6 +12,7 @@ import {
 import { logger } from "../core/logger";
 import {
   createWorkspaceView,
+  type CrossHighlightTarget,
   type WorkspaceScrollPosition,
   type WorkspaceView,
 } from "../ui/workspace-view";
@@ -484,6 +485,11 @@ async function attachHybridPane(
           },
         );
       },
+      onTranslatedSelectionChange: (targets) => {
+        if (!onlyTranslation) {
+          renderNativeCrossHighlights(reader, targets);
+        }
+      },
     });
     translationView = view;
     const previousRollback = rollback;
@@ -520,8 +526,17 @@ async function attachHybridPane(
         suppressZoomEcho = false;
       }, 80);
     });
+    const selectionCleanup = observeReaderSelection(reader, (target) => {
+      if (onlyTranslation) {
+        return;
+      }
+      clearNativeCrossHighlights(reader);
+      view.setCrossHighlight(target);
+    });
     const rollbackTheme = rollback;
     rollback = (): void => {
+      clearNativeCrossHighlights(reader);
+      selectionCleanup.destroy();
       themeCleanup.destroy();
       zoomCleanup.destroy();
       rollbackTheme();
@@ -882,6 +897,133 @@ function observeReaderZoom(
     destroy(): void {
       for (const unsubscribe of subscriptions) {
         unsubscribe();
+      }
+    },
+  };
+}
+
+function clearNativeCrossHighlights(reader: _ZoteroTypes.ReaderInstance): void {
+  for (const primary of [true, false]) {
+    const view = (
+      primary
+        ? reader._internalReader?._primaryView
+        : reader._internalReader?._secondaryView
+    ) as _ZoteroTypes.Reader.PDFView | undefined;
+    const doc = view?._iframeWindow?.document;
+    if (!doc) {
+      continue;
+    }
+    const nodes = doc.querySelectorAll(".dsat-native-cross-highlight");
+    for (const node of Array.from(nodes) as Element[]) {
+      node.remove();
+    }
+  }
+}
+
+function renderNativeCrossHighlights(
+  reader: _ZoteroTypes.ReaderInstance,
+  targets: readonly CrossHighlightTarget[],
+): void {
+  clearNativeCrossHighlights(reader);
+  if (!targets.length) {
+    return;
+  }
+  const app = getActivePdfApplication(reader);
+  if (!app?.pdfViewer) {
+    return;
+  }
+  for (const target of targets) {
+    const pageView = app.pdfViewer.getPageView?.(target.pageIndex);
+    const pageEl = pageView?.div as HTMLElement | null | undefined;
+    const doc = pageEl?.ownerDocument;
+    if (!pageEl || !doc) {
+      continue;
+    }
+    const overlay = doc.createElement("div");
+    overlay.className = "dsat-native-cross-highlight";
+    Object.assign(overlay.style, {
+      position: "absolute",
+      left: `${(target.nx0 * 100).toFixed(3)}%`,
+      top: `${(target.ny0 * 100).toFixed(3)}%`,
+      width: `${((target.nx1 - target.nx0) * 100).toFixed(3)}%`,
+      height: `${((target.ny1 - target.ny0) * 100).toFixed(3)}%`,
+      background: "rgba(255, 208, 40, 0.34)",
+      borderRadius: "3px",
+      pointerEvents: "none",
+      zIndex: "4",
+    });
+    pageEl.append(overlay);
+  }
+}
+
+function observeReaderSelection(
+  reader: _ZoteroTypes.ReaderInstance,
+  listener: (target: CrossHighlightTarget | null) => void,
+): ResourceCleanup {
+  const cleanups: Array<() => void> = [];
+  for (const primary of [true, false]) {
+    const view = (
+      primary
+        ? reader._internalReader?._primaryView
+        : reader._internalReader?._secondaryView
+    ) as _ZoteroTypes.Reader.PDFView | undefined;
+    const win = view?._iframeWindow;
+    const doc = win?.document;
+    if (!win || !doc) {
+      continue;
+    }
+    const onMouseUp = (): void => {
+      const sel = win.getSelection?.();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) {
+        listener(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const rRect = range.getBoundingClientRect();
+      if (rRect.width < 2 && rRect.height < 2) {
+        listener(null);
+        return;
+      }
+      const node =
+        range.startContainer.nodeType === 1
+          ? (range.startContainer as Element)
+          : range.startContainer.parentElement;
+      const pageEl = node?.closest?.(".page[data-page-number]") as
+        | HTMLElement
+        | null
+        | undefined;
+      if (!pageEl) {
+        listener(null);
+        return;
+      }
+      const pageNumber = Number(pageEl.getAttribute("data-page-number"));
+      if (!Number.isFinite(pageNumber) || pageNumber < 1) {
+        listener(null);
+        return;
+      }
+      const pRect = pageEl.getBoundingClientRect();
+      if (pRect.width <= 0 || pRect.height <= 0) {
+        listener(null);
+        return;
+      }
+      listener({
+        pageIndex: pageNumber - 1,
+        nx0: Math.max(0, Math.min(1, (rRect.left - pRect.left) / pRect.width)),
+        nx1: Math.max(0, Math.min(1, (rRect.right - pRect.left) / pRect.width)),
+        ny0: Math.max(0, Math.min(1, (rRect.top - pRect.top) / pRect.height)),
+        ny1: Math.max(
+          0,
+          Math.min(1, (rRect.bottom - pRect.top) / pRect.height),
+        ),
+      });
+    };
+    doc.addEventListener("mouseup", onMouseUp, true);
+    cleanups.push(() => doc.removeEventListener("mouseup", onMouseUp, true));
+  }
+  return {
+    destroy(): void {
+      for (const fn of cleanups) {
+        fn();
       }
     },
   };
