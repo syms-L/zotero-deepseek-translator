@@ -11,6 +11,8 @@ pref-reader-layout-hybrid =
 pref-reader-layout-classic =
     .label = 经典自绘双栏
 pref-reader-layout-desc = 混合模式保留 Zotero 原生 PDF 的选择、搜索、目录、链接、高亮和笔记能力；遇到兼容问题时可以切回经典双栏。
+pref-selection-popup = 启用左侧划词弹窗翻译
+pref-selection-popup-desc = 在左侧原生 PDF 中划词时调用 API 在弹窗底部显示译文（会额外消耗 token，默认关闭）。
 
 pref-maintenance-header = 维护
 pref-api-header = API 设置

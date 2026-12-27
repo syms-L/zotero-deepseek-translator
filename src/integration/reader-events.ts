@@ -99,12 +99,13 @@ export function refreshReaderToolbarButtons(): void {
 function renderSelectionTranslation(
   event: _ZoteroTypes.Reader.EventParams<"renderTextSelectionPopup">,
 ): void {
-  if (!isPluginEnabled()) {
+  const settings = getTranslationSettings();
+  if (!isPluginEnabled() || !settings.selectionPopupEnabled) {
     selectionSession.cancel();
     return;
   }
   const sourceText = String(event.params.annotation?.text ?? "").trim();
-  const maxChars = getTranslationSettings().segmentMaxChars;
+  const maxChars = settings.segmentMaxChars;
   const validation = validateSelection(sourceText, maxChars);
   if (validation === "empty") {
     selectionSession.cancel();

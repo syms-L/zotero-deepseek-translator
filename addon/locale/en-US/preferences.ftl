@@ -11,6 +11,8 @@ pref-reader-layout-hybrid =
 pref-reader-layout-classic =
     .label = Classic custom two-pane workspace
 pref-reader-layout-desc = Hybrid mode keeps Zotero's native selection, search, outline, links, highlights, and notes. Switch to the classic workspace if a compatibility problem appears.
+pref-selection-popup = Enable selection popup translation on the left pane
+pref-selection-popup-desc = Translates text selected in the native PDF reader popup (makes extra API calls and consumes tokens; off by default).
 
 pref-maintenance-header = Maintenance
 pref-api-header = API settings
