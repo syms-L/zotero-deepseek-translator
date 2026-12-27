@@ -9,7 +9,7 @@ import {
   type ReaderPageSnapshot,
   type ReaderThemePalette,
 } from "../core/reader-layout";
-import { findDomTextClientRects } from "../core/sentence-align";
+import { findDomTextClientRects, mergeLineRects } from "../core/sentence-align";
 import { logger } from "../core/logger";
 import {
   createWorkspaceView,
@@ -949,25 +949,26 @@ function renderNativeCrossHighlights(
       pageRect.height > 0 &&
       target.matchedTexts?.length
     ) {
+      const rawRects: DOMRect[] = [];
       for (const sentenceText of target.matchedTexts) {
-        const rects = findDomTextClientRects(textLayer, sentenceText);
-        for (const cr of rects) {
-          const overlay = doc.createElement("div");
-          overlay.className = "dsat-native-cross-highlight";
-          Object.assign(overlay.style, {
-            position: "absolute",
-            left: `${(((cr.left - pageRect.left) / pageRect.width) * 100).toFixed(3)}%`,
-            top: `${(((cr.top - pageRect.top) / pageRect.height) * 100).toFixed(3)}%`,
-            width: `${((cr.width / pageRect.width) * 100).toFixed(3)}%`,
-            height: `${((cr.height / pageRect.height) * 100).toFixed(3)}%`,
-            background: "rgba(255, 208, 40, 0.34)",
-            borderRadius: "2px",
-            pointerEvents: "none",
-            zIndex: "4",
-          });
-          pageEl.append(overlay);
-          drewExact = true;
-        }
+        rawRects.push(...findDomTextClientRects(textLayer, sentenceText));
+      }
+      for (const cr of mergeLineRects(rawRects)) {
+        const overlay = doc.createElement("div");
+        overlay.className = "dsat-native-cross-highlight";
+        Object.assign(overlay.style, {
+          position: "absolute",
+          left: `${(((cr.left - pageRect.left) / pageRect.width) * 100).toFixed(3)}%`,
+          top: `${(((cr.top - pageRect.top) / pageRect.height) * 100).toFixed(3)}%`,
+          width: `${((cr.width / pageRect.width) * 100).toFixed(3)}%`,
+          height: `${((cr.height / pageRect.height) * 100).toFixed(3)}%`,
+          background: "rgba(255, 208, 40, 0.34)",
+          borderRadius: "2px",
+          pointerEvents: "none",
+          zIndex: "4",
+        });
+        pageEl.append(overlay);
+        drewExact = true;
       }
     }
     if (drewExact) {

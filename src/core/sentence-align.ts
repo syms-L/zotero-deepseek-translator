@@ -101,6 +101,7 @@ export function splitChineseSentences(text: string): TextSpan[] {
 export interface SelectionOffsetRange {
   start: number;
   end: number;
+  total?: number;
 }
 
 /**
@@ -157,7 +158,88 @@ export function getDomSelectionOffsets(
   if (start < 0 || end < 0 || end < start) {
     return null;
   }
-  return { start, end };
+  return { start, end, total: Math.max(count, end, 1) };
+}
+
+/**
+ * Merges raw `Range.getClientRects()` boxes into one smooth, non-overlapping
+ * horizontal highlight bar per visual line, bridging small inline-formula gaps
+ * so semi-transparent highlights never double-stack or break at formulas.
+ */
+export function mergeLineRects(
+  rects: readonly DOMRect[],
+): Array<{ left: number; top: number; width: number; height: number }> {
+  const valid = rects
+    .filter((r) => r.width > 1 && r.height > 1)
+    .map((r) => ({
+      left: r.left,
+      top: r.top,
+      right: r.right,
+      bottom: r.bottom,
+      height: r.height,
+    }))
+    .sort((a, b) => a.top - b.top || a.left - b.left);
+  if (!valid.length) {
+    return [];
+  }
+
+  // Group onto visual lines by vertical center proximity.
+  const lines: Array<typeof valid> = [];
+  for (const r of valid) {
+    const rMid = (r.top + r.bottom) * 0.5;
+    let placed = false;
+    for (const line of lines) {
+      const ref = line[0];
+      const refMid = (ref.top + ref.bottom) * 0.5;
+      const tol = Math.max(4, Math.min(r.height, ref.height) * 0.65);
+      if (Math.abs(rMid - refMid) <= tol) {
+        line.push(r);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      lines.push([r]);
+    }
+  }
+
+  // Within each line, sort left-to-right and merge overlapping or close boxes.
+  const merged: Array<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }> = [];
+  for (const line of lines) {
+    line.sort((a, b) => a.left - b.left);
+    let cur = { ...line[0] };
+    for (let i = 1; i < line.length; i++) {
+      const nxt = line[i];
+      const gap = nxt.left - cur.right;
+      const maxGap = Math.max(12, Math.min(cur.height, nxt.height) * 1.4);
+      if (gap <= maxGap) {
+        cur.right = Math.max(cur.right, nxt.right);
+        cur.top = Math.min(cur.top, nxt.top);
+        cur.bottom = Math.max(cur.bottom, nxt.bottom);
+        cur.height = cur.bottom - cur.top;
+      } else {
+        merged.push({
+          left: cur.left,
+          top: cur.top,
+          width: cur.right - cur.left,
+          height: cur.bottom - cur.top,
+        });
+        cur = { ...nxt };
+      }
+    }
+    merged.push({
+      left: cur.left,
+      top: cur.top,
+      width: cur.right - cur.left,
+      height: cur.bottom - cur.top,
+    });
+  }
+  return merged;
 }
 
 /**
@@ -186,17 +268,18 @@ export function mapSelectedSentences(
   let hitPos = -1;
   let hitEnd = -1;
   if (offsets && offsets.end > offsets.start && normFull.length > 0) {
-    // Clamp DOM offset range into `normFull` space (small drift can happen if
-    // rendered KaTeX differs slightly in character count from raw LaTeX).
-    const domTotal = Math.max(offsets.end, 1);
-    if (offsets.start <= normFull.length) {
+    // Scale DOM offset range into `normFull` space using total paragraph length
+    // so KaTeX HTML vs raw LaTeX length differences never drift across sentences.
+    const domTotal = Math.max(offsets.total ?? offsets.end, offsets.end, 1);
+    if (offsets.total && offsets.total > 0) {
+      hitPos = Math.floor((offsets.start / domTotal) * normFull.length);
+      hitEnd = Math.ceil((offsets.end / domTotal) * normFull.length);
+    } else if (offsets.start <= normFull.length) {
       hitPos = offsets.start;
       hitEnd = Math.min(normFull.length, offsets.end);
     } else {
-      const ratioS = offsets.start / domTotal;
-      const ratioE = offsets.end / domTotal;
-      hitPos = Math.floor(ratioS * normFull.length);
-      hitEnd = Math.ceil(ratioE * normFull.length);
+      hitPos = Math.floor((offsets.start / domTotal) * normFull.length);
+      hitEnd = Math.ceil((offsets.end / domTotal) * normFull.length);
     }
     // Refine exact occurrence nearest to `hitPos` when `normSel` appears multiple times.
     let bestPos = -1;

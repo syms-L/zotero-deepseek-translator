@@ -22,6 +22,7 @@ import {
   findDomTextClientRects,
   getDomSelectionOffsets,
   mapSelectedSentences,
+  mergeLineRects,
   splitChineseSentences,
   splitEnglishSentences,
 } from "../core/sentence-align";
@@ -2892,24 +2893,25 @@ export function createWorkspaceView(
           enSents,
           zhSents,
         );
+        const rawRects: DOMRect[] = [];
         for (const zhSent of mappedZh) {
-          const clientRects = findDomTextClientRects(blockEl, zhSent.text);
-          for (const cr of clientRects) {
-            const overlay = createHtmlElement(doc, "div", {
-              className: "dsat-ws-cross-highlight",
-            });
-            applyLayout(overlay, {
-              position: "absolute",
-              left: `${Math.max(0, cr.left - hostRect.left - 1)}px`,
-              top: `${Math.max(0, cr.top - hostRect.top - 1)}px`,
-              width: `${cr.width + 2}px`,
-              height: `${cr.height + 2}px`,
-              pointerEvents: "none",
-              zIndex: "4",
-            });
-            host.append(overlay);
-            drewAnyExact = true;
-          }
+          rawRects.push(...findDomTextClientRects(blockEl, zhSent.text));
+        }
+        for (const cr of mergeLineRects(rawRects)) {
+          const overlay = createHtmlElement(doc, "div", {
+            className: "dsat-ws-cross-highlight",
+          });
+          applyLayout(overlay, {
+            position: "absolute",
+            left: `${Math.max(0, cr.left - hostRect.left - 1)}px`,
+            top: `${Math.max(0, cr.top - hostRect.top - 1)}px`,
+            width: `${cr.width + 2}px`,
+            height: `${cr.height + 2}px`,
+            pointerEvents: "none",
+            zIndex: "4",
+          });
+          host.append(overlay);
+          drewAnyExact = true;
         }
       }
     }
