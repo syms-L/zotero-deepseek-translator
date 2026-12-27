@@ -91,6 +91,13 @@ export function refreshReaderToolbarButtons(): void {
   if (!initialized) {
     return;
   }
+  if (!isPluginEnabled()) {
+    for (const cleanup of toolbarCleanups.values()) {
+      cleanup();
+    }
+    toolbarCleanups.clear();
+    return;
+  }
   for (const reader of listOpenReaders()) {
     installToolbarButtonForExistingReader(reader);
   }

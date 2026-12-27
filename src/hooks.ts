@@ -1,6 +1,7 @@
 import { config, version as buildVersion } from "../package.json";
 import { logCapabilityReport } from "./core/capabilities";
 import { logger } from "./core/logger";
+import { isPluginEnabled } from "./core/settings";
 import { cancelAllTranslations } from "./core/translation-service";
 import { runDevVerification } from "./dev/verify-pipeline";
 import {
@@ -40,6 +41,7 @@ import { flushCaches } from "./storage/translation-cache";
 const MODULE = "lifecycle";
 const STYLE_ELEMENT_ID = `${config.addonRef}-styles`;
 const KATEX_STYLE_ELEMENT_ID = `${config.addonRef}-katex-styles`;
+let enablePrefObserver: symbol | null = null;
 
 interface StartupInfo {
   id?: string;
@@ -77,6 +79,20 @@ async function onStartup(info?: StartupInfo): Promise<void> {
   registerItemPane();
   initializeWorkspaces();
   initializeReaderEvents();
+
+  if (typeof Zotero.Prefs?.registerObserver === "function") {
+    enablePrefObserver = Zotero.Prefs.registerObserver(
+      `${config.prefsPrefix}.enable`,
+      () => {
+        if (!isPluginEnabled()) {
+          cancelAllTranslations();
+          closeAllWorkspaces();
+        }
+        refreshReaderToolbarButtons();
+      },
+      true,
+    );
+  }
 
   for (const win of Zotero.getMainWindows()) {
     if (isWindowAlive(win)) {
@@ -129,6 +145,14 @@ async function onMainWindowUnload(win: Window): Promise<void> {
 
 function onShutdown(): void {
   logger.info(MODULE, getString("shutdown-done"));
+  if (enablePrefObserver !== null) {
+    try {
+      Zotero.Prefs?.unregisterObserver?.(enablePrefObserver);
+    } catch {
+      /* observer may already be cleared */
+    }
+    enablePrefObserver = null;
+  }
 
   /**
    * Stop the queue before tearing the UI down (requirement 8.9): a task that

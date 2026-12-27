@@ -273,9 +273,18 @@ export function putCached(
   key: string,
   entry: CacheEntry,
 ): void {
-  const file = open.get(attachmentKey);
+  let file = open.get(attachmentKey);
   if (!file) {
-    return;
+    // Re-initialize an in-memory handle if the cache was cleared while the
+    // document remained open so newly translated segments still persist.
+    file = {
+      entries: new Map(),
+      dirty: false,
+      saveTimer: null,
+      writer: new SerialExecutor(),
+      revision: 0,
+    };
+    open.set(attachmentKey, file);
   }
   file.entries.set(key, entry);
   file.dirty = true;
@@ -410,12 +419,20 @@ export function rememberAttachmentHash(
 ): void {
   hashByAttachment.set(attachmentKey, attachmentHash);
 }
-/** Drops one attachment's cache, in memory and on disk. */
+/** Drops one attachment's cache, in memory and on disk, while keeping the open handle writable. */
 export async function clearAttachmentCache(
   attachmentKey: string,
 ): Promise<void> {
-  open.delete(attachmentKey);
-  hashByAttachment.delete(attachmentKey);
+  const existing = open.get(attachmentKey);
+  if (existing) {
+    if (existing.saveTimer !== null) {
+      clearTimeout(existing.saveTimer);
+      existing.saveTimer = null;
+    }
+    existing.entries.clear();
+    existing.dirty = false;
+    existing.revision++;
+  }
   const path = cachePath(attachmentKey);
   if (!path) {
     return;
@@ -432,11 +449,18 @@ export async function clearAttachmentCache(
   }
 }
 
-/** Drops every cache file this plugin has written. */
+/** Drops every cache file this plugin has written while keeping open handles writable. */
 export async function clearAllCaches(): Promise<void> {
   const keys = [...open.keys()];
-  open.clear();
-  hashByAttachment.clear();
+  for (const file of open.values()) {
+    if (file.saveTimer !== null) {
+      clearTimeout(file.saveTimer);
+      file.saveTimer = null;
+    }
+    file.entries.clear();
+    file.dirty = false;
+    file.revision++;
+  }
   const directory = cacheDirectory();
   if (!directory) {
     return;

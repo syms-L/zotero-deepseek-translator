@@ -27,7 +27,7 @@ pref("ai.autoSummary", false);
 // cheapest one.
 pref(
   "provider.auto.order",
-  "google,bing,lingva,youdao,huoshan,haici,cnki,iciba,deeplx,mymemory,mtranserver,libretranslate,deepseek,deeplapi,microsoft,googleapi,baidu,youdaoapi",
+  "google,bing,huoshan,cnki,iciba,mymemory,mtranserver,libretranslate,deepseek,deeplapi,microsoft,googleapi,baidu,youdaoapi",
 );
 pref("provider.google.endpoint", "https://translate.googleapis.com");
 pref("provider.libretranslate.endpoint", "http://localhost:5000");

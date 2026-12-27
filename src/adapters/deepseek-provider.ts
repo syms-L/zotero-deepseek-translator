@@ -150,6 +150,7 @@ export class DeepSeekProvider implements TranslationProvider {
 
   async testConnection(
     model: string,
+    signal?: CancellationSignal,
   ): Promise<{ model: string; detail: string }> {
     const response = await this.translate({
       sourceText: "",
@@ -158,11 +159,13 @@ export class DeepSeekProvider implements TranslationProvider {
       sourceLang: "en",
       targetLang: "en",
       model: model || this.defaultModel,
-      signal: new (class {
-        cancelled = false;
-        onCancel(): void {}
-        throwIfCancelled(): void {}
-      })() as CancellationSignal,
+      signal:
+        signal ??
+        (new (class {
+          cancelled = false;
+          onCancel(): void {}
+          throwIfCancelled(): void {}
+        })() as CancellationSignal),
       maxOutputTokens: 8,
     });
     return {

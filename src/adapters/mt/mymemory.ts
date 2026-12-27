@@ -65,6 +65,17 @@ export class MyMemoryProvider extends MtProvider {
     }
 
     const payload = parseJson<MyMemoryResponse>(xhr, this.label);
+    const bodyStatus = Number(payload.responseStatus);
+    if (Number.isFinite(bodyStatus) && bodyStatus >= 400) {
+      const detail =
+        payload.responseDetails ||
+        payload.responseData?.translatedText ||
+        `HTTP ${bodyStatus}`;
+      throw new TranslationError(
+        bodyStatus === 429 ? "rate_limited" : "bad_request",
+        `MyMemory (${bodyStatus}): ${detail.slice(0, 140)}`,
+      );
+    }
     const translated = payload.responseData?.translatedText;
     if (!translated || !translated.trim()) {
       throw new TranslationError(
@@ -74,7 +85,11 @@ export class MyMemoryProvider extends MtProvider {
           : "MyMemory returned an empty translation",
       );
     }
-    if (/invalid\s+(?:source|target)\s+language/i.test(translated)) {
+    if (
+      /invalid\s+(?:source|target)\s+language|please\s+select\s+two\s+distinct\s+languages/i.test(
+        translated,
+      )
+    ) {
       throw new TranslationError(
         "bad_request",
         `MyMemory: ${translated.slice(0, 120)}`,

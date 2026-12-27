@@ -1,7 +1,8 @@
 import { logger } from "../../core/logger";
 import { TranslationError } from "../../core/errors";
+import { SerialExecutor } from "../../utils/serial-executor";
 import { validateTranslation } from "../response-validation";
-import { raceCancellation, sleep, withRetry } from "../retry";
+import { sleep, withRetry } from "../retry";
 import {
   Cancellation,
   type CancellationSignal,
@@ -12,6 +13,36 @@ import {
 import { joinChunks, splitIntoChunks } from "./chunk";
 
 const MODULE = "mt";
+
+/** Picks a short probe phrase that actually matches the configured source language. */
+function probePayload(
+  sourceLang?: string,
+  targetLang?: string,
+): { text: string; sourceLang: string; targetLang: string } {
+  const src = sourceLang && sourceLang !== "auto" ? sourceLang : "en";
+  const tgt = targetLang || "zh-CN";
+  const srcBase = src.split("-")[0].toLowerCase();
+  const tgtBase = tgt.split("-")[0].toLowerCase();
+  // If user configured source === target, probe with a distinct pair so connectivity
+  // is tested instead of triggering same-language echo or MyMemory 403 errors.
+  if (srcBase === tgtBase) {
+    return srcBase === "en"
+      ? { text: "你好世界", sourceLang: "zh-CN", targetLang: tgt }
+      : { text: "Hello world", sourceLang: "en", targetLang: tgt };
+  }
+  switch (srcBase) {
+    case "zh":
+      return { text: "你好世界", sourceLang: src, targetLang: tgt };
+    case "ja":
+      return { text: "こんにちは世界", sourceLang: src, targetLang: tgt };
+    case "de":
+      return { text: "Hallo Welt", sourceLang: src, targetLang: tgt };
+    case "fr":
+      return { text: "Bonjour le monde", sourceLang: src, targetLang: tgt };
+    default:
+      return { text: "Hello world", sourceLang: src, targetLang: tgt };
+  }
+}
 
 export interface MtProviderOptions {
   timeoutMs: number;
@@ -49,8 +80,8 @@ export abstract class MtProvider implements TranslationProvider {
   /** Optional hard per-request character cap enforced by the backend. */
   protected readonly maxChunkChars?: number;
 
-  /** Promise chain used to space request starts out (see `acquire`). */
-  private gate: Promise<void> = Promise.resolve();
+  /** Serializes only request-start pacing so HTTP calls may overlap in flight. */
+  private readonly startGate = new SerialExecutor();
   private lastRequestAt = 0;
 
   constructor(protected readonly options: MtProviderOptions) {}
@@ -91,15 +122,22 @@ export abstract class MtProvider implements TranslationProvider {
     };
   }
 
-  async testConnection(): Promise<{ model: string; detail: string }> {
+  async testConnection(
+    _model?: string,
+    signal?: CancellationSignal,
+  ): Promise<{ model: string; detail: string }> {
     const startedAt = Date.now();
+    const probe = probePayload(
+      this.options.probeSourceLang,
+      this.options.probeTargetLang,
+    );
     const response = await this.translate({
-      sourceText: "Hello world",
+      sourceText: probe.text,
       systemPrompt: "",
       userPrompt: "",
-      sourceLang: this.options.probeSourceLang ?? "auto",
-      targetLang: this.options.probeTargetLang ?? "zh-CN",
-      signal: new Cancellation(),
+      sourceLang: probe.sourceLang,
+      targetLang: probe.targetLang,
+      signal: signal ?? new Cancellation(),
     });
     const elapsed = Date.now() - startedAt;
     return {
@@ -133,47 +171,22 @@ export abstract class MtProvider implements TranslationProvider {
     text: string,
     request: TranslationRequest,
   ): Promise<string> {
-    const release = await this.acquire(request.signal);
-    try {
-      return await this.requestChunk(text, request);
-    } finally {
-      release();
-    }
+    // Only pace the request start; release immediately so in-flight HTTP calls
+    // can overlap according to `perf.concurrency`, and cancelled waiters never
+    // break the rate-limit spacing for later callers.
+    await this.paceStart(request.signal);
+    return this.requestChunk(text, request);
   }
 
-  /**
-   * Enforces the minimum interval between request starts.
-   *
-   * Several page workers share one provider instance, so the spacing has to be
-   * enforced here rather than by the caller. The gate is a promise chain: each
-   * acquirer waits for the previous one and releases immediately, so requests
-   * may overlap in flight but never start closer together than `minIntervalMs`.
-   */
-  private async acquire(signal: CancellationSignal): Promise<() => void> {
-    const prior = this.gate;
-    let release!: () => void;
-    this.gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    try {
-      /**
-       * Waiting for the previous request has to be cancellable as well: the
-       * request in front can be the very one the reader is trying to stop, and a
-       * wait that ignored the signal left the page stuck behind it with the
-       * cancel button doing nothing.
-       */
-      await raceCancellation(prior, signal);
+  private paceStart(signal: CancellationSignal): Promise<void> {
+    return this.startGate.run(async () => {
+      signal.throwIfCancelled();
       const wait = this.lastRequestAt + this.options.minIntervalMs - Date.now();
       if (wait > 0) {
         await sleep(wait, signal);
       }
+      signal.throwIfCancelled();
       this.lastRequestAt = Date.now();
-    } catch (error) {
-      // The next waiter is chained on `this.gate`; failing to release it here
-      // would deadlock every later request, so release before propagating.
-      release();
-      throw error;
-    }
-    return release;
+    });
   }
 }

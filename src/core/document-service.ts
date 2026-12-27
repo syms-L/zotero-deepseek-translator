@@ -1,5 +1,7 @@
 import { ExtractionError, extractPdfPages } from "../adapters/pdf-extractor";
 import type { ExtractedPage } from "../adapters/pdf-extractor";
+import { getAutoOrder } from "../adapters/provider-config";
+import { getBaseUrl, getModel } from "../storage/credential-store";
 import { getCached, loadCache } from "../storage/translation-cache";
 import { segmentCacheKey } from "./cache-keys";
 import { findSegmentNeighbors } from "./continuation";
@@ -32,7 +34,25 @@ import type { AttachmentDocument, PageRecord, SegmentRecord } from "./types";
 const MODULE = "document";
 
 const documents = new Map<number, AttachmentDocument>();
+const documentFingerprints = new Map<number, string>();
 const inflight = new Map<number, Promise<AttachmentDocument>>();
+
+function currentSettingsFingerprint(): string {
+  const s = getTranslationSettings();
+  return JSON.stringify([
+    s.providerId,
+    s.sourceLang,
+    s.targetLang,
+    s.translateReferences,
+    s.cacheEnabled,
+    s.thinkingEnabled,
+    s.reasoningEffort,
+    s.systemPrompt,
+    s.providerId === "deepseek" ? getModel() : "",
+    s.providerId === "deepseek" ? getBaseUrl() : "",
+    s.providerId === "auto" ? [...getAutoOrder()].sort().join(",") : "",
+  ]);
+}
 
 export function getDocument(attachmentID: number): AttachmentDocument | null {
   return documents.get(attachmentID) ?? null;
@@ -53,9 +73,13 @@ export function isExtracting(attachmentID: number): boolean {
 export async function ensureDocument(
   attachmentID: number,
 ): Promise<AttachmentDocument> {
+  const sig = currentSettingsFingerprint();
   const existing = documents.get(attachmentID);
-  if (existing) {
+  if (existing && documentFingerprints.get(attachmentID) === sig) {
     return existing;
+  }
+  if (existing) {
+    invalidateDocument(attachmentID);
   }
   const pending = inflight.get(attachmentID);
   if (pending) {
@@ -65,6 +89,7 @@ export async function ensureDocument(
   const promise = buildDocument(attachmentID)
     .then((document) => {
       documents.set(attachmentID, document);
+      documentFingerprints.set(attachmentID, sig);
       return document;
     })
     .finally(() => {
@@ -77,11 +102,13 @@ export async function ensureDocument(
 
 export function invalidateDocument(attachmentID: number): void {
   documents.delete(attachmentID);
+  documentFingerprints.delete(attachmentID);
   logger.debug(MODULE, `invalidated document for attachment ${attachmentID}`);
 }
 
 export function clearDocuments(): void {
   documents.clear();
+  documentFingerprints.clear();
   inflight.clear();
 }
 

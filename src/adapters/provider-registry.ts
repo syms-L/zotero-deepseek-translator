@@ -234,6 +234,7 @@ function settingsSignature(settings: TranslationSettings): string {
     settings.maxRetries,
     settings.mtChunkChars,
     settings.mtMinIntervalMs,
+    settings.sourceLang,
     settings.targetLang,
     settings.thinkingEnabled,
     settings.reasoningEffort,

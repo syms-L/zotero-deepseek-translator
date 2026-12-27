@@ -70,11 +70,13 @@ async function runProbe(
   timeoutMs: number,
 ): Promise<ProbeResult> {
   const startedAt = Date.now();
+  const probeSignal = new Cancellation();
   try {
     const result = await withTimeout(
-      provider.testConnection(model),
+      provider.testConnection(model, probeSignal),
       timeoutMs,
       provider.label,
+      () => probeSignal.cancel(),
     );
     return {
       providerId: provider.id,
@@ -84,6 +86,7 @@ async function runProbe(
       ms: Date.now() - startedAt,
     };
   } catch (error) {
+    probeSignal.cancel();
     return {
       providerId: provider.id,
       label: provider.label,
@@ -195,9 +198,9 @@ function markProbeDown(id: string): void {
 }
 
 /** Longest a single segment may spend across retries and providers. */
-const SEGMENT_BUDGET_MS = 20_000;
-/** Longest one provider gets before the segment fails over to the next. */
-const ATTEMPT_BUDGET_MS = 10_000;
+const SEGMENT_BUDGET_MS = 30_000;
+/** Longest one non-LLM provider gets before the segment fails over to the next. */
+const ATTEMPT_BUDGET_MS = 6_000;
 
 /**
  * A per-attempt deadline layered on top of the page's cancellation.
@@ -346,9 +349,17 @@ export class AutoDispatcher implements Dispatcher {
       start = 0;
     }
     const hasLlm = healthy.some((entry) => entry.provider.kind === "llm");
+    const mtCount = healthy.filter(
+      (entry) => entry.provider.kind !== "llm",
+    ).length;
+    const mtReserveMs = Math.min(
+      36_000,
+      Math.max(18_000, mtCount * ATTEMPT_BUDGET_MS),
+    );
+    const llmReserveMs = hasLlm ? Math.max(15_000, this.llmTimeoutMs) : 0;
     const segmentBudgetMs = hasLlm
-      ? Math.max(SEGMENT_BUDGET_MS, this.llmTimeoutMs + 10_000)
-      : SEGMENT_BUDGET_MS;
+      ? Math.max(SEGMENT_BUDGET_MS, mtReserveMs + llmReserveMs)
+      : Math.max(SEGMENT_BUDGET_MS, mtReserveMs);
     const deadline = Date.now() + segmentBudgetMs;
     let lastError: TranslationError | null = null;
     for (let i = 0; i < healthy.length; i++) {
@@ -358,13 +369,30 @@ export class AutoDispatcher implements Dispatcher {
         break;
       }
       const entry = healthy[(start + i) % healthy.length];
+      // If an LLM fallback is still ahead in the pool, keep enough budget for it
+      // so slow free MT sources never starve a configured LLM fallback.
+      let hasUpcomingLlm = false;
+      if (entry.provider.kind !== "llm" && hasLlm) {
+        for (let j = i + 1; j < healthy.length; j++) {
+          if (healthy[(start + j) % healthy.length].provider.kind === "llm") {
+            hasUpcomingLlm = true;
+            break;
+          }
+        }
+      }
+      const availableForEntry = hasUpcomingLlm
+        ? remaining - llmReserveMs
+        : remaining;
+      if (hasUpcomingLlm && availableForEntry < 1500) {
+        continue;
+      }
       const entryBudgetMs =
         entry.provider.kind === "llm"
           ? Math.max(ATTEMPT_BUDGET_MS, this.llmTimeoutMs)
           : ATTEMPT_BUDGET_MS;
       const attempt = new AttemptDeadline(
         request.signal,
-        Math.min(remaining, entryBudgetMs),
+        Math.min(Math.max(1500, availableForEntry), entryBudgetMs),
       );
       try {
         const response = await entry.provider.translate(
@@ -612,7 +640,6 @@ function isProviderFatal(error: TranslationError): boolean {
   return (
     error.code === "auth_failed" ||
     error.code === "insufficient_balance" ||
-    error.code === "bad_request" ||
     error.code === "config_missing"
   );
 }
@@ -621,18 +648,18 @@ function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
   label: string,
+  onTimeout?: () => void,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () =>
-        reject(
-          new TranslationError(
-            "timeout",
-            `${label} did not respond within ${ms} ms`,
-          ),
+    const timer = setTimeout(() => {
+      onTimeout?.();
+      reject(
+        new TranslationError(
+          "timeout",
+          `${label} did not respond within ${ms} ms`,
         ),
-      ms,
-    );
+      );
+    }, ms);
     promise.then(
       (value) => {
         clearTimeout(timer);

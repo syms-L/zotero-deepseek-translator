@@ -2,7 +2,7 @@ import { config } from "../../package.json";
 import { probeAllProviders } from "../adapters/dispatcher";
 import { getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
-import { getTranslationSettings } from "../core/settings";
+import { getTranslationSettings, isPluginEnabled } from "../core/settings";
 import { onQueueChanged, onPageUpdated } from "../core/translation-service";
 import { formatLogTime, getViewLog, onViewLog } from "../core/view-log";
 import { getUsage } from "../storage/usage-stats";
@@ -133,8 +133,8 @@ export function registerItemPane(): void {
     onItemChange: (props) => {
       const item = props.item as Zotero.Item | null;
       const context = resolvePdfContext(item);
-      // Only offer the entry when there is something we can actually translate.
-      props.setEnabled(!!context.attachment);
+      // Only offer the entry when the plugin is enabled and there is a PDF to translate.
+      props.setEnabled(isPluginEnabled() && !!context.attachment);
       props.setSectionSummary(buildSummaryText(context.attachment?.id));
     },
     onRender: (props) => {

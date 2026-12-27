@@ -1,16 +1,21 @@
 import { config } from "../../package.json";
 import {
-  createDispatcher,
   probeAllProviders,
   resetProbeCache,
   type ProbeResult,
 } from "../adapters/dispatcher";
+import { DeepSeekProvider } from "../adapters/deepseek-provider";
 import { PROVIDER_DESCRIPTORS } from "../adapters/provider-registry";
+import { clearDocuments } from "../core/document-service";
 import { parseGlossaryCsv } from "../core/glossary";
 import { logger } from "../core/logger";
+import { getTranslationSettings } from "../core/settings";
+import { cancelAllTranslations } from "../core/translation-service";
 import {
   clearApiKey,
   getApiKey,
+  getBaseUrl,
+  getModel,
   hasApiKey,
   isSecureStorageAvailable,
   setApiKey,
@@ -64,7 +69,9 @@ export function registerPreferencesScript(win: Window): void {
    */
   bindCommand(doc, "clearcache", () => {
     void (async () => {
+      cancelAllTranslations();
       await clearAllCaches();
+      clearDocuments();
       await showCacheStatus(win);
     })();
   });
@@ -192,26 +199,50 @@ function bindApiKeyFields(win: Window, doc: Document): void {
 
   bindCommand(doc, "testkey", () => {
     void (async () => {
-      setStatusText(
-        win,
-        "keystatus",
-        getString("pref-provider-testing"),
-        "info",
-      );
+      setStatusText(win, "keystatus", getString("pref-api-testing"), "info");
       resetProbeCache();
       try {
-        const dispatcher = await createDispatcher();
-        const results = await dispatcher.probe();
+        const baseUrlInput = doc.querySelector<HTMLInputElement>(
+          `#zotero-prefpane-${config.addonRef}-baseurl`,
+        );
+        const modelInput = doc.querySelector<HTMLInputElement>(
+          `#zotero-prefpane-${config.addonRef}-model`,
+        );
+        const typedKey = input?.value?.trim() ?? "";
+        const apiKey = typedKey || (await getApiKey());
+        if (!apiKey) {
+          setApiKeyStatus(win, "pref-api-key-empty", "warn");
+          return;
+        }
+        const baseUrl = baseUrlInput?.value?.trim() || getBaseUrl();
+        const model = modelInput?.value?.trim() || getModel();
+        const settings = getTranslationSettings();
+        const provider = new DeepSeekProvider({
+          baseUrl,
+          apiKey,
+          timeoutMs: settings.timeoutMs,
+          maxRetries: 0,
+          thinkingEnabled: settings.thinkingEnabled,
+          reasoningEffort: settings.reasoningEffort,
+        });
+        const startedAt = Date.now();
+        const info = await provider.testConnection(model);
+        const latencyMs = Date.now() - startedAt;
         setStatusText(
           win,
           "keystatus",
-          formatProbeResults(results),
-          results.some((result) => result.available) ? "info" : "warn",
+          `${getString("pref-api-test-ok")} ${getString("pref-api-test-ok-detail", { args: { model: info.model } })} (${latencyMs} ms)`,
+          "info",
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         logger.warn(MODULE, `connection test failed: ${message}`);
-        setStatusText(win, "keystatus", message, "warn");
+        setStatusText(
+          win,
+          "keystatus",
+          `${getString("pref-api-test-failed")} ${message}`,
+          "warn",
+        );
       }
     })();
   });
@@ -412,7 +443,14 @@ function buildProviderChecklist(doc: Document, panel: HTMLElement): void {
     box.setAttribute("label", descriptor.label);
     box.checked = useAll || enabled.has(descriptor.id);
     box.addEventListener("command", () => {
-      // A XUL checkbox flips itself before "command" fires; just record it.
+      // A XUL checkbox flips itself before "command" fires; prevent unchecking
+      // the last remaining source so UI state and persisted preference stay aligned.
+      const checkedCount = [...boxes.values()].filter((b) => b.checked).length;
+      if (checkedCount === 0) {
+        box.checked = true;
+        status.textContent = getString("pref-provider-config-empty");
+        return;
+      }
       saveSelection();
     });
     boxes.set(descriptor.id, box);
@@ -433,7 +471,7 @@ function buildProviderChecklist(doc: Document, panel: HTMLElement): void {
       for (const [id, box] of boxes) {
         const available = working.has(id);
         box.checked = available;
-        box.disabled = !available;
+        box.disabled = false;
         if (available) {
           checked++;
         }
@@ -453,7 +491,7 @@ function buildProviderChecklist(doc: Document, panel: HTMLElement): void {
 
   function saveSelection(): void {
     const ids = [...boxes.entries()]
-      .filter(([, box]) => box.checked && !box.disabled)
+      .filter(([, box]) => box.checked)
       .map(([id]) => id);
     if (!ids.length) {
       status.textContent = getString("pref-provider-config-empty");
@@ -474,7 +512,7 @@ function buildProviderChecklist(doc: Document, panel: HTMLElement): void {
  * control reflects the new state. Translation caches are intentionally not
  * touched here - they are removed from the cache section in stage 6.
  */
-const RESETTABLE_PREFS = [
+export const RESETTABLE_PREFS = [
   "enable",
   "api.baseUrl",
   "api.model",
@@ -485,7 +523,9 @@ const RESETTABLE_PREFS = [
   "translate.translateReferences",
   "translate.thinkingEnabled",
   "translate.reasoningEffort",
+  "translate.glossaryCsv",
   "translate.auto",
+  "ai.autoSummary",
   "provider.auto.order",
   "provider.auto.enabled",
   "provider.google.endpoint",
@@ -494,6 +534,14 @@ const RESETTABLE_PREFS = [
   "provider.deeplx.endpoint",
   "provider.lingva.endpoint",
   "provider.mymemory.email",
+  "provider.deepl.key",
+  "provider.microsoft.key",
+  "provider.microsoft.region",
+  "provider.google.key",
+  "provider.baidu.appid",
+  "provider.baidu.key",
+  "provider.youdaoapi.appkey",
+  "provider.youdaoapi.secret",
   "mt.chunkChars",
   "mt.minIntervalMs",
   "mt.probeTimeoutMs",
@@ -510,6 +558,7 @@ const RESETTABLE_PREFS = [
   "ui.logLines",
   "ui.readerMode",
   "ui.readerSplit",
+  "reader.selectionPopup",
 ] as const;
 
 function resetToDefaults(win: Window): void {

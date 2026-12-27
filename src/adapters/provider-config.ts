@@ -119,13 +119,9 @@ export function getProviderEndpoints(): ProviderEndpoints {
 export const DEFAULT_AUTO_ORDER = [
   "google",
   "bing",
-  "lingva",
-  "youdao",
   "huoshan",
-  "haici",
   "cnki",
   "iciba",
-  "deeplx",
   "mymemory",
   "mtranserver",
   "libretranslate",

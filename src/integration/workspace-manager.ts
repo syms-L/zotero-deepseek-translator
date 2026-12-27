@@ -2,6 +2,7 @@ import { releaseAllDocuments, releaseDocument } from "../adapters/pdf-renderer";
 import { clearDocuments, getDocument } from "../core/document-service";
 import { logger } from "../core/logger";
 import { getReaderLayoutMode } from "../core/reader-layout";
+import { isPluginEnabled } from "../core/settings";
 import { createWorkspaceView } from "../ui/workspace-view";
 import type { WorkspaceView } from "../ui/workspace-view";
 import {
@@ -39,6 +40,10 @@ export function initializeWorkspaces(): boolean {
 
 /** Opens the configured reader layout, or focuses the existing one. */
 export async function openWorkspace(attachmentID: number): Promise<boolean> {
+  if (!isPluginEnabled()) {
+    logger.info(MODULE, "plugin is disabled; refusing to open workspace");
+    return false;
+  }
   if (getReaderLayoutMode() === "classic") {
     return openClassicWorkspace(attachmentID);
   }

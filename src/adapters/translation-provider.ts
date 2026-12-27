@@ -88,7 +88,10 @@ export interface TranslationProvider {
   readonly requiresExternalConfig: boolean;
   translate(request: TranslationRequest): Promise<TranslationResponse>;
   /** Cheap call used by the "test connection" action. */
-  testConnection(model: string): Promise<{ model: string; detail: string }>;
+  testConnection(
+    model: string,
+    signal?: CancellationSignal,
+  ): Promise<{ model: string; detail: string }>;
 }
 
 /** A minimal CancellationSignal implementation. */

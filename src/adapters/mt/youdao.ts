@@ -19,6 +19,8 @@ export interface YoudaoOptions extends MtProviderOptions {
 
 interface YoudaoResponse {
   errorCode?: string | number;
+  code?: string | number;
+  msg?: string;
   translation?: string[];
 }
 
@@ -52,6 +54,16 @@ export class YoudaoProvider extends MtProvider {
     ensureOk(xhr, this.label);
 
     const payload = parseJson<YoudaoResponse>(xhr, this.label);
+    if (
+      payload.code !== undefined &&
+      String(payload.code) !== "0" &&
+      String(payload.code) !== "200"
+    ) {
+      throw new TranslationError(
+        "provider_unavailable",
+        `Youdao web demo rejected request (${payload.code}: ${payload.msg ?? ""})`,
+      );
+    }
     if (payload.errorCode && String(payload.errorCode) !== "0") {
       throw new TranslationError(
         "server_error",

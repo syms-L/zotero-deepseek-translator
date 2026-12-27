@@ -1050,6 +1050,16 @@ async function translateSegment(args: TranslateSegmentArgs): Promise<void> {
       } catch {
         // Keep the original readable translation on retry failure.
       }
+      const remainingMissing = findMissingPlaceholders(
+        renderText,
+        spans.length,
+      );
+      if (remainingMissing.length === spans.length && spans.length > 0) {
+        throw new TranslationError(
+          "invalid_response",
+          `Provider ${args.provider} stripped all ${spans.length} protected formula placeholder(s)`,
+        );
+      }
     }
   }
   if (spans.length && hasUnrestoredSpans(restored)) {

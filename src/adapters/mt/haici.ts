@@ -97,7 +97,7 @@ export class HaiciProvider extends MtProvider {
     const match = /"(.+?)"/.exec(xhr.responseText ?? "");
     if (!match) {
       throw new TranslationError(
-        "server_error",
+        "provider_unavailable",
         "海词 did not return an appId",
       );
     }

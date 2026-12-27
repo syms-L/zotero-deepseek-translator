@@ -85,7 +85,7 @@ export function annotationsSupported(): boolean {
   }
 }
 
-/** Every annotation of an attachment, including the ones in the trash. */
+/** Every active (non-trashed) annotation of an attachment. */
 export function listAnnotations(attachmentID: number): AnnotationRecord[] {
   const attachment = Zotero.Items.get(attachmentID);
   if (!attachment || !attachment.isPDFAttachment()) {
@@ -93,7 +93,7 @@ export function listAnnotations(attachmentID: number): AnnotationRecord[] {
   }
   let items: Zotero.Item[];
   try {
-    items = attachment.getAnnotations(true);
+    items = attachment.getAnnotations(false);
   } catch (error) {
     logger.warn(
       MODULE,
@@ -103,6 +103,9 @@ export function listAnnotations(attachmentID: number): AnnotationRecord[] {
   }
   const records: AnnotationRecord[] = [];
   for (const item of items) {
+    if (item.deleted) {
+      continue;
+    }
     const position = parsePosition(item);
     if (!position) {
       continue;

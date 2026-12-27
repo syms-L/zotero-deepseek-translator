@@ -36,6 +36,9 @@ export type ValidationResult =
  */
 const ERROR_SIGNATURES: RegExp[] = [
   /invalid\s+(source|target)\s+language/i,
+  /please\s+select\s+two\s+distinct\s+languages/i,
+  /older\s+version\s+of\s+deepl/i,
+  /update\s+to\s+the\s+latest\s+version/i,
   /langpair\s*=/i,
   /almost all languages supported/i,
   /query length limit/i,
@@ -327,13 +330,13 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
    * returned unchanged (or without any CJK characters) is rejected so it can be
    * retried instead of getting cached as untranslated English.
    */
-  if (isCjkTarget(input.targetLang)) {
-    const proseSource = stripMathForLanguageCheck(source);
-    const proseTarget = stripMathForLanguageCheck(target);
-    const echoed =
-      normalizeForCompare(proseTarget) === normalizeForCompare(proseSource);
-    const exemptFromTranslation = isExemptSource(source);
+  const proseSource = stripMathForLanguageCheck(source);
+  const proseTarget = stripMathForLanguageCheck(target);
+  const echoed =
+    normalizeForCompare(proseTarget) === normalizeForCompare(proseSource);
+  const exemptFromTranslation = isExemptSource(source);
 
+  if (isCjkTarget(input.targetLang)) {
     if (echoed) {
       if (input.providerKind === "llm" && exemptFromTranslation) {
         return { valid: true };
@@ -361,6 +364,38 @@ export function validateTranslation(input: ValidationInput): ValidationResult {
             "the response is still in the source language (no target-language text)",
         };
       }
+    }
+  } else if (/^en\b/i.test(input.targetLang)) {
+    if (echoed) {
+      if (input.providerKind === "llm" && exemptFromTranslation) {
+        return { valid: true };
+      }
+      if (
+        input.providerKind === "llm" &&
+        !CJK.test(proseSource) &&
+        !looksLikeTranslatableProse(source)
+      ) {
+        return { valid: true };
+      }
+      return {
+        valid: false,
+        reason: "the service returned the source text unchanged",
+      };
+    }
+
+    // Reject predominantly CJK output when the requested target language is English.
+    const cjkChars = (
+      proseTarget.match(
+        /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/g,
+      ) ?? []
+    ).length;
+    const latinChars = (proseTarget.match(LATIN_LETTER) ?? []).length;
+    if (cjkChars >= 8 && cjkChars > latinChars) {
+      return {
+        valid: false,
+        reason:
+          "the response is not in English (contains predominantly CJK characters)",
+      };
     }
   }
 

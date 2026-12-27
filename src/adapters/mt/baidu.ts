@@ -59,9 +59,11 @@ export class BaiduProvider extends MtProvider {
     ensureOk(xhr, this.label);
     const payload = parseJson<BaiduResponse>(xhr, this.label);
     if (payload.error_code && payload.error_code !== "52000") {
+      const code = classifyBaiduError(payload.error_code);
       throw new TranslationError(
-        classifyBaiduError(payload.error_code),
+        code,
         `百度翻译 ${payload.error_code}: ${payload.error_msg ?? ""}`,
+        payload.error_code === "54005" ? { retryAfterMs: 3000 } : {},
       );
     }
     const translated = (payload.trans_result ?? [])
@@ -79,14 +81,24 @@ export class BaiduProvider extends MtProvider {
 }
 
 /** Maps Baidu Translate business error codes to typed TranslationError codes. */
-function classifyBaiduError(
+export function classifyBaiduError(
   code: string,
-): "auth_failed" | "insufficient_balance" | "rate_limited" | "bad_request" {
+):
+  | "timeout"
+  | "server_error"
+  | "auth_failed"
+  | "insufficient_balance"
+  | "rate_limited"
+  | "bad_request" {
   switch (code) {
     case "52001":
+      return "timeout";
     case "52002":
+      return "server_error";
     case "52003":
     case "54001":
+    case "58000":
+    case "58002":
     case "90107":
       return "auth_failed";
     case "54004":

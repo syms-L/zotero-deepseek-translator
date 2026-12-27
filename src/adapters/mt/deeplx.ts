@@ -20,9 +20,15 @@ export interface DeeplxOptions extends MtProviderOptions {
 
 interface DeeplxResponse {
   result?: { texts?: Array<{ text?: string }> };
+  /** Standard self-hosted DeepLX (`POST /translate`) response field. */
+  data?: string;
+  code?: number;
+  message?: string;
 }
 
 const EXTENSION_ORIGIN = "chrome-extension://cofdbpoegempjloogbagkncekinflcnj";
+const DEEPL_DEPRECATED_NOTICE =
+  /older version of deepl|update to the latest version|旧版本的\s*deepl/i;
 
 export class DeeplxProvider extends MtProvider {
   readonly id = "deeplx";
@@ -37,6 +43,10 @@ export class DeeplxProvider extends MtProvider {
     text: string,
     request: TranslationRequest,
   ): Promise<string> {
+    const isOfficialJsonRpc = /deepl\.com\/jsonrpc/i.test(this.deeplx.endpoint);
+    if (!isOfficialJsonRpc) {
+      return this.requestSelfHostedDeeplx(text, request);
+    }
     const id = 1000 * (Math.floor(Math.random() * 99999) + 8300000) + 1;
     const timestamp = Date.now();
     const iCounts = (text.match(/i/g) || []).length + 1;
@@ -91,6 +101,58 @@ export class DeeplxProvider extends MtProvider {
       throw new TranslationError(
         "empty_response",
         "DeepL returned an empty translation",
+      );
+    }
+    if (DEEPL_DEPRECATED_NOTICE.test(translated)) {
+      throw new TranslationError(
+        "provider_unavailable",
+        "DeepL web endpoint rejected the legacy client version; configure a self-hosted DeepLX endpoint or DeepL API key",
+      );
+    }
+    return translated;
+  }
+
+  /** Standard open-source DeepLX protocol (`POST /translate`). */
+  private async requestSelfHostedDeeplx(
+    text: string,
+    request: TranslationRequest,
+  ): Promise<string> {
+    const xhr = await httpRequest({
+      method: "POST",
+      url: this.deeplx.endpoint,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        text,
+        source_lang: deeplLang(request.sourceLang),
+        target_lang: deeplLang(request.targetLang),
+      }),
+      responseType: "text",
+      timeoutMs: this.options.timeoutMs,
+      signal: request.signal,
+    });
+    ensureOk(xhr, this.label);
+    const payload = parseJson<DeeplxResponse>(xhr, this.label);
+    if (typeof payload.code === "number" && payload.code >= 400) {
+      throw new TranslationError(
+        "provider_unavailable",
+        `DeepLX error ${payload.code}: ${payload.message ?? ""}`,
+      );
+    }
+    const translated =
+      payload.data?.trim() || payload.result?.texts?.[0]?.text?.trim() || "";
+    if (!translated) {
+      throw new TranslationError(
+        "empty_response",
+        "DeepLX returned an empty translation",
+      );
+    }
+    if (DEEPL_DEPRECATED_NOTICE.test(translated)) {
+      throw new TranslationError(
+        "provider_unavailable",
+        "DeepLX upstream returned a deprecated-client notice",
       );
     }
     return translated;

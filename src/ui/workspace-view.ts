@@ -26,7 +26,7 @@ import {
   splitChineseSentences,
   splitEnglishSentences,
 } from "../core/sentence-align";
-import { getTranslationSettings } from "../core/settings";
+import { getTranslationSettings, isPluginEnabled } from "../core/settings";
 import { stripLatexMarkup } from "../core/text-segmenter";
 import {
   computeContinuousPageCoordinate,
@@ -1241,6 +1241,10 @@ export function createWorkspaceView(
   }
 
   async function onTranslateClicked(): Promise<void> {
+    if (!isPluginEnabled()) {
+      setStatus("DeepSeek 学术翻译已在设置中停用。", "error");
+      return;
+    }
     if (isTranslating(attachmentID, pageIndex)) {
       cancelPageTranslation(attachmentID, pageIndex);
       return;

@@ -1,3 +1,4 @@
+import { getAutoOrder } from "../adapters/provider-config";
 import { getBaseUrl, getModel } from "../storage/credential-store";
 import { cacheKey, type CacheKeyParts } from "../storage/translation-cache";
 import { fingerprint } from "./hash";
@@ -35,6 +36,11 @@ export function segmentCacheKey(
       translateReferences: settings.translateReferences,
     });
   const isLlm = settings.providerId === "deepseek";
+  const modelKey = isLlm
+    ? `deepseek:${getModel()}:think=${settings.thinkingEnabled ? settings.reasoningEffort : "off"}`
+    : settings.providerId === "auto"
+      ? `auto:${[...getAutoOrder()].sort().join(",")}`
+      : settings.providerId;
   const parts: CacheKeyParts = {
     attachmentKey: document_.attachmentKey,
     attachmentHash: document_.attachmentHash,
@@ -43,9 +49,9 @@ export function segmentCacheKey(
     sourceHash: segment.sourceHash,
     sourceLang: settings.sourceLang,
     targetLang: settings.targetLang,
-    // Separate LLM rich-text cache entries from MT plain-text entries and keep
-    // explicit provider switches from silently serving a different engine's output.
-    model: isLlm ? `deepseek:${getModel()}` : settings.providerId,
+    // Separate LLM rich-text cache entries from MT plain-text entries,
+    // distinguish thinking mode settings, and reflect auto-pool selection.
+    model: modelKey,
     baseUrl: isLlm ? getBaseUrl() : "",
     // The version is folded in so that a prompt change invalidates cached
     // translations even for readers who supplied their own prompt: their text

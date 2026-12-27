@@ -92,7 +92,7 @@ export function looksLikeReference(text: string): boolean {
     /\b\d{4}\b/, // 2019
     /\b\d{2,4}\s*[-–]\s*\d{1,4}\b/, // 45-67
     /\b(?:vol|no|pp|eds?)\.?\s*\d/i,
-    /\b(?:IEEE|ACM|J|Trans|Proc|Int|Conf|Syst|Robot|Auton|Comput)\b\./,
+    /\b(?:IEEE|ACM|Trans|Proc|Int|Conf|Syst|Robot|Auton|Comput)\b\./,
   ];
   const markerCount = markers.filter((pattern) => pattern.test(trimmed)).length;
   if (/^\[\d{1,3}\]/.test(trimmed)) {
@@ -155,10 +155,10 @@ export function isReferenceHeading(text: string): boolean {
  */
 export function isPostReferenceSectionHeading(text: string): boolean {
   const normalized = text.trim().replace(/\s+/g, " ");
-  if (!normalized || normalized.length > 80) {
+  if (!normalized || normalized.length > 96) {
     return false;
   }
-  return /^(?:(?:[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|supplementary\s+(?:material|materials|information|data|notes|methods)|methods|online\s+methods|acknowledg(?:e)?ments?|ethics\s+statement|broader\s+impact|reproducibility\s+statement|author\s+contributions?|competing\s+interests?|data\s+availability|code\s+availability|附录(?:\s*[A-Z0-9]+)?|补充材料|致谢)(?:[\s:：.-].*)?$/i.test(
+  return /^(?:(?:[A-Z]\.|\d+(?:\.\d+)*[.)]?)\s+)?(?:appendix(?:\s+[A-Z0-9]+)?|appendices|(?:electronic\s+)?supplementary\s+(?:material|materials|information|data|notes|methods)|supporting\s+information|methods|online\s+methods|acknowledg(?:e)?ments?|funding(?:\s+information)?|ethics\s+(?:statement|approval\b.*)|consent\s+for\s+publication|broader\s+impact|reproducibility\s+statement|authors?['’]?\s+contributions?|credit\s+authorship\s+contribution\s+statement|(?:declaration\s+of\s+)?(?:competing\s+interests?|conflicts?\s+of\s+interest)|(?:data|code)\s+availability|availability\s+of\s+data(?:\s+and\s+materials)?|abbreviations|publisher['’]?s\s+note|附录(?:\s*[A-Z0-9]+)?|补充材料|致谢|资金资助|利益冲突)(?:[\s:：.-].*)?$/i.test(
     normalized,
   );
 }
@@ -819,18 +819,46 @@ export function stripLatexMarkup(text: string): string {
   if (!text || (text.indexOf("\\") < 0 && !/[_^]\s*\{/.test(text))) {
     return text;
   }
-  return (
-    text
-      .replace(/\\\(([\s\S]*?)\\\)/g, "$1")
-      .replace(/\\\[([\s\S]*?)\\\]/g, "$1")
-      .replace(LATEX_WRAPPERS, "$1")
+  // Protect genuine `$...$` / `$$...$$` math environments so valid LaTeX such as
+  // `$\sum_{i=1}^{N}$` or `$\mathbb{R}^{d \times k}$` is never mangled into fragments.
+  const preservedMath: string[] = [];
+  const shielded = text.replace(
+    /\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/g,
+    (match: string) => {
+      if (
+        /\\(?:frac|sum|prod|int|sqrt|mathbb|mathbf|mathcal|boldsymbol|hat|tilde|bar|vec|overline|underline|left|right|begin)\b|[_^]\s*\{[^{}]{2,}\}/.test(
+          match,
+        )
+      ) {
+        const idx = preservedMath.length;
+        preservedMath.push(match);
+        return `\uE000MATH${idx}\uE001`;
+      }
+      return match;
+    },
+  );
+  // Also skip stripping `_{...}` / `^{...}` immediately after complex LaTeX commands
+  // like `\mathbb{R}^{d \times k}` outside `$...$` delimiters.
+  const hasComplexBareLatex =
+    /\\(?:frac|mathbb|mathcal|sqrt|begin|left|right)\b/.test(shielded);
+  let cleaned = shielded
+    .replace(/\\\(([\s\S]*?)\\\)/g, "$1")
+    .replace(/\\\[([\s\S]*?)\\\]/g, "$1")
+    .replace(LATEX_WRAPPERS, "$1");
+  if (!hasComplexBareLatex) {
+    cleaned = cleaned
       .replace(/\\([A-Za-z]+)/g, (match: string, name: string) => {
         return latexCommandToSymbol(name) ?? match;
       })
-      // Only after the command names are gone: this turns `\tau_{LF}` -> `\tauLF`
-      // -> (above) `τ`, then `τ_{LF}` -> `τLF`.
-      .replace(/[_^]\s*\{([^{}]*)\}/g, "$1")
-  );
+      // Only after the command names are gone: this turns `\tau_{LF}` -> `τLF`
+      .replace(/[_^]\s*\{([^{}]*)\}/g, "$1");
+  }
+  return preservedMath.length
+    ? cleaned.replace(
+        /\uE000MATH(\d+)\uE001/g,
+        (_m, idx: string) => preservedMath[Number(idx)] ?? "",
+      )
+    : cleaned;
 }
 
 /**

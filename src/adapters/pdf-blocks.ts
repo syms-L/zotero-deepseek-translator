@@ -1355,14 +1355,19 @@ export function filterRunningHeaders(
             text,
           )) ||
         (inTopMargin &&
-          text.length <= 95 &&
+          line.bottom <= pageHeight * 0.042 &&
+          text.length <= 80 &&
+          text.split(/\s+/).length <= 7 &&
+          !/^[a-z]/.test(text) &&
           !SENTENCE_END.test(text) &&
-          !/^(?:abstract|introduction|\d+(?:\.\d+)*\s+[A-Z])/i.test(text) &&
+          !/^(?:abstract|introduction|background|related\s+work|methods?|materials\s+and\s+methods|results?|discussion|conclusions?|references|acknowledg(?:e)?ments?|supplementary|supporting\s+information|funding|abbreviations|\d+(?:\.\d+)*\s+[A-Z])/i.test(
+            text,
+          ) &&
           sorted.every(
             (other) =>
               other === line ||
-              other.top <= topLimit ||
-              other.top - line.bottom >= 14,
+              other.top <= pageHeight * 0.042 ||
+              other.top - line.bottom >= 18,
           )))
     ) {
       dropped.add(line);

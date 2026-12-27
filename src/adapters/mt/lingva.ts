@@ -52,11 +52,20 @@ export class LingvaProvider extends MtProvider {
       timeoutMs: this.options.timeoutMs,
       signal: request.signal,
     });
+    if (xhr.status === 403) {
+      throw new TranslationError(
+        "provider_unavailable",
+        `Lingva instance blocked the request (HTTP 403)`,
+      );
+    }
     ensureOk(xhr, this.label);
 
     const payload = parseJson<LingvaResponse>(xhr, this.label);
     if (payload.error) {
-      throw new TranslationError("bad_request", `Lingva: ${payload.error}`);
+      throw new TranslationError(
+        "provider_unavailable",
+        `Lingva: ${payload.error}`,
+      );
     }
     const translated = payload.translation?.trim();
     if (!translated) {
