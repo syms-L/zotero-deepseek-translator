@@ -2856,6 +2856,9 @@ export function createWorkspaceView(
     const selY0 = target.ny0 * page.height;
     const selY1 = target.ny1 * page.height;
 
+    const selH = Math.max(1, selY1 - selY0);
+    const minOverlapY = Math.max(2, Math.min(selH * 0.35, 8));
+
     const matched = page.segments.filter((seg) => {
       if (!hasVisibleTranslation(seg, hiddenSegments)) {
         return false;
@@ -2863,25 +2866,24 @@ export function createWorkspaceView(
       const r = seg.rect;
       const overlapX = Math.min(r.x + r.width, selX1) - Math.max(r.x, selX0);
       const overlapY = Math.min(r.y + r.height, selY1) - Math.max(r.y, selY0);
-      return overlapX > 2 && overlapY > 2;
+      return overlapX > 2 && overlapY > minOverlapY;
     });
 
     const hostRect = host.getBoundingClientRect();
-    for (const seg of matched) {
-      const r = seg.rect;
-      const segH = Math.max(1, r.height);
-      const ratioStart = Math.max(0, Math.min(0.95, (selY0 - r.y) / segH));
-      const ratioEnd = Math.max(
-        ratioStart + 0.08,
-        Math.min(1, (selY1 - r.y) / segH),
-      );
-      const blockEl = host.querySelector<HTMLElement>(
-        `.dsat-ws-rich-block[data-segment-id="${CSS.escape(seg.segmentID)}"]`,
-      );
+    let drewAnyExact = false;
 
-      // Prefer exact sentence-level DOM Range rects when left selection text is available.
-      let drewExact = false;
-      if (blockEl && target.selectedText && seg.targetText) {
+    // Pass 1: exact sentence-level DOM Range rects when left selection text is available.
+    if (target.selectedText?.trim()) {
+      for (const seg of matched) {
+        if (!seg.targetText) {
+          continue;
+        }
+        const blockEl = host.querySelector<HTMLElement>(
+          `.dsat-ws-rich-block[data-segment-id="${CSS.escape(seg.segmentID)}"]`,
+        );
+        if (!blockEl) {
+          continue;
+        }
         const enSents = splitEnglishSentences(seg.sourceText);
         const zhSents = splitChineseSentences(seg.targetText);
         const mappedZh = mapSelectedSentences(
@@ -2905,13 +2907,28 @@ export function createWorkspaceView(
               zIndex: "4",
             });
             host.append(overlay);
-            drewExact = true;
+            drewAnyExact = true;
           }
         }
       }
-      if (drewExact) {
-        continue;
-      }
+    }
+
+    if (drewAnyExact) {
+      return;
+    }
+
+    // Pass 2: fallback vertical-slice highlight only when no exact sentence matched.
+    for (const seg of matched) {
+      const r = seg.rect;
+      const segH = Math.max(1, r.height);
+      const ratioStart = Math.max(0, Math.min(0.95, (selY0 - r.y) / segH));
+      const ratioEnd = Math.max(
+        ratioStart + 0.08,
+        Math.min(1, (selY1 - r.y) / segH),
+      );
+      const blockEl = host.querySelector<HTMLElement>(
+        `.dsat-ws-rich-block[data-segment-id="${CSS.escape(seg.segmentID)}"]`,
+      );
 
       let left: number;
       let width: number;
@@ -2959,10 +2976,12 @@ export function createWorkspaceView(
       options.onTranslatedSelectionChange?.([]);
       return;
     }
+    const minOverlapY = Math.max(2, Math.min(rangeRect.height * 0.35, 8));
     const blocks = elements.targetBody.querySelectorAll<HTMLElement>(
       ".dsat-ws-rich-block[data-segment-id]",
     );
-    const targets: CrossHighlightTarget[] = [];
+    const exactTargets: CrossHighlightTarget[] = [];
+    const fallbackTargets: CrossHighlightTarget[] = [];
     for (const block of Array.from(blocks) as HTMLElement[]) {
       const bRect = block.getBoundingClientRect();
       const ox =
@@ -2971,7 +2990,7 @@ export function createWorkspaceView(
       const oy =
         Math.min(bRect.bottom, rangeRect.bottom) -
         Math.max(bRect.top, rangeRect.top);
-      if (ox <= 1 || oy <= 1) {
+      if (ox <= 2 || oy <= minOverlapY) {
         continue;
       }
       const segId = block.getAttribute("data-segment-id");
@@ -3012,16 +3031,23 @@ export function createWorkspaceView(
       );
       const enSents = splitEnglishSentences(foundSeg.sourceText);
       const mappedEn = mapSelectedSentences(selStr, zhSents, enSents);
-      targets.push({
+      const item: CrossHighlightTarget = {
         pageIndex: foundPage.pageIndex,
         nx0: Math.max(0, r.x / foundPage.width),
         nx1: Math.min(1, (r.x + r.width) / foundPage.width),
         ny0: Math.max(0, (r.y + r.height * ratioStart) / foundPage.height),
         ny1: Math.min(1, (r.y + r.height * ratioEnd) / foundPage.height),
         matchedTexts: mappedEn.map((s) => s.text),
-      });
+      };
+      if (mappedEn.length > 0) {
+        exactTargets.push(item);
+      } else {
+        fallbackTargets.push(item);
+      }
     }
-    options.onTranslatedSelectionChange?.(targets);
+    options.onTranslatedSelectionChange?.(
+      exactTargets.length > 0 ? exactTargets : fallbackTargets,
+    );
   });
   // Re-render at the new width so the page keeps fitting its pane.
   // ResizeObserver is not part of the add-on sandbox's global scope, so the
