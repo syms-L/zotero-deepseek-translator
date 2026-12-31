@@ -147,9 +147,24 @@ export function collectFixedLayoutRegions(
 ): BlockRect[] {
   const pageArea = Math.max(1, page.width * page.height);
   return [
-    ...page.images.filter(
-      (image) => (image.width * image.height) / pageArea < 0.85,
-    ),
+    ...page.images.filter((image) => {
+      const share = (image.width * image.height) / pageArea;
+      // Exclude full-page background / OCR underlay images
+      if (
+        share >= 0.72 ||
+        (image.width >= page.width * 0.88 && image.height >= page.height * 0.82)
+      ) {
+        return false;
+      }
+      // Exclude thin full-height/full-width decorative margin or border stripes
+      if (
+        (image.width < 28 && image.height > page.height * 0.7) ||
+        (image.height < 18 && image.width > page.width * 0.7)
+      ) {
+        return false;
+      }
+      return true;
+    }),
     ...page.segments
       .filter((segment) => !hasVisibleTranslation(segment, hiddenSegments))
       .map((segment) => segment.rect),
@@ -207,7 +222,8 @@ export function proposeBlockTop(
       continue;
     }
     if (box.sourceTop <= sourceTop + 1) {
-      floorFromOverlaps = Math.max(floorFromOverlaps, box.bottom + 2);
+      const tightGap = sourceTop - box.sourceBottom < 1 ? 0.5 : 2;
+      floorFromOverlaps = Math.max(floorFromOverlaps, box.bottom + tightGap);
       if (
         !closestAbove ||
         box.sourceBottom > closestAbove.sourceBottom ||
@@ -221,16 +237,14 @@ export function proposeBlockTop(
   if (!closestAbove) {
     return sourceTop;
   }
-  const sourceGap = Math.max(2, sourceTop - closestAbove.sourceBottom);
-  // Preserve original page-scale vertical alignment: when the Chinese block
-  // above is shorter than its English source, keep this block anchored at its
-  // own `sourceTop` (never drag it upward out of shaded boxes, headings, or
-  // zebra rows), while still pushing downward smoothly if the block above grew.
-  return Math.max(
-    sourceTop,
-    floorFromOverlaps,
-    closestAbove.bottom + sourceGap,
-  );
+  const rawSourceGap = sourceTop - closestAbove.sourceBottom;
+  // Keep blocks anchored at their original `sourceTop` whenever the block
+  // above fits inside the existing gap (absorbing small vertical growth inside
+  // paragraph/figure whitespace instead of compounding drift down the page),
+  // while using tight 0.5px separation for tightly packed lists/references.
+  const minGap =
+    rawSourceGap < 1 ? 0.5 : Math.max(2, Math.min(rawSourceGap, 4));
+  return Math.max(sourceTop, floorFromOverlaps, closestAbove.bottom + minGap);
 }
 
 /**
@@ -261,8 +275,9 @@ export function finalizeBlockTop(
       if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) {
         continue;
       }
-      if (nextTop < box.bottom + 2 && nextTop + blockHeight > box.top) {
-        nextTop = Math.max(nextTop, box.bottom + 2);
+      const sep = segment.rect.y * scale - box.sourceBottom < 1 ? 0.5 : 2;
+      if (nextTop < box.bottom + sep && nextTop + blockHeight > box.top) {
+        nextTop = Math.max(nextTop, box.bottom + sep);
       }
     }
     if (Math.abs(nextTop - top) < 0.01) {
@@ -583,6 +598,7 @@ export function resolveTranslationTop(
   const left = segment.rect.x * scale;
   const right = (segment.rect.x + segment.rect.width) * scale;
   const sourceTop = segment.rect.y * scale;
+  const sourceBottom = (segment.rect.y + segment.rect.height) * scale;
   let top = proposedTop;
   let preceding: BlockRect | null = null;
 
@@ -590,8 +606,13 @@ export function resolveTranslationTop(
     if (!overlapsHorizontally(left, right, region, scale)) {
       continue;
     }
+    const regionBottom = (region.y + region.height) * scale;
+    // Only treat a region as strictly preceding when it actually ended at or
+    // above `sourceTop`; an enclosing background/panel that extends past
+    // `sourceTop` must never teleport the paragraph to `regionBottom`.
     if (
       region.y * scale < sourceTop &&
+      regionBottom <= sourceTop + 4 &&
       (!preceding || region.y > preceding.y)
     ) {
       preceding = region;
@@ -611,11 +632,17 @@ export function resolveTranslationTop(
       }
       const regionTop = region.y * scale;
       const regionBottom = (region.y + region.height) * scale;
-      const sourceBottom = (segment.rect.y + segment.rect.height) * scale;
-      // Never teleport a paragraph that originally sat strictly above a display
-      // equation or figure to below it: preserving reading order around equations
-      // is far more important than a few pixels of vertical slack.
-      if (sourceBottom <= regionTop + 4 && top < regionTop) {
+      // Never teleport a paragraph below a fixed region that started *below*
+      // the paragraph's own original top (e.g., an equation, figure, or inline
+      // formula fragment below/inside the paragraph): doing so inverts reading
+      // order and triggers cascading downward avalanches off the page.
+      if (regionTop > sourceTop + 4) {
+        continue;
+      }
+      // If the fixed region vertically encloses the paragraph in the original
+      // PDF (e.g., text printed inside a shaded panel or figure backdrop), keep
+      // the paragraph in place instead of ejecting it below the panel.
+      if (regionTop <= sourceTop + 4 && regionBottom >= sourceBottom - 4) {
         continue;
       }
       if (top < regionBottom + 2 && top + blockHeight > regionTop) {

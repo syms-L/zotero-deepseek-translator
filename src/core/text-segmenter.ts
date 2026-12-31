@@ -217,7 +217,7 @@ export function splitPageIntoParagraphs(pageText: string): SegmentDraft[] {
  * common inside words ("multi-robot") than as a minus sign.
  */
 const MATH_SYMBOLS =
-  /[=+\u00d7\u00f7\u00b7\u00b1\u2190-\u21ff\u2200-\u22ff\u2a00-\u2aff\u2070-\u209f\u2113\u2135]/g;
+  /[=+\u00d7\u00f7\u00b7\u00b1\u2016\u2070-\u209f\u2113\u2135\u2190-\u21ff\u2200-\u22ff\u27e8\u27e9\u2a00-\u2aff\u{1D400}-\u{1D7FF}]|\u20d7/gu;
 const GREEK_LETTERS = /[\u0391-\u03c9]/g;
 /**
  * Leftover LaTeX source - the strongest text signal there is, and one the
@@ -248,6 +248,12 @@ export function looksLikeProseLine(text: string): boolean {
   const compact = trimmed.replace(/\s+/gu, "");
   if (!compact) {
     return false;
+  }
+  // CJK body prose (Chinese/Japanese/Korean) with >= 6 ideographs.
+  const cjkChars = (compact.match(/[\u4e00-\u9fff\u3040-\u30ff]/g) ?? [])
+    .length;
+  if (cjkChars >= 6) {
+    return true;
   }
   const words = trimmed
     .split(/\s+/)
@@ -284,6 +290,35 @@ export function looksLikeProseLine(text: string): boolean {
   return words >= 5 && letterShare >= 0.7;
 }
 
+/**
+ * True for a numbered display equation such as
+ * `Iout = Itransferred Imask + Ibg (1-Imask), (13)` or `(1-1)`, even when
+ * subscripted variable names resemble ASCII words.
+ */
+export function looksLikeNumberedEquation(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 220) {
+    return false;
+  }
+  if (/^(?:\(\d{1,3}(?:[.-]\d{1,2})?[a-z]?\)|\[\d{1,3}\])$/.test(trimmed)) {
+    return true;
+  }
+  if (
+    /(?:\(\d{1,3}(?:[.-]\d{1,2})?[a-z]?\)|\[\d{1,3}\])\s*$/.test(trimmed) &&
+    /[=≈≠≤≥∑∏∫∂∇∈∉∪∩→←↔]/.test(trimmed)
+  ) {
+    const proseConnectors = (
+      trimmed.match(
+        /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not)\b/gi,
+      ) ?? []
+    ).length;
+    if (proseConnectors <= 2) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function looksLikeFormula(text: string): boolean {
   const compact = text.replace(/\s+/g, "");
   if (compact.length < 3) {
@@ -294,6 +329,9 @@ export function looksLikeFormula(text: string): boolean {
     return false;
   }
   if (LATEX_COMMAND.test(text)) {
+    return true;
+  }
+  if (looksLikeNumberedEquation(text)) {
     return true;
   }
 
@@ -312,7 +350,7 @@ export function looksLikeFormula(text: string): boolean {
   if (digits + symbolCount >= compact.length * 0.8 && digits >= 4) {
     return true;
   }
-  // Short fragments like "n = 42" or "α = 0.5".
+  // Short fragments like "n = 42", "α = 0.5", or Unicode math like "𝐷(𝑥)".
   if (words <= 3 && symbolCount >= 1 && letters <= 6) {
     return true;
   }

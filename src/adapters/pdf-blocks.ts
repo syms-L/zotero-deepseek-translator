@@ -1,6 +1,7 @@
 import { logger } from "../core/logger";
 import {
   looksLikeFormula,
+  looksLikeNumberedEquation,
   hasNaturalLanguageClause,
   looksLikeOptimizationEquation,
   looksLikeSymbolOnlyEquation,
@@ -608,6 +609,7 @@ export async function extractPageLayout(
     tables,
     activeFigures,
     rowDividerBands,
+    images,
   );
 
   logger.debug(
@@ -663,6 +665,9 @@ function buildLines(
   rowDividerBands: ZebraGroup[];
 } {
   const rawChars: Array<{ char: TextChar; rawY: number }> = [];
+  // O(1) spatial hash bucket for deduplicating faux-bold / shadow overprints
+  // (identical or case-variant text painted twice within ~2pt).
+  const overprintBuckets = new Map<string, TextChar[]>();
   for (const item of items) {
     if (!item.str || !item.str.trim()) {
       continue;
@@ -680,18 +685,52 @@ function buildLines(
     // page space, so m[5] is the baseline measured from the top. Negating it
     // here flipped the whole page and scattered every block.
     const baseline = m[5];
+    const x1 = x + (item.width || 0);
+    const normItem = item.str.trim().toLowerCase();
+    const bx = Math.round(x / 3);
+    const by = Math.round(baseline / 3);
+    let isDuplicateOverprint = false;
+    for (let dx = -1; dx <= 1 && !isDuplicateOverprint; dx++) {
+      for (let dy = -1; dy <= 1 && !isDuplicateOverprint; dy++) {
+        const bucket = overprintBuckets.get(`${bx + dx}:${by + dy}`);
+        if (!bucket) {
+          continue;
+        }
+        for (const prev of bucket) {
+          if (
+            Math.abs(prev.baseline - baseline) <= 1.8 &&
+            Math.abs(prev.x - x) <= 2.2 &&
+            prev.str.trim().toLowerCase() === normItem
+          ) {
+            isDuplicateOverprint = true;
+            break;
+          }
+        }
+      }
+    }
+    if (isDuplicateOverprint) {
+      continue;
+    }
+    const charObj: TextChar = {
+      str: item.str,
+      x,
+      x1,
+      baseline,
+      top: baseline - fontSize * 0.85,
+      bottom: baseline + fontSize * 0.3,
+      fontSize,
+      fontName: item.fontName ?? "",
+    };
+    const key = `${bx}:${by}`;
+    const bucket = overprintBuckets.get(key);
+    if (bucket) {
+      bucket.push(charObj);
+    } else {
+      overprintBuckets.set(key, [charObj]);
+    }
     rawChars.push({
       rawY: item.transform[5],
-      char: {
-        str: item.str,
-        x,
-        x1: x + (item.width || 0),
-        baseline,
-        top: baseline - fontSize * 0.85,
-        bottom: baseline + fontSize * 0.3,
-        fontSize,
-        fontName: item.fontName ?? "",
-      },
+      char: charObj,
     });
   }
 
@@ -707,12 +746,47 @@ function buildLines(
   // like BOX 1, or underlined hyperlink paragraphs). Dense multi-panel vector
   // scientific plots (paths >= 24, or containing raster images) always stay
   // protected even when they include multi-line schematic callout text.
+  const pageArea = Math.max(1, pageWidth * pageHeight);
   const activeFigures = figures
     .filter(({ rect, paths, images: clusterImages }) => {
+      const rectArea = Math.max(1, rect.width * rect.height);
+      const areaShare = rectArea / pageArea;
+      // Thin full-height/full-width decorative margin or border stripes are not
+      // content figures.
+      if (
+        (rect.width < 28 && rect.height > pageHeight * 0.7) ||
+        (rect.height < 18 && rect.width > pageWidth * 0.7)
+      ) {
+        return false;
+      }
+      // Full-page background / OCR underlay / watermark images must never wipe
+      // out the page's text layer when real prose sits over them.
+      const isFullPageBackdrop =
+        areaShare >= 0.72 ||
+        (rect.width >= pageWidth * 0.88 && rect.height >= pageHeight * 0.82);
+      if (isFullPageBackdrop) {
+        const insideCount = rawChars.reduce(
+          (sum, entry) =>
+            insideRect(
+              (entry.char.x + entry.char.x1) / 2,
+              (entry.char.top + entry.char.bottom) / 2,
+              rect,
+            )
+              ? sum + entry.char.str.trim().length
+              : sum,
+          0,
+        );
+        if (insideCount >= 80) {
+          logger.debug(
+            MODULE,
+            `rejected full-page backdrop figure (${(areaShare * 100).toFixed(0)}% area, ${insideCount} chars inside)`,
+          );
+          return false;
+        }
+      }
       if (clusterImages > 0 || paths >= 24) {
         return true;
       }
-      const rectArea = Math.max(1, rect.width * rect.height);
       const imageCoverage = images.reduce((sum, img) => {
         const hit = intersectRects(rect, img);
         return sum + (hit ? hit.width * hit.height : 0);
@@ -1336,7 +1410,7 @@ export function filterRunningHeaders(
     if (!inTopMargin && !inBottomMargin) {
       continue;
     }
-    if (/^\d{1,4}$/.test(text)) {
+    if (/^(?:page\s+)?\d{1,4}(?:\s+of\s+\d{1,4})?$/i.test(text)) {
       dropped.add(line);
       continue;
     }
@@ -1351,7 +1425,7 @@ export function filterRunningHeaders(
             text,
           )) ||
         (inBottomMargin &&
-          /(?:©|\bcopyright\b|\bdoi\s*:|https?:\/\/doi\.org\/|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications|^vol[.:]*\(\d+\)$)/i.test(
+          /(?:©|\bcopyright\b|\bdoi\s*:|https?:\/\/doi\.org\/|\bissn\b|onlinelibrary\.com|springer|elsevier|authorized licensed use limited to|downloaded on\b.*restrictions apply|personal use is permitted|ieee\.org\/publications|^vol[.:]*\(\d+\)$|\bvol\.\s*\d+\s*\|\s*no\.\s*\d+\b)/i.test(
             text,
           )) ||
         (inTopMargin &&
@@ -2146,12 +2220,48 @@ export function mergeTableContinuations(
         FIGURE_CAPTION_START.test(text)
       );
     });
-    if (overlap < narrower * 0.6 || gap > 80) {
+    if (overlap < narrower * 0.6 || gap > 115) {
       continue;
     }
     if (hasNewCaption) {
       continue;
     }
+    // When bridging a wider gap (> 80pt), require tight horizontal alignment
+    // and verify no multi-sentence body paragraph sits between the two halves.
+    if (gap > 80) {
+      if (overlap < narrower * 0.78) {
+        continue;
+      }
+      const hasBodyProseBetween = rows.some((row) => {
+        const top = Math.min(...row.map((char) => char.top));
+        if (
+          top <= current.region.rect.y + current.region.rect.height ||
+          top >= next.region.rect.y
+        ) {
+          return false;
+        }
+        const lineText = makeLine(row).text.trim();
+        return (
+          lineText.length >= 60 &&
+          /[.!?]\s+[A-Z]/.test(lineText) &&
+          hasNaturalLanguageClause(lineText)
+        );
+      });
+      if (hasBodyProseBetween) {
+        continue;
+      }
+    }
+    const intermediateRowTops = rows
+      .filter((row) => {
+        const top = Math.min(...row.map((char) => char.top));
+        return (
+          top > current.region.rect.y + current.region.rect.height &&
+          top < next.region.rect.y
+        );
+      })
+      .map(
+        (row) => Math.round(Math.min(...row.map((char) => char.top)) * 10) / 10,
+      );
 
     const left = Math.min(current.region.rect.x, next.region.rect.x);
     const top = Math.min(current.region.rect.y, next.region.rect.y);
@@ -2167,7 +2277,11 @@ export function mergeTableContinuations(
         width: right - left,
         height: bottom - top,
       },
-      rowTops: [...current.region.rowTops, ...next.region.rowTops],
+      rowTops: [
+        ...current.region.rowTops,
+        ...intermediateRowTops,
+        ...next.region.rowTops,
+      ],
       text: `${current.region.text} ${next.region.text}`
         .replace(/\s+/g, " ")
         .trim(),
@@ -3335,7 +3449,10 @@ function isFormulaLine(
   line: Line,
   range: { left: number; right: number } | undefined,
 ): boolean {
-  if (looksLikeOptimizationEquation(line.text)) {
+  if (
+    looksLikeOptimizationEquation(line.text) ||
+    looksLikeNumberedEquation(line.text)
+  ) {
     return true;
   }
   const proseLead = startsWithNaturalWordEquation(line.text);
@@ -3372,6 +3489,7 @@ function groupBlocks(
   tables: TableRegion[],
   figures: BlockRect[],
   rowDividerBands: ZebraGroup[] = [],
+  images: BlockRect[] = [],
 ): PageBlock[] {
   /**
    * A table's rows are not prose. They are pulled out here and replaced by one
@@ -3547,8 +3665,9 @@ function groupBlocks(
       }
       const rawText = joinLines(pending);
       const verbatim =
-        !looksLikeProseLine(rawText) &&
-        (looksLikeFormula(rawText) || looksLikeSymbolText(rawText));
+        looksLikeNumberedEquation(rawText) ||
+        (!looksLikeProseLine(rawText) &&
+          (looksLikeFormula(rawText) || looksLikeSymbolText(rawText)));
       const rect = rectOf(pending);
       /**
        * Clamp the block to its own column.
@@ -3674,6 +3793,34 @@ function groupBlocks(
       if (BULLET_START.test(line.text)) {
         flush();
         pending = [line];
+        droppedBottom = null;
+        continue;
+      }
+      // A new Figure/Table caption or an intervening figure/image always breaks
+      // the current paragraph so text above and below a figure never merges
+      // across the graphic.
+      const normalizedLineStart = line.text
+        .trim()
+        .replace(/[\uFF01-\uFF5E]/g, (ch) =>
+          String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+        );
+      const crossesInterveningFigure = figures.some((fig) => {
+        const figMidY = fig.y + fig.height / 2;
+        if (figMidY <= previous.bottom || figMidY >= line.top) {
+          return false;
+        }
+        const ox =
+          Math.min(Math.max(previous.x1, line.x1), fig.x + fig.width) -
+          Math.max(Math.min(previous.x0, line.x0), fig.x);
+        return ox > 12 && fig.height >= 24;
+      });
+      if (
+        crossesInterveningFigure ||
+        FIGURE_CAPTION_START.test(normalizedLineStart)
+      ) {
+        flush();
+        pending = [line];
+        droppedBottom = null;
         continue;
       }
       /**
@@ -3906,15 +4053,21 @@ function groupBlocks(
     [...retainedBlocks, ...tableBlocks],
     corridors,
   );
-  return mergeInlineFormulaInterruptions(
-    orderBlocks(
-      suppressEquationFragments(
-        mergeDetachedParagraphTails(constrained, pageWidth),
-        pageWidth,
+  const cleaned = cleanupOverlappingAndSliverBlocks(
+    mergeInlineFormulaInterruptions(
+      orderBlocks(
+        suppressEquationFragments(
+          mergeDetachedParagraphTails(constrained, pageWidth),
+          pageWidth,
+        ),
       ),
+      pageWidth,
     ),
     pageWidth,
+    _pageHeight,
+    images,
   );
+  return cleaned;
 }
 
 /**
@@ -4354,24 +4507,204 @@ function suppressEquationFragments(
           block.rect.y + block.rect.height,
           formula.rect.y + formula.rect.height,
         ) - Math.max(block.rect.y, formula.rect.y);
-      return xOverlap > 0 && yOverlap > 0;
+      return xOverlap > 0 && yOverlap > -3;
     });
     const equationStart = /^(?:min|max|arg\s+min|arg\s+max|s\.t\.)/i.test(text);
     const casesBranch = /^(?:[01]\s*,\s*)?(?:if|otherwise)\b/i.test(text);
     const wordCount = (text.match(/[A-Za-z]{2,}/g) ?? []).length;
-    const shortSymbolRun = text.length <= 16;
+    const shortSymbolRun = text.length <= 24;
     if (overlapsFormula && casesBranch && wordCount <= 12) {
       block.kind = "formula";
       continue;
     }
     if (
       (equationStart || (overlapsFormula && wordCount <= 8)) &&
-      (hasMathSymbol(text) || shortSymbolRun)
+      (hasMathSymbol(text) || shortSymbolRun || !hasNaturalLanguageClause(text))
     ) {
       block.kind = "formula";
     }
   }
   return blocks;
+}
+
+/**
+ * Final geometric hygiene pass over extracted blocks:
+ *  1. Clamps coordinates cleanly into `[0, pageWidth] × [0, pageHeight]` so
+ *     negative top offsets (e.g. tight CropBox pages) never go out of bounds.
+ *  2. Absorbs math/fraction numerators & denominators that overlap a display
+ *     `formula` or `table` block into that fixed block (preventing overlapping
+ *     translation patches over equations/tables).
+ *  3. Absorbs tiny inline-fraction / symbol slivers (`⟨v⃗ j(t)⟩`, `v⃗ j(t)`)
+ *     that sit inside a wider `paragraph` rect into the enclosing paragraph.
+ *  4. Reclassifies isolated micro diagram/chart slivers (`fontSize < 4.8`,
+ *     tiny single-token symbol/identifier/equation-number fragments) as
+ *     `formula` so chart labels do not leak into translation.
+ */
+function cleanupOverlappingAndSliverBlocks(
+  blocks: PageBlock[],
+  pageWidth: number,
+  pageHeight: number,
+  images: BlockRect[] = [],
+): PageBlock[] {
+  // 1. Clamp every block rectangle into page bounds.
+  const valid: PageBlock[] = [];
+  for (const block of blocks) {
+    const x0 = Math.max(0, Math.min(pageWidth, block.rect.x));
+    const y0 = Math.max(0, Math.min(pageHeight, block.rect.y));
+    const x1 = Math.max(
+      x0,
+      Math.min(pageWidth, block.rect.x + block.rect.width),
+    );
+    const y1 = Math.max(
+      y0,
+      Math.min(pageHeight, block.rect.y + block.rect.height),
+    );
+    if (x1 - x0 <= 0.5 || y1 - y0 <= 0.5) {
+      continue;
+    }
+    block.rect = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    // Catch numbered display equations assembled after `isFormulaLine`
+    // (e.g. when a trailing "(5)" merged during detached-tail repair).
+    if (block.kind === "paragraph" && looksLikeNumberedEquation(block.text)) {
+      block.kind = "formula";
+    }
+    valid.push(block);
+  }
+
+  const pageArea = Math.max(1, pageWidth * pageHeight);
+  const contentImages = images.filter((img) => {
+    const share = (img.width * img.height) / pageArea;
+    return share > 0.01 && share < 0.72 && img.width > 40 && img.height > 40;
+  });
+
+  const removed = new Set<PageBlock>();
+  const overlapArea = (a: BlockRect, b: BlockRect): number => {
+    const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+    const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+    return ox > 0 && oy > 0 ? ox * oy : 0;
+  };
+  const unionInto = (target: BlockRect, other: BlockRect): void => {
+    const x0 = Math.min(target.x, other.x);
+    const y0 = Math.min(target.y, other.y);
+    const x1 = Math.max(target.x + target.width, other.x + other.width);
+    const y1 = Math.max(target.y + target.height, other.y + other.height);
+    target.x = x0;
+    target.y = y0;
+    target.width = x1 - x0;
+    target.height = y1 - y0;
+  };
+
+  // 2. Absorb non-prose fragments overlapping a formula or table block.
+  for (const block of valid) {
+    if (block.kind !== "paragraph") {
+      continue;
+    }
+    const text = block.text.trim();
+    const bArea = Math.max(1, block.rect.width * block.rect.height);
+    const isCaption = /^(?:fig(?:ure)?|table|box)\b/i.test(text);
+    for (const fx of valid) {
+      if (fx === block || (fx.kind !== "formula" && fx.kind !== "table")) {
+        continue;
+      }
+      const ov = overlapArea(block.rect, fx.rect);
+      if (ov <= 0) {
+        continue;
+      }
+      const ratio = ov / bArea;
+      if (
+        fx.kind === "formula" &&
+        ratio >= 0.25 &&
+        !isCaption &&
+        text.length <= 120 &&
+        !hasNaturalLanguageClause(text)
+      ) {
+        unionInto(fx.rect, block.rect);
+        removed.add(block);
+        break;
+      }
+      if (fx.kind === "table" && ratio >= 0.45 && !isCaption) {
+        unionInto(fx.rect, block.rect);
+        removed.add(block);
+        break;
+      }
+    }
+  }
+
+  // 3. Absorb tiny inline-fraction / symbol slivers inside a wider paragraph.
+  for (const block of valid) {
+    if (removed.has(block) || block.kind !== "paragraph") {
+      continue;
+    }
+    const text = block.text.trim();
+    if (
+      block.rect.width >= 90 ||
+      block.rect.height >= 20 ||
+      text.length > 28 ||
+      hasNaturalLanguageClause(text)
+    ) {
+      continue;
+    }
+    const bArea = Math.max(1, block.rect.width * block.rect.height);
+    for (const host of valid) {
+      if (
+        host === block ||
+        removed.has(host) ||
+        host.kind !== "paragraph" ||
+        host.rect.width <= block.rect.width * 1.8
+      ) {
+        continue;
+      }
+      const ov = overlapArea(block.rect, host.rect);
+      if (ov / bArea >= 0.4) {
+        unionInto(host.rect, block.rect);
+        removed.add(block);
+        break;
+      }
+    }
+  }
+
+  // 4. Reclassify micro diagram/chart slivers, image-embedded labels, and isolated symbol fragments.
+  for (const block of valid) {
+    if (removed.has(block) || block.kind !== "paragraph") {
+      continue;
+    }
+    const text = block.text.trim();
+    const isCaption = /^(?:fig(?:ure)?|table|box)\b/i.test(text);
+    const bArea = Math.max(1, block.rect.width * block.rect.height);
+    if (
+      !isCaption &&
+      block.rect.width < 110 &&
+      block.rect.height < 26 &&
+      !hasNaturalLanguageClause(text) &&
+      contentImages.some((img) => overlapArea(block.rect, img) / bArea >= 0.8)
+    ) {
+      block.kind = "formula";
+      continue;
+    }
+    if (
+      block.fontSize < 4.8 &&
+      text.length <= 20 &&
+      !SENTENCE_END.test(text) &&
+      !hasNaturalLanguageClause(text)
+    ) {
+      block.kind = "formula";
+      continue;
+    }
+    if (
+      block.rect.width < 34 &&
+      block.rect.height < 16 &&
+      text.length <= 10 &&
+      !hasNaturalLanguageClause(text) &&
+      (hasMathSymbol(text) ||
+        /^(?:\(?\d+(?:[.-]\d+)?\)?|[０-９]+(?:[．.][０-９]+)*|\d+\s+of\s+\d+|[A-Za-z]\d?|[A-Z][a-z]+[A-Z][A-Za-z]*)$/.test(
+          text,
+        ))
+    ) {
+      block.kind = "formula";
+    }
+  }
+
+  return valid.filter((block) => !removed.has(block));
 }
 
 /**
