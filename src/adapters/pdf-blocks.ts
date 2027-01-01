@@ -784,29 +784,41 @@ function buildLines(
     rawChars.push(charObj);
   }
 
-  // Some scanned papers store each paragraph as a separate raster with
-  // OCR over it. A scan tile is the source text itself, not an illustration
-  // that should exclude translations or displace the next paragraph.
+  // Some scanned papers store each paragraph as a separate raster with OCR
+  // over it, and some journals paint a shaded raster panel behind an abstract
+  // or notice block. Those rasters are text backgrounds, not illustrations
+  // that should exclude translations, displace paragraphs, or repaint English
+  // over translated Chinese.
   const textTiles: BlockRect[] = [];
+  const prosePanels = new Set<BlockRect>();
   const imageProse = new Map<
     BlockRect,
     ReturnType<typeof countProseInsideRect>
   >();
-  for (const image of images.length >= 3 ? images : []) {
-    if (image.width < 100 || image.height < 24) continue;
+  for (const image of images) {
+    if (image.width < 100 || image.height < 16) continue;
     const prose = countProseInsideRect(rawChars, image);
     imageProse.set(image, prose);
+    if (prose.proseRows >= 3 && prose.proseChars >= 110) {
+      prosePanels.add(image);
+    }
     if (
+      images.length >= 3 &&
+      image.height >= 24 &&
       prose.proseRows >= 2 &&
       prose.proseChars >= 65 &&
       prose.proseRows * 18 >= image.height * 0.65
-    )
+    ) {
       textTiles.push(image);
+    }
   }
   if (textTiles.length < 3) textTiles.length = 0;
-  const contentImages = textTiles.length
-    ? images.filter((image) => !textTiles.includes(image))
-    : images;
+  const contentImages =
+    textTiles.length || prosePanels.size
+      ? images.filter(
+          (image) => !textTiles.includes(image) && !prosePanels.has(image),
+        )
+      : images;
   // Detect caption rows on assembled horizontal lines (not individual TextItems,
   // because PDFs frequently split "FIGURE" and "2" into separate items or emit
   // letter-spaced "F I G U R E 2") and protect the entire multi-line caption
@@ -1026,9 +1038,34 @@ function buildLines(
     (char) => char.fontSize < bodyFontSize * FRAGMENT_FONT_SHARE,
   );
   // Pull leading multi-line drop caps (single uppercase letter >= 1.6x body
-  // font size) out before baseline clustering so they attach by cap-height
-  // `top` to the opening line rather than shifting Line 2's baseline.
+  // font size) and non-ASCII extensible math delimiters (LaTeX cmex tall
+  // brackets / norm bars / accents whose PDF baselines sit 7-9pt above the
+  // formula line) out before baseline clustering so neither kidnaps adjacent
+  // rows or spawns overlapping delimiter-only formula blocks. Ordinary ASCII
+  // `()[]{}|` stay in `regularBodyChars` so inline prose parentheses never
+  // jump across adjacent lines.
+  const EXTENSIBLE_MATH_DELIM =
+    /^[\s‖∣⌈⌉⌊⌋⟨⟩⌜⌝⌞⌟⎛⎜⎝⎞⎟⎠⎡⎢⎣⎤⎥⎦⎧⎨⎩⎪⎫⎬⎭ˇ˜¯¸˙ˆ¨]+$/;
+  const isExtensibleMathDelim = (str: string): boolean => {
+    if (EXTENSIBLE_MATH_DELIM.test(str)) {
+      return true;
+    }
+    if (!str.length) {
+      return false;
+    }
+    for (let k = 0; k < str.length; k++) {
+      const code = str.charCodeAt(k);
+      if (
+        !(code >= 0x10 && code <= 0x15) &&
+        !EXTENSIBLE_MATH_DELIM.test(str[k])
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
   const dropCapChars: TextChar[] = [];
+  const delimiterChars: TextChar[] = [];
   const regularBodyChars: TextChar[] = [];
   for (const char of bodyChars) {
     if (
@@ -1036,6 +1073,8 @@ function buildLines(
       /^[A-Z]$/.test(char.str.trim())
     ) {
       dropCapChars.push(char);
+    } else if (isExtensibleMathDelim(char.str)) {
+      delimiterChars.push(char);
     } else {
       regularBodyChars.push(char);
     }
@@ -1083,6 +1122,35 @@ function buildLines(
     }
   }
   const unmatchedScripts: TextChar[] = [];
+  for (const delim of delimiterChars) {
+    const center = (delim.x + delim.x1) / 2;
+    let bestRow: TextChar[] | null = null;
+    let bestScore = Number.POSITIVE_INFINITY;
+    for (const row of rows) {
+      const rowFont = row[0].fontSize;
+      const baselineGap = Math.abs(delim.baseline - row[0].baseline);
+      if (baselineGap > Math.max(delim.fontSize, rowFont) * 1.15) {
+        continue;
+      }
+      const left = Math.min(...row.map((c) => c.x));
+      const right = Math.max(...row.map((c) => c.x1));
+      const horizontalGap =
+        center < left ? left - center : center > right ? center - right : 0;
+      if (horizontalGap > 18) {
+        continue;
+      }
+      const score = horizontalGap * 10 + baselineGap;
+      if (score < bestScore) {
+        bestScore = score;
+        bestRow = row;
+      }
+    }
+    if (bestRow) {
+      bestRow.push(delim);
+    } else {
+      unmatchedScripts.push(delim);
+    }
+  }
   for (const script of scriptChars) {
     const center = (script.x + script.x1) / 2;
     let bestRow: TextChar[] | null = null;
@@ -1108,14 +1176,26 @@ function buildLines(
       unmatchedScripts.push(script);
     }
   }
+  // Cluster unmatched small-type rows (captions, footnotes, IEEE small-caps
+  // table titles) by printed baseline so mixed-size small caps ("A" at 8.0pt
+  // + "VERAGE" at 6.4pt on the same baseline) stay on one row instead of
+  // splitting into overlapping fragments, while keeping offset-baseline rows
+  // in adjacent columns (2.9pt apart) separate.
+  unmatchedScripts.sort((a, b) => a.baseline - b.baseline || a.x - b.x);
   const scriptRows: TextChar[][] = [];
   for (const char of unmatchedScripts) {
     const row = scriptRows[scriptRows.length - 1];
-    if (row && Math.abs(char.top - row[0].top) <= row[0].fontSize * 0.5) {
-      row.push(char);
-    } else {
-      scriptRows.push([char]);
+    if (row) {
+      const refFont = Math.min(row[0].fontSize, char.fontSize);
+      if (
+        Math.abs(char.baseline - row[0].baseline) <=
+        Math.max(1.8, refFont * 0.3)
+      ) {
+        row.push(char);
+        continue;
+      }
     }
+    scriptRows.push([char]);
   }
   rows.push(...scriptRows);
   rows.sort(
@@ -1123,24 +1203,61 @@ function buildLines(
       Math.min(...a.map((char) => char.top)) -
       Math.min(...b.map((char) => char.top)),
   );
-  // Attach detached pure-digit/chemical subscript rows (e.g. "2 3 2 3 2 3" from
-  // C₂F₃, C₂Cl₃, C₂Br₃ at 7.5pt below 9pt prose) to their enclosing prose row
-  // so they stay inside the sentence instead of spawning floating formula blocks.
+  // Attach detached floating super/subscript rows (author affiliation markers
+  // like "a a,* b c d d,*" on 10.6pt author lines of an 8pt paper, chemical
+  // subscripts like "2 3 2 3", pure-delimiter rows like cmex10 "( ) ( )"
+  // shifted 8pt above inline math, and inline math exponents like "T T" / "ih")
+  // back onto their vertically overlapping host row so they never form
+  // overlapping sibling blocks.
   for (let i = rows.length - 1; i >= 0; i--) {
     const subRow = rows[i];
     if (!subRow.length) {
       continue;
     }
-    const subCompact = subRow
+    const subText = [...subRow]
+      .sort((a, b) => a.x - b.x)
       .map((c) => c.str)
-      .join("")
-      .replace(/\s+/gu, "");
-    if (!subCompact || !/^[0-9+\-\u2212]+$/.test(subCompact)) {
+      .join(" ")
+      .replace(/\s+/gu, " ")
+      .trim();
+    const subCompact = subText.replace(/\s+/gu, "");
+    if (!subCompact) {
+      continue;
+    }
+    const subTokens = subText.split(/\s+/).filter(Boolean);
+    const isPureDelimRow = /^[\s()[\]{}|‖∣⌈⌉⌊⌋⟨⟩]+$/.test(subCompact);
+    const isNumericSub = /^[0-9+\-\u2212]+$/.test(subCompact);
+    const isAffiliationSup =
+      subTokens.length >= 1 &&
+      subTokens.every(
+        (t) =>
+          t.length <= 10 &&
+          /^[a-z0-9,.*†‡§¶∗#\-+]+$/i.test(t) &&
+          !/^[A-Za-z]{4,}$/.test(t),
+      );
+    if (
+      !isPureDelimRow &&
+      !isNumericSub &&
+      !isAffiliationSup &&
+      hasNaturalLanguageClause(subText)
+    ) {
+      continue;
+    }
+    const isShortScript =
+      subCompact.length <= 24 && !SENTENCE_END.test(subText);
+    if (
+      !isPureDelimRow &&
+      !isNumericSub &&
+      !isAffiliationSup &&
+      !isShortScript
+    ) {
       continue;
     }
     const subFont = dominantFontSize(subRow);
     const subLeft = Math.min(...subRow.map((c) => c.x));
     const subRight = Math.max(...subRow.map((c) => c.x1));
+    const subTop = Math.min(...subRow.map((c) => c.top));
+    const subBottom = Math.max(...subRow.map((c) => c.bottom));
     const subBaseline = subRow[0].baseline;
     let parentIdx = -1;
     let bestGap = Number.POSITIVE_INFINITY;
@@ -1153,20 +1270,39 @@ function buildLines(
         continue;
       }
       const candFont = dominantFontSize(cand);
-      if (subFont > candFont * 0.88) {
+      if (!isPureDelimRow && subFont > candFont * 0.88) {
         continue;
       }
       const gap = Math.abs(subBaseline - cand[0].baseline);
-      if (gap > candFont * 0.72) {
+      const maxGap = isPureDelimRow
+        ? Math.max(candFont * 1.1, 10)
+        : Math.max(candFont * 0.78, 4.8);
+      if (gap > maxGap) {
+        continue;
+      }
+      const candTop = Math.min(...cand.map((c) => c.top));
+      const candBottom = Math.max(...cand.map((c) => c.bottom));
+      if (
+        !isPureDelimRow &&
+        (subBottom < candTop - 2 || subTop > candBottom + 2)
+      ) {
         continue;
       }
       const candLeft = Math.min(...cand.map((c) => c.x));
       const candRight = Math.max(...cand.map((c) => c.x1));
-      if (
-        subLeft >= candLeft - 2 &&
-        subRight <= candRight + 2 &&
-        gap < bestGap
-      ) {
+      if (subLeft < candLeft - 8 || subRight > candRight + 24) {
+        continue;
+      }
+      if (!isPureDelimRow && !isNumericSub && !isAffiliationSup) {
+        const candCompactLen = cand.reduce(
+          (sum, c) => sum + c.str.replace(/\s+/gu, "").length,
+          0,
+        );
+        if (subCompact.length > candCompactLen * 0.65) {
+          continue;
+        }
+      }
+      if (gap < bestGap) {
         bestGap = gap;
         parentIdx = j;
       }
@@ -1239,6 +1375,122 @@ function buildLines(
     }
     return covered / span >= 0.65 && span - covered < 90;
   };
+  // Drop phantom corridors formed solely by internal whitespace inside display
+  // equations or single-sided figure labels on single-column pages (e.g.
+  // AISTATS math appendices or piecewise equation numbers). Real text columns
+  // and cover sidebars carry non-formula text on both sides of the gutter.
+  const isProseSide = (sideChars: TextChar[]): boolean => {
+    if (!sideChars.length) return false;
+    const text = makeLine(sideChars).text.normalize("NFKC").trim();
+    if (!text) return false;
+    if (/^(?:\(|ð)?[A-Za-z]?\d+(?:[.-]\d+)?[a-z]?(?:\)|Þ)?$/.test(text)) {
+      return false;
+    }
+    const cjkCount = (text.match(/[\u3400-\u9fff]/g) ?? []).length;
+    const letterCount = (text.match(/[A-Za-z]/g) ?? []).length;
+    const alphaTokens = (text.match(/[A-Za-z]{2,}/g) ?? []).length;
+    // Reject tiny single-token matrix/equation symbols like "Ixz", "Iyz", "Iz".
+    if (cjkCount < 2 && letterCount < 4 && alphaTokens < 2) return false;
+    if (
+      looksLikeSymbolOnlyEquation(text) ||
+      looksLikeNumberedEquation(text) ||
+      looksLikeMultiAssignment(text)
+    ) {
+      return false;
+    }
+    if (
+      looksLikeFormula(text) &&
+      !looksLikeProseLine(text) &&
+      !hasNaturalLanguageClause(text)
+    ) {
+      return false;
+    }
+    return true;
+  };
+  const hasTwoSidedProseSupport = (g: Corridor): boolean => {
+    const docG = profile?.twoColumnGutter;
+    const matchesDocTwoCol =
+      !!docG &&
+      Math.abs(g.lo - docG.lo) <= 18 &&
+      Math.abs(g.hi - docG.hi) <= 18;
+    // Bound a nested corridor's left/right prose counts to its own adjacent
+    // strips (stopping at any stronger corridor on either side) so the right
+    // column of a two-column page cannot falsely vote for a phantom split
+    // sitting inside the left column (e.g. beside an inset figure caption).
+    let leftMinX = Number.NEGATIVE_INFINITY;
+    let rightMaxX = Number.POSITIVE_INFINITY;
+    for (const other of allGutters) {
+      if (other === g || tableGutters.has(other) || isCoveredByTables(other)) {
+        continue;
+      }
+      if (other.rows < Math.max(g.rows, 8)) continue;
+      const ovY = Math.min(g.bottom, other.bottom) - Math.max(g.top, other.top);
+      if (ovY < 40) continue;
+      if (other.lo > g.hi + 20 && other.lo < rightMaxX) {
+        rightMaxX = other.lo + 4;
+      }
+      if (other.hi < g.lo - 20 && other.hi > leftMinX) {
+        leftMinX = other.hi - 4;
+      }
+    }
+    let leftProse = 0;
+    let rightProse = 0;
+    let uncutFullProse = 0;
+    for (const row of rows) {
+      if (!row.length) continue;
+      const rTop = Math.min(...row.map((c) => c.top));
+      const rBot = Math.max(...row.map((c) => c.bottom));
+      const rMid = (rTop + rBot) / 2;
+      if (rMid < g.top || rMid > g.bottom) continue;
+      // Exclude rows already inside a detected table from voting for a prose gutter.
+      if (
+        tables.some(
+          (t) =>
+            rMid >= t.region.rect.y - 2 &&
+            rMid <= t.region.rect.y + t.region.rect.height + 2,
+        )
+      ) {
+        continue;
+      }
+      const sorted = [...row]
+        .filter((c) => c.x1 >= leftMinX && c.x <= rightMaxX)
+        .sort((a, b) => a.x - b.x);
+      if (!sorted.length) continue;
+      const rLeft = sorted[0].x;
+      const rRight = sorted[sorted.length - 1].x1;
+      if (rRight <= g.hi + 6) {
+        if (isProseSide(sorted)) leftProse++;
+      } else if (rLeft >= g.lo - 6) {
+        if (isProseSide(sorted)) rightProse++;
+      } else {
+        const splitIdx = splitIndexAt(sorted, g);
+        if (splitIdx > 0) {
+          if (isProseSide(sorted.slice(0, splitIdx))) leftProse++;
+          if (isProseSide(sorted.slice(splitIdx))) rightProse++;
+        } else if (
+          rLeft < g.lo - MIN_COLUMN_TEXT &&
+          rRight > g.hi + MIN_COLUMN_TEXT &&
+          isProseSide(sorted)
+        ) {
+          uncutFullProse++;
+        }
+      }
+    }
+    if (
+      matchesDocTwoCol &&
+      uncutFullProse === 0 &&
+      leftProse + rightProse >= 2
+    ) {
+      return true;
+    }
+    if (
+      uncutFullProse >= 2 &&
+      uncutFullProse * 2 >= Math.min(leftProse, rightProse)
+    ) {
+      return false;
+    }
+    return leftProse >= 2 && rightProse >= 2;
+  };
   // Narrow gutters can be legitimate within a grid. Require persistent
   // whitespace before using them to split ordinary paragraphs.
   const proseGutters = allGutters
@@ -1246,11 +1498,12 @@ function buildLines(
     .map((g) => trimIsolatedHeaderGap(rows, g))
     .filter(
       (g) =>
-        g.bottom - g.top < 90 ||
-        (g.hi - g.lo >= 12 &&
-          g.hi - g.lo < pageWidth * 0.1 &&
-          Math.abs((g.hi + g.lo) / 2 - pageWidth / 2) < pageWidth * 0.1) ||
-        hasClearGutter(rows, g),
+        (g.bottom - g.top < 90 ||
+          (g.hi - g.lo >= 12 &&
+            g.hi - g.lo < pageWidth * 0.1 &&
+            Math.abs((g.hi + g.lo) / 2 - pageWidth / 2) < pageWidth * 0.1) ||
+          hasClearGutter(rows, g)) &&
+        hasTwoSidedProseSupport(g),
     );
   let corridors = extendOffsetBaselineCorridors(
     rows,
@@ -3248,11 +3501,48 @@ function detectGutters(rows: TextChar[][], pageWidth: number): Corridor[] {
    * spacing within that column.
    */
   const ordered = cluster()
-    .map((corridor) => ({
-      ...corridor,
-      top: corridor.top - GUTTER_Y_MARGIN,
-      bottom: corridor.bottom + GUTTER_Y_MARGIN,
-    }))
+    .map((corridor) => {
+      // Pad vertically by GUTTER_Y_MARGIN, but clamp against any uncut
+      // full-width row sitting right above/below the corridor so margin
+      // padding never invades a full-width paragraph (e.g. prose directly
+      // above an aligned matrix or narrow equation).
+      let paddedTop = corridor.top - GUTTER_Y_MARGIN;
+      let paddedBottom = corridor.bottom + GUTTER_Y_MARGIN;
+      for (const row of rows) {
+        if (!row.length) continue;
+        const sorted = [...row].sort((a, b) => a.x - b.x);
+        const rLeft = sorted[0].x;
+        const rRight = sorted[sorted.length - 1].x1;
+        if (
+          rLeft >= corridor.lo - MIN_COLUMN_TEXT ||
+          rRight <= corridor.hi + MIN_COLUMN_TEXT
+        ) {
+          continue;
+        }
+        const hasGap = sorted.some(
+          (char, idx) =>
+            idx > 0 &&
+            sorted[idx - 1].x1 <= corridor.hi + 6 &&
+            char.x >= corridor.lo - 4 &&
+            char.x - sorted[idx - 1].x1 >=
+              Math.max(4, (corridor.hi - corridor.lo) * 0.45),
+        );
+        if (hasGap) continue;
+        const rTop = Math.min(...sorted.map((c) => c.top));
+        const rBot = Math.max(...sorted.map((c) => c.bottom));
+        if (rBot <= corridor.top + 2 && rBot > paddedTop) {
+          paddedTop = Math.min(corridor.top, rBot + 1);
+        }
+        if (rTop >= corridor.bottom - 2 && rTop < paddedBottom) {
+          paddedBottom = Math.max(corridor.bottom, rTop - 1);
+        }
+      }
+      return {
+        ...corridor,
+        top: paddedTop,
+        bottom: paddedBottom,
+      };
+    })
     .sort((a, b) => a.hi - b.hi);
   const kept: Corridor[] = [];
   for (const corridor of ordered) {
@@ -4195,7 +4485,8 @@ function isFragmentLine(
   // 2sffiffi, 3pffiffi).
   if (
     /^[a-z]?[fi]{6,}$/i.test(compact) ||
-    /^(?:[\d.,+-]*[a-z])?(?:f{1,2}i){2,}[fi]*$/i.test(compact)
+    /^(?:[\d.,+-]*[a-z])?(?:f{1,2}i){2,}[fi]*$/i.test(compact) ||
+    (/ffiffi/i.test(compact) && !hasNaturalLanguageClause(line.text))
   ) {
     return true;
   }
@@ -4350,16 +4641,19 @@ function groupBlocks(
       }),
   );
   const initialZones = buildColumnZones(prose, corridors);
+  const tableRects = tables.map((t) => t.rect);
   const captionResult = collectCaptionBlocks(
     prose,
     figures,
     initialZones,
     corridors,
     pageWidth,
+    tableRects,
   );
   const nonCaptionProse = prose.filter(
     (line) => !captionResult.lines.has(line),
   );
+  const allPageLinesSorted = [...prose].sort((a, b) => a.top - b.top);
   const columnZones = buildColumnZones(nonCaptionProse, corridors);
   /**
    * Dominant body font across the page's prose, weighted by character count.
@@ -4464,6 +4758,34 @@ function groupBlocks(
           if (gap > maxGap) {
             break;
           }
+          // Never bridge two separate equations across an intervening prose
+          // line from another column track (e.g. a full-width "Hence, summing:"
+          // sitting between aligned display equations).
+          if (gap > 4) {
+            const bridgeLeft = Math.min(
+              columnLines[end - 1].x0,
+              columnLines[end].x0,
+            );
+            const bridgeRight = Math.max(
+              columnLines[end - 1].x1,
+              columnLines[end].x1,
+            );
+            const blockedByProse = allPageLinesSorted.some(
+              (other) =>
+                other !== columnLines[end - 1] &&
+                other !== columnLines[end] &&
+                other.top >= columnLines[end - 1].bottom - 1 &&
+                other.bottom <= columnLines[end].top + 1 &&
+                Math.min(bridgeRight, other.x1) -
+                  Math.max(bridgeLeft, other.x0) >=
+                  16 &&
+                (looksLikeProseLine(other.text) ||
+                  hasNaturalLanguageClause(other.text)),
+            );
+            if (blockedByProse) {
+              break;
+            }
+          }
           // Do not swallow a trailing accent/diacritic fragment (e.g. overdot
           // `˙` on `ḣ`) that actually belongs to the prose line right below it.
           if (
@@ -4521,6 +4843,7 @@ function groupBlocks(
       const verbatim =
         looksLikeNumberedEquation(rawText) ||
         looksLikeMultiAssignment(rawText) ||
+        looksLikeSymbolOnlyEquation(rawText) ||
         (!hasNaturalLanguageClause(rawText) &&
           !looksLikeProseLine(rawText) &&
           (looksLikeFormula(rawText) || looksLikeSymbolText(rawText)));
@@ -4710,6 +5033,74 @@ function groupBlocks(
        * punctuation is *not* a paragraph break; what breaks a paragraph is extra
        * space between lines or a change of type size (a heading before body text).
        */
+      // A larger bold/distinct-font heading (e.g. "3.3. Gaussian Parameter
+      // Prediction and Rendering" at 11pt bold above 10pt roman prose) must
+      // never merge into the body paragraph even when the heading happens to
+      // fill the column width.
+      const headingFontDrop =
+        previous.fontSize - line.fontSize >= 0.7 &&
+        previous.fontName !== line.fontName &&
+        previous.fontName !== pageBodyFont;
+      // Centered ALL-CAPS section headings (e.g. "TOPOLOGICAL IMPERATIVE",
+      // "THE EUKARYOTIC CELL AS A UNIT OF SELECTION...") set in the body font
+      // size should stay separate from the mixed-case paragraph below them.
+      const allCapsHeadingBreak =
+        pending.length <= 4 &&
+        pending.every(
+          (item) => !/[a-z]/.test(item.text) && /[A-Z]{3}/.test(item.text),
+        ) &&
+        /[a-z]{3}/.test(line.text) &&
+        (line.top - previous.bottom > previous.fontSize * 0.35 ||
+          previous.x0 - line.x0 > previous.fontSize * 1.5);
+      // Never bridge a paragraph across a vertical gap occupied by another
+      // column's line at the same horizontal span (prevents a block from
+      // wrapping around an intervening middle line).
+      const hasInterveningLine =
+        line.top - previous.bottom > previous.fontSize * 0.8 &&
+        allPageLinesSorted.some(
+          (other) =>
+            other !== previous &&
+            other !== line &&
+            !columnLines.includes(other) &&
+            other.top >= previous.bottom - 1 &&
+            other.bottom <= line.top + 1 &&
+            Math.min(Math.max(previous.x1, line.x1), other.x1) -
+              Math.max(Math.min(previous.x0, line.x0), other.x0) >=
+              16,
+        );
+      // Never merge a narrow wrapped line beside a side caption with a wider
+      // full-column line below the caption if the merged bounding box would
+      // swallow the caption (e.g. a narrow Chinese paragraph wrapping around
+      // an inset figure + caption before continuing at full column width).
+      const pendingX0 = Math.min(...pending.map((item) => item.x0));
+      const pendingX1 = Math.max(...pending.map((item) => item.x1));
+      const mergedX0 = Math.min(pendingX0, line.x0);
+      const mergedX1 = Math.max(pendingX1, line.x1);
+      const mergedY0 = pending[0].top;
+      const mergedY1 = Math.max(previous.bottom, line.bottom);
+      const mergedWouldCoverCaption =
+        captionResult.blocks.length > 0 &&
+        captionResult.blocks.some((cap) => {
+          const ox =
+            Math.min(mergedX1, cap.rect.x + cap.rect.width) -
+            Math.max(mergedX0, cap.rect.x);
+          const oy =
+            Math.min(mergedY1, cap.rect.y + cap.rect.height) -
+            Math.max(mergedY0, cap.rect.y);
+          const capArea = Math.max(1, cap.rect.width * cap.rect.height);
+          return ox > 8 && oy > 4 && (ox * oy) / capArea >= 0.35;
+        });
+      if (
+        headingFontDrop ||
+        allCapsHeadingBreak ||
+        hasInterveningLine ||
+        mergedWouldCoverCaption
+      ) {
+        flush(headingFontDrop);
+        pending = [line];
+        droppedBottom = null;
+        continue;
+      }
       const sameTypeSize = Math.abs(line.fontSize - previous.fontSize) <= 1;
       /**
        * A change of font ends the paragraph just as a change of size does.
@@ -5031,7 +5422,9 @@ function collectCaptionBlocks(
   columnZones: ColumnZone[],
   corridors: Corridor[],
   pageWidth: number,
+  tableRects: BlockRect[] = [],
 ): { blocks: PageBlock[]; lines: Set<Line> } {
+  const captionAnchors = [...figures, ...tableRects];
   const ordered = [...lines].sort((a, b) => {
     const topDiff = a.top - b.top;
     return Math.abs(topDiff) <= 0.75 ? a.x0 - b.x0 : topDiff;
@@ -5055,10 +5448,15 @@ function collectCaptionBlocks(
   const claimed = new Set<Line>();
   const blocks: PageBlock[] = [];
   for (const start of ordered) {
+    const startWidth = start.x1 - start.x0;
+    const wideExplicitCaption =
+      pageWidth > 0 &&
+      startWidth >= pageWidth * 0.55 &&
+      /^(?:fig(?:ure)?\.?|table)\s*[A-Za-z]?\d+[.:：]/i.test(start.text.trim());
     if (
       claimed.has(start) ||
       !isCaptionHeadingLine(start.text) ||
-      !isNearFigure(start, figures)
+      (!isNearFigure(start, captionAnchors) && !wideExplicitCaption)
     ) {
       continue;
     }
@@ -5066,11 +5464,10 @@ function collectCaptionBlocks(
     const zoneColumn = assignColumn(start, columnZones, pageWidth);
     const inferredColumn =
       zoneColumn !== -1 ? zoneColumn : sideOfPrimary(start);
-    const startWidth = start.x1 - start.x0;
     const activeZones = columnZones.filter(
       (zone) => start.bottom >= zone.zoneTop && start.top <= zone.zoneBottom,
     );
-    const nearWideFigure = figures.some((figure) => {
+    const nearWideFigure = captionAnchors.some((figure) => {
       const below = start.top - (figure.y + figure.height);
       const above = figure.y - start.bottom;
       const verticallyNear =
@@ -5150,6 +5547,31 @@ function collectCaptionBlocks(
       }
       // Stop when font size jumps up to body text size below the caption.
       if (line !== start && line.fontSize - start.fontSize > 0.65) {
+        break;
+      }
+      // Never walk a table title ("表 3-4 ...") into the table body below it.
+      if (
+        line !== start &&
+        tableRects.some(
+          (t) =>
+            line.x1 >= t.x - 4 &&
+            line.x0 <= t.x + t.width + 4 &&
+            ((start.bottom <= t.y + 4 && line.bottom >= t.y - 2) ||
+              (line.top >= t.y - 2 && line.bottom <= t.y + t.height + 2)),
+        )
+      ) {
+        break;
+      }
+      // Stop when a Chinese/English table title hits a table header/data row.
+      if (
+        line !== start &&
+        /^(?:table|表)\s*[A-Za-z0-9]/i.test(start.text.trim()) &&
+        (((line.text.match(/\b\d+(?:\.\d+)?%?/g)?.length ?? 0) >= 3 &&
+          !hasNaturalLanguageClause(line.text)) ||
+          (/^表\s*[A-Za-z0-9]/.test(start.text.trim()) &&
+            (Math.abs(line.x0 - start.x0) > 24 ||
+              /\[[\d.,\s-]+\]/.test(line.text))))
+      ) {
         break;
       }
       if (Math.abs(line.fontSize - start.fontSize) > 1.2) {
@@ -5649,10 +6071,10 @@ function cleanupOverlappingAndSliverBlocks(
     if (
       block.rect.width < 34 &&
       block.rect.height < 16 &&
-      asciiText.length <= 10 &&
+      asciiText.length <= 12 &&
       !hasNaturalLanguageClause(asciiText) &&
       (hasMathSymbol(asciiText) ||
-        /^(?:\(?[-+]?\d+(?:[.,-]\d+)?(?:e[-+]?\d+)?\)?|\[[-+]?\d+(?:[,.-]\d+)+\]|\|[A-Za-z0-9_]+\||\d+\s+of\s+\d+|[A-Za-z]\d?|[A-Z][a-z]+[A-Z][A-Za-z]*|[a-z]\d[A-Za-z]\d+)$/i.test(
+        /^(?:\(?[-+]?\d+(?:[.,-]\d+)?(?:e[-+]?\d+)?\)?|\[[-+]?\d+(?:[,.-]\d+)+\]|\|[A-Za-z0-9_]+\||\([A-Za-z]\s*[-.]\s*\d+[a-z]?\)|\d+\s+of\s+\d+|[A-Za-z]\d?|[A-Z][a-z]+[A-Z][A-Za-z]*|[a-z]\d[A-Za-z]\d+|time\s*[/,]\s*s|sleeve\s*\d+|\d+(?:\.\d+)?\s*(?:mm|cm|km|ms|hz|ghz|mhz|khz|db|nm|μm|um|kg|年)|(?:uav|ant|fig|ch)\s*[-]?\s*[a-z0-9]{1,3}|[0-9a-f]{8}|\((?:mp4|zip|avi|pdf|csv)\)|\/[A-Z]{2,6}|[A-Za-z]\d+[A-Za-z]+\d*|[A-Z]\d+\s+[A-Z]\d+|x,\s*m\s*[\d.]+|[A-Za-z]\d+\|[A-Za-z]\d+|(?:sin|cos|tan|sinc)[a-z0-9\s]{1,4}|[A-Za-z]{1,2}\s*[-−–]\s*[A-Za-z]{2,4}|[A-Za-z]{1,2}\s+[A-Za-z]{1,2}\s*\d?|[A-Za-z]+\([A-Za-z0-9]+\)|[0-9A-Za-z]+[:;~-]{2,}[0-9A-Za-z]*|[\u4e00-\u9fff]{1,3}\/[a-zA-Z]{1,3}|[a-z]{1,3}、[a-z]{1,3}|[\u4e00-\u9fff][a-z′']{1,4}[\u4e00-\u9fff])$/i.test(
           asciiText,
         ))
     ) {
@@ -5681,7 +6103,11 @@ function applyColumnConstraints(
   corridors: Corridor[],
 ): PageBlock[] {
   for (const block of blocks) {
-    if (block.fullWidth || block.kind === "table") {
+    if (
+      block.fullWidth ||
+      block.kind === "table" ||
+      (block.column === -1 && isCaptionHeadingLine(block.text))
+    ) {
       continue;
     }
     const middle = block.rect.y + block.rect.height / 2;
@@ -5689,6 +6115,14 @@ function applyColumnConstraints(
     for (const corridor of corridors) {
       if (middle < corridor.top || middle > corridor.bottom) {
         continue;
+      }
+      if (block.column === -1) {
+        const vertOverlap =
+          Math.min(block.rect.y + block.rect.height, corridor.bottom) -
+          Math.max(block.rect.y, corridor.top);
+        if (vertOverlap < block.rect.height * 0.25) {
+          continue;
+        }
       }
       // Only a block that has real content to the left of the gutter and reaches
       // past it is a merge. A block that starts at or inside the gutter belongs

@@ -417,4 +417,31 @@ describe("PDF layout and positioning regressions", function () {
       ),
     );
   });
+
+  it("classifies Word/MathType vector-operator equations and mid-line radical extenders without misclassifying prose", function () {
+    assert.isFalse(
+      looksLikeProseLine(
+        "ui,rob = −∇iUi,introbrob − ∇iUi,rob-tarrob − ∇iUi,reprob − ∇iUi,visrob",
+      ),
+    );
+    for (const eq of [
+      "xk1 f (xk k| )Fk(xk xk k| ) k (3.40)",
+      "K12 1 3 T 12 2 3 T",
+      "S 1ijobj(Ci Ci)2",
+      "3pffiffiffi r4\\\\ 21 R pffiffiffi",
+      "qffiffi Tct Tct Tct Tct",
+    ]) {
+      assert.isTrue(looksLikeSymbolOnlyEquation(eq), eq);
+    }
+    assert.isTrue(
+      looksLikeFormula(">:Pe + gt−i=gsgs + 1 , if i〠=gsLunder:i= 0&i〠"),
+    );
+    for (const prose of [
+      "Input: Feature matrix B ∈ Rn×M, penalty matrix P ∈ RM×M Compute:",
+      "We note that Cqi = cos(qi) and Sqi = sin(qi) represent the rotation terms.",
+      "Rui Zhang , He Guo , Darius Andriukaitis , Yongbo Li",
+    ]) {
+      assert.isFalse(looksLikeSymbolOnlyEquation(prose), prose);
+    }
+  });
 });

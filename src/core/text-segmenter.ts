@@ -256,7 +256,11 @@ export function looksLikeProseLine(text: string): boolean {
   }
   const words = trimmed
     .split(/\s+/)
-    .filter((word) => /[A-Za-z]{2,}/.test(word)).length;
+    .filter(
+      (word) =>
+        /[A-Za-z]{2,}/.test(word) &&
+        !/[=∇∂∑∏∫≤≥∈∉∀∃±×÷−]|^[A-Za-z]{1,2},/.test(word),
+    ).length;
   const letters = (compact.match(/[A-Za-z]/g) ?? []).length;
   const letterShare = letters / compact.length;
 
@@ -281,6 +285,7 @@ export function looksLikeProseLine(text: string): boolean {
    */
   if (
     /^[A-Za-z]{2,}/.test(withoutLeadMarker) &&
+    !/^[A-Za-z]{1,2},/.test(withoutLeadMarker) &&
     words >= 3 &&
     letterShare >= 0.45
   ) {
@@ -392,8 +397,12 @@ export function looksLikeFormula(text: string): boolean {
   // push letter share above 75% despite dense math operators and zero prose.
   const denseMathOps = (compact.match(/[=≈≠≤≥∑∏∫∂∇∈∉∪∩→←↔∀∃−±×÷]/g) ?? [])
     .length;
+  const extendedMathOps =
+    denseMathOps +
+    (compact.includes("=") ? (compact.match(/[+<>〠&]/g) ?? []).length : 0);
   if (
-    denseMathOps >= 4 &&
+    extendedMathOps >= 4 &&
+    denseMathOps >= 2 &&
     text.length <= 180 &&
     !/\b(?:the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|has|have|not)\b/i.test(
       text,
@@ -458,6 +467,7 @@ export function looksLikeSymbolOnlyEquation(text: string): boolean {
       trimmed,
     ) &&
     (/^(?:[\d.,+-]*[a-z])?(?:f+i){3,}/i.test(trimmed) ||
+      /ffiffi/i.test(trimmed) ||
       (/^[\u0080-\uffff]\s/.test(trimmed) &&
         (trimmed.match(GREEK_LETTERS)?.length ?? 0) >= 3 &&
         /(?:max|min|[∇∑∏∫])/.test(trimmed) &&
@@ -484,6 +494,53 @@ export function looksLikeSymbolOnlyEquation(text: string): boolean {
         noiseCount >= 4 &&
         noiseCount / compactSym.length >= 0.3) ||
         (noiseCount >= 3 && noiseCount / compactSym.length >= 0.45))
+    ) {
+      return true;
+    }
+  }
+  // Word/MathType equations whose operators (`=`, `+`, `−`) are drawn as vector
+  // strokes leave only subscripted variables, Kalman-filter `k1|k1` indices,
+  // and parenthesized arguments in the text layer (`xk1 f (xk k| )Fk(xk xk k| )`,
+  // `K12 1 3 T 12 2 3 T`, `S 1ijobj(Ci Ci)2`, `Knc2 i= kpni 4 sinwn coswn 05;`).
+  if (
+    compactSym.length >= 6 &&
+    trimmed.length <= 180 &&
+    !/[\u3040-\u30ff\u3400-\u9fff]/.test(trimmed) &&
+    !/[A-Z][a-z]{3,}/.test(trimmed) &&
+    !/\b(?:the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|let|if|from|by|as|can|be|not|this|that)\b/i.test(
+      trimmed,
+    )
+  ) {
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const plainLongWords = tokens.filter((tok) =>
+      /^[a-z]{5,}$/.test(tok),
+    ).length;
+    const mathVarTokens = tokens.filter(
+      (tok) =>
+        /^(?:[A-Za-z]{1,2}\d+|\d+[A-Za-z]+|[A-Za-z0-9|()[\]{};,'=¦-]+)$/.test(
+          tok,
+        ) &&
+        (/[A-Za-z]\d|\d[A-Za-z]|[|()[\]=;¦']/.test(tok) ||
+          /^[A-Za-z]{1,2}$/.test(tok) ||
+          /^[A-Z]{2,}[a-z]?$/.test(tok) ||
+          /^\d+(?:\.\d+)?$/.test(tok)),
+    ).length;
+    const strongCount = tokens.filter((tok) =>
+      /[A-Za-z]\d|\d[A-Za-z]|[|()[\]=;¦']/.test(tok),
+    ).length;
+    const hasStrongMathToken =
+      /[A-Za-z0-9]+\|[A-Za-z0-9\s)]/.test(trimmed) ||
+      strongCount >= 2 ||
+      (strongCount >= 1 &&
+        tokens.length >= 4 &&
+        mathVarTokens === tokens.length &&
+        /\d/.test(trimmed) &&
+        /[A-Za-z]/.test(trimmed));
+    if (
+      plainLongWords <= 1 &&
+      hasStrongMathToken &&
+      tokens.length >= 2 &&
+      mathVarTokens / tokens.length >= 0.72
     ) {
       return true;
     }

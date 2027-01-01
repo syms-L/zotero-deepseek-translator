@@ -1156,32 +1156,46 @@ function layoutBlocks(
     );
     const tightBounded = heightBudget !== undefined || drift > maxFont * 1.4;
     const minScaleForBlock = tightBounded ? 0.78 : MIN_FONT_SCALE;
-    const minLeadingForBlock = Math.min(
+    let minLeadingForBlock = Math.min(
       adaptiveLeading,
       tightBounded ? 1.18 : MIN_LEADING,
     );
-    while (
-      lines.length * fontSize * minLeadingForBlock > layoutHeight &&
-      fontSize > maxFont * minScaleForBlock
-    ) {
-      const next = Math.max(
-        maxFont * minScaleForBlock,
-        snapToGrid(fontSize * 0.93, dpr),
-      );
-      if (next >= fontSize) {
-        // Snapping rounded back to the same size: stop instead of looping.
-        break;
+    const shrinkUntil = (targetScale: number, targetHeight: number) => {
+      while (
+        lines.length * fontSize * minLeadingForBlock > targetHeight &&
+        fontSize > Math.max(6, maxFont * targetScale)
+      ) {
+        const next = Math.max(
+          Math.max(6, maxFont * targetScale),
+          snapToGrid(fontSize * 0.93, dpr),
+        );
+        if (next >= fontSize) {
+          // Snapping rounded back to the same size: stop instead of looping.
+          break;
+        }
+        fontSize = next;
+        lines = wrapRichText(
+          context,
+          renderText,
+          segment.inlineFormulas ?? [],
+          scale,
+          width,
+          fontFor(fontSize, segment.bold),
+          indent,
+        );
       }
-      fontSize = next;
-      lines = wrapRichText(
-        context,
-        renderText,
-        segment.inlineFormulas ?? [],
-        scale,
-        width,
-        fontFor(fontSize, segment.bold),
-        indent,
-      );
+    };
+    shrinkUntil(minScaleForBlock, layoutHeight);
+    // Extreme-overflow safety valve: if a very dense condensed-font paragraph
+    // or oversized cover heading still overflows `layoutHeight` by > 20pt even
+    // at 0.78x, allow gradual compression down to 0.68x (leading 1.12) so it
+    // never triggers a >50pt cascade drift onto subsequent paragraphs.
+    if (
+      lines.length * fontSize * minLeadingForBlock >
+      layoutHeight + 20 * scale
+    ) {
+      minLeadingForBlock = Math.min(minLeadingForBlock, 1.12);
+      shrinkUntil(0.68, layoutHeight + 16 * scale);
     }
 
     /**
