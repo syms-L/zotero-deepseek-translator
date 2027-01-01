@@ -11,7 +11,7 @@ import {
   findLeadInBoundary,
   finalizeBlockTop,
   hasVisibleTranslation,
-  nextFixedTop,
+  blockTypography,
   proposeBlockTop,
   type PlacedBlockBox,
 } from "../ui/translated-page";
@@ -355,7 +355,7 @@ export async function exportTranslatedPdf(
         eraseRect: { x: number; y: number; width: number; height: number };
       }> = [];
 
-      for (const segment of pageRec.segments) {
+      for (const [index, segment] of pageRec.segments.entries()) {
         if (!hasVisibleTranslation(segment)) {
           continue;
         }
@@ -374,21 +374,28 @@ export async function exportTranslatedPdf(
         const boxHeight = Math.max(8, segment.rect.height);
         const baseFont = Math.max(6, segment.fontSize);
         const proposedTop = proposeBlockTop(left, right, top0, placed);
-        const followingFixed = nextFixedTop(segment, fixedRegions, 1);
-        const layoutHeight =
-          followingFixed === null
-            ? boxHeight
-            : Math.max(8, Math.min(boxHeight, followingFixed - proposedTop));
+        const { leading, heightBudget } = blockTypography(
+          pageRec,
+          index,
+          proposedTop,
+          fixedRegions,
+          1,
+        );
+        const layoutHeight = Math.max(
+          8,
+          Math.min(boxHeight, heightBudget ?? Infinity),
+        );
+        const minLeading = Math.min(leading, MIN_LEADING);
         const indent = Math.min(width * 0.25, Math.max(0, segment.indent || 0));
 
         const minScale =
-          followingFixed !== null && boxHeight <= baseFont * 1.8
+          heightBudget !== undefined && boxHeight <= baseFont * 1.8
             ? MIN_SHORT_FONT_SCALE
             : MIN_FONT_SCALE;
         let fontSize = baseFont;
         let lines = wrapTextForPdf(cleanText, font, fontSize, width, indent);
         while (
-          lines.length * fontSize * MIN_LEADING > layoutHeight &&
+          lines.length * fontSize * minLeading > layoutHeight &&
           fontSize > baseFont * minScale
         ) {
           const next = Math.max(baseFont * minScale, fontSize * 0.93);
@@ -401,8 +408,8 @@ export async function exportTranslatedPdf(
 
         const fillingLeading = layoutHeight / Math.max(1, lines.length);
         const lineHeight = Math.min(
-          Math.max(fillingLeading, fontSize * MIN_LEADING),
-          fontSize * MAX_LEADING,
+          Math.max(fillingLeading, fontSize * minLeading),
+          fontSize * (lines.length === 1 ? leading : MAX_LEADING),
         );
         const blockHeight = lines.length * lineHeight;
         const top = finalizeBlockTop(

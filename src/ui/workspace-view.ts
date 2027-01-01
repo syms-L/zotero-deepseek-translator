@@ -71,10 +71,10 @@ import {
 } from "./text-layer";
 import {
   collectFixedLayoutRegions,
+  blockTypography,
   findLeadInBoundary,
   finalizeBlockTop,
   hasVisibleTranslation,
-  nextFixedTop,
   proposeBlockTop,
   renderTranslatedPage,
   sampleBlockBackground,
@@ -4135,7 +4135,8 @@ export function renderRichTranslationLayer(
   const placed: PlacedBlockBox[] = [];
   const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
   let maxBottom = 0;
-  for (const segment of page.segments) {
+  for (let segIdx = 0; segIdx < page.segments.length; segIdx++) {
+    const segment = page.segments[segIdx];
     const richText = segment.renderText;
     if (
       !segment.richTextMode ||
@@ -4154,7 +4155,18 @@ export function renderRichTranslationLayer(
     const sourceTop = segment.rect.y * scale;
     const sourceBottom = sourceTop + segment.rect.height * scale;
     const proposedTop = proposeBlockTop(left, right, sourceTop, placed);
-    const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
+    const {
+      leading: initialLeading,
+      heightBudget,
+      drift,
+    } = blockTypography(
+      page,
+      segIdx,
+      proposedTop,
+      fixedRegions,
+      scale,
+      hiddenSegments,
+    );
     const blockBackground = sampleBlockBackground(
       sourceCanvas,
       page,
@@ -4190,7 +4202,7 @@ export function renderRichTranslationLayer(
         '"PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif',
       fontSize: `${Math.max(6, segment.fontSize * scale)}px`,
       fontWeight: segment.bold ? "700" : "400",
-      lineHeight: "1.48",
+      lineHeight: initialLeading.toFixed(2),
       textAlign: useJustify ? "justify" : "left",
       overflowWrap: "break-word",
       wordBreak: "normal",
@@ -4228,14 +4240,7 @@ export function renderRichTranslationLayer(
       appendRichText(doc, block, richText, segment.attachmentID);
     }
     layer.append(block);
-    fitRichBlock(
-      block,
-      segment,
-      scale,
-      followingFixedTop === null
-        ? undefined
-        : Math.max(6, followingFixedTop - proposedTop - 1.5),
-    );
+    fitRichBlock(block, segment, scale, initialLeading, heightBudget, drift);
     const height = block.getBoundingClientRect().height;
     const top = finalizeBlockTop(
       proposedTop,
@@ -4265,11 +4270,13 @@ function fitRichBlock(
   block: HTMLElement,
   segment: SegmentRecord,
   scale: number,
+  initialLeading: number,
   availableHeight?: number,
+  driftPx = 0,
 ): void {
   const targetHeight = Math.max(8, segment.rect.height * scale);
   const baseFont = Math.max(6, segment.fontSize * scale);
-  const oneLineHeight = baseFont * 1.48 + 2;
+  const oneLineHeight = baseFont * initialLeading + 1;
   const fitHeight =
     availableHeight === undefined
       ? Math.max(targetHeight, oneLineHeight)
@@ -4277,10 +4284,12 @@ function fitRichBlock(
   const fitTolerance = availableHeight === undefined ? 1.02 : 1;
 
   let measuredHeight = block.getBoundingClientRect().height;
-  // Keep line-height uniform across paragraphs on the same page (1.48–1.58)
+  // Keep line-height uniform across body paragraphs on the same page (1.48–1.58)
   // rather than stretching sparse blocks to 1.72 or nudging font sizes unevenly.
   if (
     !segment.bold &&
+    initialLeading >= 1.44 &&
+    driftPx < 6 &&
     measuredHeight > oneLineHeight * 1.8 &&
     measuredHeight < fitHeight * 0.84 &&
     targetHeight >= baseFont * 4.5
@@ -4288,47 +4297,38 @@ function fitRichBlock(
     const ratio = fitHeight / Math.max(1, measuredHeight);
     const expandedLeading = Math.min(
       1.58,
-      Math.max(1.48, 1.48 * Math.min(ratio, 1.07)),
+      Math.max(initialLeading, initialLeading * Math.min(ratio, 1.07)),
     );
     block.style.lineHeight = expandedLeading.toFixed(2);
     measuredHeight = block.getBoundingClientRect().height;
     if (measuredHeight > fitHeight * fitTolerance) {
-      block.style.lineHeight = "1.48";
+      block.style.lineHeight = initialLeading.toFixed(2);
       measuredHeight = block.getBoundingClientRect().height;
     }
   }
 
   // Tighten line-height gently before shrinking font size so CJK prose and
   // inline KaTeX formulas keep breathing room without lines colliding.
-  if (measuredHeight > fitHeight * fitTolerance) {
-    block.style.lineHeight = "1.40";
-    measuredHeight = block.getBoundingClientRect().height;
-  }
-  if (measuredHeight > fitHeight * fitTolerance) {
-    block.style.lineHeight = "1.32";
-    measuredHeight = block.getBoundingClientRect().height;
-  }
-  if (
-    availableHeight !== undefined &&
-    measuredHeight > fitHeight * fitTolerance
-  ) {
-    block.style.lineHeight = "1.22";
-    measuredHeight = block.getBoundingClientRect().height;
-  }
-  if (
-    availableHeight !== undefined &&
-    targetHeight <= baseFont * 1.8 &&
-    measuredHeight > fitHeight * fitTolerance
-  ) {
-    block.style.lineHeight = "1.10";
-    measuredHeight = block.getBoundingClientRect().height;
+  const tightBounded =
+    availableHeight !== undefined || driftPx > baseFont * 1.4;
+  const leadingSteps = tightBounded
+    ? [1.4, 1.32, 1.24, 1.18, ...(targetHeight <= baseFont * 1.8 ? [1.1] : [])]
+    : [1.4, 1.32];
+  for (const step of leadingSteps) {
+    if (measuredHeight <= fitHeight * fitTolerance) {
+      break;
+    }
+    if (step < initialLeading) {
+      block.style.lineHeight = step.toFixed(2);
+      measuredHeight = block.getBoundingClientRect().height;
+    }
   }
 
   let fontSize = baseFont;
   const minFontRatio =
     availableHeight !== undefined && targetHeight <= baseFont * 1.8
       ? 0.72
-      : availableHeight !== undefined
+      : tightBounded
         ? 0.78
         : 0.86;
   for (let attempt = 0; attempt < 12; attempt++) {

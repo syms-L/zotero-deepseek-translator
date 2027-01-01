@@ -27,11 +27,10 @@
 
 /**
  * Bumped whenever the block model changes shape, so cached translations made
- * from the previous segmentation are not reused. 17: table detection keeps the
- * table's dominant font, excludes similar colon-aligned caption rows, and joins
- * tall formula-cell fragments into the same protected table.
+ * from the previous segmentation are not reused. 28: refine table, OCR,
+ * reference and display-equation boundaries.
  */
-export const SEGMENTER_VERSION = 27;
+export const SEGMENTER_VERSION = 28;
 
 /**
  * The IEEE/ACM "Surname, “Title,” in Proc. ..." shape: a double-quoted article
@@ -304,19 +303,59 @@ export function looksLikeNumberedEquation(text: string): boolean {
     return true;
   }
   if (
-    /(?:\(\d{1,3}(?:[.-]\d{1,2})?[a-z]?\)|\[\d{1,3}\])\s*$/.test(trimmed) &&
-    /[=≈≠≤≥∑∏∫∂∇∈∉∪∩→←↔]/.test(trimmed)
-  ) {
-    const proseConnectors = (
-      trimmed.match(
-        /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not)\b/gi,
-      ) ?? []
-    ).length;
-    if (proseConnectors <= 2) {
-      return true;
-    }
+    !/(?:\(\d{1,3}(?:[.-]\d{1,2})?[a-z]?\)|\[\d{1,3}\])\s*$/.test(trimmed) ||
+    /[\u3040-\u30ff\u3400-\u9fff]/.test(trimmed)
+  )
+    return false;
+  // Some embedded math fonts expose inequality signs as unrelated letters.
+  // A numbered expression with multiple Greek variables and no clause is
+  // still recognizable even when its relation operator was lost.
+  if (!/[=≈≠≤≥∑∏∫∂∇∈∉∪∩→←↔∀∃×]/.test(trimmed)) {
+    return (
+      (trimmed.match(GREEK_LETTERS)?.length ?? 0) >= 3 &&
+      !hasNaturalLanguageClause(trimmed) &&
+      !/\b[a-z]{6,}\b/i.test(trimmed)
+    );
   }
-  return false;
+  const proseConnectors = (
+    trimmed.match(
+      /\b(?:a|an|the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|it|its|has|have|not)\b/gi,
+    ) ?? []
+  ).length;
+  // Continuation line of a numbered equation opening with a math operator
+  // (e.g. "×P({v, w} available at time t | F_t, ...) (49)").
+  if (/^[=≈≠≤≥∑∏∫×+−-]/.test(trimmed) && proseConnectors <= 3) {
+    return true;
+  }
+  return (
+    proseConnectors <= 2 ||
+    (!/\b[A-Za-z]{4,}\b/.test(trimmed) &&
+      !/\b(?:the|and|we|is|are|for|let|if)\b/i.test(trimmed))
+  );
+}
+
+/** Display equations can contain many letter-like identifiers (e.g. AB = 2BC; CD = DE = AD). */
+export function looksLikeMultiAssignment(text: string): boolean {
+  if (text.length > 180 || !/[=≈≠≤≥]/.test(text)) return false;
+  const comparisons = text.match(/[=≈≠≤≥]/g)?.length ?? 0;
+  if (comparisons < 2 || (comparisons === 2 && !/[;,]/.test(text)))
+    return false;
+  // Keep parameter lists, prose with sample counts, and mixed CJK sentences.
+  if (
+    /[\u3040-\u30ff\u3400-\u9fff]|\b(?:the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|from|by|as|can|be|has|have|not)\b/i.test(
+      text,
+    ) ||
+    /\b(?:a|an|it|its)\b/.test(text) ||
+    /\bn\s*=\s*\d/i.test(text)
+  )
+    return false;
+  const words = (text.match(/\b[A-Z]?[a-z]{4,}\b/g) ?? []).filter(
+    (word) =>
+      !/^(?:sin[a-z]?|cos[a-z]?|tanh|atan|asin|acos|sqrt|diag|trace)$/i.test(
+        word,
+      ),
+  );
+  return words.length <= 1 && !/^[A-Za-z]{4,}\s*:/.test(text);
 }
 
 export function looksLikeFormula(text: string): boolean {
@@ -335,6 +374,8 @@ export function looksLikeFormula(text: string): boolean {
     return true;
   }
 
+  if (looksLikeMultiAssignment(text)) return true;
+
   const symbols = (compact.match(MATH_SYMBOLS) ?? []).length;
   const greek = (compact.match(GREEK_LETTERS) ?? []).length;
   const digits = (compact.match(/[0-9]/g) ?? []).length;
@@ -345,6 +386,32 @@ export function looksLikeFormula(text: string): boolean {
   const symbolCount = symbols + greek;
   if (symbolCount >= 2 && letters < compact.length * 0.75) {
     return true;
+  }
+  // Gradient / vector sums with long ASCII subscripts (e.g.
+  // `ui,rob = −∇iUi,introbrob − ∇iUi,rob-tarrob − ∇iUi,reprob − ∇iUi,visrob`)
+  // push letter share above 75% despite dense math operators and zero prose.
+  const denseMathOps = (compact.match(/[=≈≠≤≥∑∏∫∂∇∈∉∪∩→←↔∀∃−±×÷]/g) ?? [])
+    .length;
+  if (
+    denseMathOps >= 4 &&
+    text.length <= 180 &&
+    !/\b(?:the|and|or|of|to|in|for|with|where|when|is|are|was|were|we|our|this|that|these|those|from|by|as|can|be|has|have|not)\b/i.test(
+      text,
+    )
+  ) {
+    const plainWords = (
+      text.match(/(?:^|\s)[A-Z]?[a-z]{5,}(?=$|[\s.,;:!?])/g) ?? []
+    )
+      .map((word) => word.trim())
+      .filter(
+        (word) =>
+          !/^(?:sin[a-z]?|cos[a-z]?|tanh|atan|asin|acos|sqrt|diag|trace)$/i.test(
+            word,
+          ),
+      );
+    if (plainWords.length <= 2) {
+      return true;
+    }
   }
   // Numeric tables, results rows, page-level math: almost no letters at all.
   if (digits + symbolCount >= compact.length * 0.8 && digits >= 4) {
@@ -382,9 +449,57 @@ export function looksLikeOptimizationEquation(text: string): boolean {
  */
 export function looksLikeSymbolOnlyEquation(text: string): boolean {
   const trimmed = text.trim();
+  // Bad character maps can turn a continued radical into repeated "fi"
+  // ligatures (pffiffi, qffiffi, rffiffi, sffiffi, vffiffi, 2sffiffi) or the
+  // relation sign of a bound into an accented letter.
+  if (
+    !/[\u3040-\u30ff\u3400-\u9fff]/.test(trimmed) &&
+    !/\b(?:the|and|or|of|to|for|where|with|by|is|are|we|our|let|if)\b/i.test(
+      trimmed,
+    ) &&
+    (/^(?:[\d.,+-]*[a-z])?(?:f+i){3,}/i.test(trimmed) ||
+      (/^[\u0080-\uffff]\s/.test(trimmed) &&
+        (trimmed.match(GREEK_LETTERS)?.length ?? 0) >= 3 &&
+        /(?:max|min|[∇∑∏∫])/.test(trimmed) &&
+        !/\b[a-z]{6,}\b/.test(trimmed)))
+  )
+    return true;
+  // Corrupted ToUnicode CMap output: dense punctuation/Latin-1 noise with no
+  // CJK or real English words (e.g. `1B=E1+<;3E.=,BE+=1?=<;3E.=,BE7,3,BE`,
+  // `!KKK!KKK > !MKK ®ã yCJNK`, or `(¡01&`).
+  const compactSym = trimmed.replace(/\s+/g, "");
+  if (
+    compactSym.length >= 5 &&
+    !/[\u3040-\u30ff\u3400-\u9fff]/.test(compactSym)
+  ) {
+    const noiseCount = (
+      compactSym.match(/[!"#$%&'()*+;<=>?@[\]^_`~¡-ÿ]/g) ?? []
+    ).length;
+    const realWords = (trimmed.match(/\b[A-Z]?[a-z]{2,}\b/g) ?? []).filter(
+      (w) => !/^(.)\1{2,}$/i.test(w) && /[aeiouy]/i.test(w),
+    ).length;
+    if (
+      realWords === 0 &&
+      ((compactSym.length >= 8 &&
+        noiseCount >= 4 &&
+        noiseCount / compactSym.length >= 0.3) ||
+        (noiseCount >= 3 && noiseCount / compactSym.length >= 0.45))
+    ) {
+      return true;
+    }
+  }
   if (!hasMathSymbol(trimmed)) {
     return false;
   }
+  // Subscripts like "a,b" and repeated capital A are variables, not
+  // articles, in symbolic bounds with no sentence words.
+  if (
+    /[∈∉∥∑∏∫]/.test(trimmed) &&
+    /[=≥≤]/.test(trimmed) &&
+    !/[\u3040-\u30ff\u3400-\u9fff]|\b[A-Z]?[a-z]{5,}\b/.test(trimmed) &&
+    !/\b(?:the|and|or|of|to|for|is|are|we|our|let|if)\b/i.test(trimmed)
+  )
+    return true;
   // A line with 4+ regular multi-letter English words (e.g. a comma-separated
   // list of disease/cancer types with sample counts "(HNSC, n=506), Kidney
   // Chromophobe (KICH, n=66)") is prose, never a symbol-only equation.

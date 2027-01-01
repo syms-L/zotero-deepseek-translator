@@ -44,6 +44,66 @@ describe("KaTeX in Zotero DOM", function () {
     assert.isNotNull(host.querySelector(".katex"));
   });
 
+  it("fits a dense bibliography without cascading below the page", function () {
+    const doc = Zotero.getMainWindow().document;
+    const segments = Array.from({ length: 40 }, (_, i) => ({
+      segmentID: String(i),
+      attachmentID: 0,
+      pageIndex: 0,
+      ordinal: i,
+      kind: "reference" as const,
+      fontSize: 10,
+      indent: 0,
+      column: 0,
+      rect: { x: 20, y: 10 + i * 12, width: 260, height: 11.5 },
+      sourceText: "Bibliography item " + i,
+      targetText: "参考文献条目 " + i,
+      renderText: "参考文献条目 " + i,
+      richTextMode: true,
+      sourceHash: "",
+      status: "done" as const,
+      attempts: 1,
+      errorCode: null,
+      createdAt: 0,
+      updatedAt: 0,
+    }));
+    const bottom = renderRichTranslationLayer(
+      doc,
+      host,
+      {
+        attachmentID: 0,
+        pageIndex: 0,
+        width: 300,
+        height: 500,
+        images: [],
+        imageCount: 0,
+        displayLabel: null,
+        text: "",
+        textHash: "",
+        status: "done",
+        doneCount: segments.length,
+        error: null,
+        createdAt: 0,
+        updatedAt: 0,
+        segments,
+      },
+      new Set(),
+      1,
+    );
+    const blocks = Array.from(
+      host.querySelectorAll<HTMLElement>(".dsat-ws-rich-block"),
+    );
+    assert.lengthOf(blocks, 40);
+    assert.isAbove(bottom, 470);
+    assert.isAtMost(bottom, 500);
+    for (let i = 1; i < blocks.length; i++) {
+      assert.isAtLeast(
+        blocks[i].getBoundingClientRect().top + 0.1,
+        blocks[i - 1].getBoundingClientRect().bottom,
+      );
+    }
+  });
+
   it("places KaTeX inside the translated-page rich layer", function () {
     const doc = Zotero.getMainWindow().document;
     renderRichTranslationLayer(

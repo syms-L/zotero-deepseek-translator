@@ -206,6 +206,83 @@ function compactIdentity(text: string): string {
 }
 
 /**
+ * Share the vertical constraints between canvas, HTML and PDF export. Measure
+ * list pitch from the next visible paragraph in the same horizontal space.
+ * Ordinary body text keeps its normal size unless space actually runs out.
+ */
+export function blockTypography(
+  page: PageRecord,
+  index: number,
+  proposedTop: number,
+  fixedRegions: readonly BlockRect[],
+  scale: number,
+  hiddenSegments?: ReadonlySet<string>,
+): { leading: number; heightBudget?: number; drift: number } {
+  const segment = page.segments[index];
+  const { x, y, width, height } = segment.rect;
+  const font = Math.max(6, segment.fontSize * scale);
+  const top = y * scale;
+  const drift = Math.max(0, proposedTop - top);
+  const single = height * scale <= font * 1.65;
+  let nextTop = Infinity;
+  for (let i = index + 1; i < page.segments.length; i++) {
+    const other = page.segments[i];
+    const r = other.rect;
+    if (
+      r.y * scale > top + 1 &&
+      r.y * scale < nextTop &&
+      (Math.min(x + width, r.x + r.width) - Math.max(x, r.x)) * scale > 2 &&
+      hasVisibleTranslation(other, hiddenSegments)
+    ) {
+      nextTop = r.y * scale;
+    }
+  }
+
+  const pitch = nextTop - top;
+  let leading = 1.48;
+  if (single) {
+    leading =
+      pitch <= font * 1.85
+        ? Math.max(1.12, Math.min(1.36, (pitch - 0.5) / font))
+        : 1.28;
+  } else if (segment.kind === "reference") {
+    leading = 1.32;
+  } else if (pitch - height * scale < font * 0.45) {
+    leading = 1.38;
+  }
+  if (drift > font) {
+    leading = Math.max(
+      single ? 1.1 : 1.2,
+      leading - Math.min(0.24, (drift / font - 1) * 0.06),
+    );
+  }
+
+  const fixed = nextFixedTop(segment, fixedRegions, scale);
+  const pageEnd =
+    page.height > 0 && y + height <= page.height + 4
+      ? page.height * scale - 2
+      : Infinity;
+  const limit = Math.min(
+    pageEnd,
+    fixed === null ? Infinity : fixed - 1.5,
+    // Recover drift within an existing gap, without squeezing intersecting
+    // source rectangles (e.g. a side label inside a taller paragraph).
+    pitch >= height * scale - 1 ? nextTop - 0.5 : Infinity,
+  );
+  const available = limit - proposedTop;
+  const target = Math.max(height * scale, font * leading + 1);
+  return {
+    leading,
+    drift,
+    heightBudget: available < target ? Math.max(6, available) : undefined,
+  };
+}
+
+function paragraphGap(sourceGap: number): number {
+  return Math.max(0.5, Math.min(2, sourceGap));
+}
+
+/**
  * Proposes the vertical start of a translated block using 2D horizontal overlap
  * against every previously placed translated block (regardless of column ID).
  */
@@ -215,36 +292,17 @@ export function proposeBlockTop(
   sourceTop: number,
   placed: readonly PlacedBlockBox[],
 ): number {
-  let closestAbove: PlacedBlockBox | null = null;
-  let floorFromOverlaps = Number.NEGATIVE_INFINITY;
+  let top = sourceTop;
   for (const box of placed) {
-    if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) {
-      continue;
-    }
+    if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) continue;
     if (box.sourceTop <= sourceTop + 1) {
-      const tightGap = sourceTop - box.sourceBottom < 1 ? 0.5 : 2;
-      floorFromOverlaps = Math.max(floorFromOverlaps, box.bottom + tightGap);
-      if (
-        !closestAbove ||
-        box.sourceBottom > closestAbove.sourceBottom ||
-        (box.sourceBottom === closestAbove.sourceBottom &&
-          box.bottom > closestAbove.bottom)
-      ) {
-        closestAbove = box;
-      }
+      top = Math.max(
+        top,
+        box.bottom + paragraphGap(sourceTop - box.sourceBottom),
+      );
     }
   }
-  if (!closestAbove) {
-    return sourceTop;
-  }
-  const rawSourceGap = sourceTop - closestAbove.sourceBottom;
-  // Keep blocks anchored at their original `sourceTop` whenever the block
-  // above fits inside the existing gap (absorbing small vertical growth inside
-  // paragraph/figure whitespace instead of compounding drift down the page),
-  // while using tight 0.5px separation for tightly packed lists/references.
-  const minGap =
-    rawSourceGap < 1 ? 0.5 : Math.max(2, Math.min(rawSourceGap, 4));
-  return Math.max(sourceTop, floorFromOverlaps, closestAbove.bottom + minGap);
+  return top;
 }
 
 /**
@@ -275,7 +333,7 @@ export function finalizeBlockTop(
       if (Math.min(right, box.right) - Math.max(left, box.left) <= 2) {
         continue;
       }
-      const sep = segment.rect.y * scale - box.sourceBottom < 1 ? 0.5 : 2;
+      const sep = paragraphGap(segment.rect.y * scale - box.sourceBottom);
       if (nextTop < box.bottom + sep && nextTop + blockHeight > box.top) {
         nextTop = Math.max(nextTop, box.bottom + sep);
       }
@@ -632,17 +690,24 @@ export function resolveTranslationTop(
       }
       const regionTop = region.y * scale;
       const regionBottom = (region.y + region.height) * scale;
-      // Never teleport a paragraph below a fixed region that started *below*
-      // the paragraph's own original top (e.g., an equation, figure, or inline
-      // formula fragment below/inside the paragraph): doing so inverts reading
-      // order and triggers cascading downward avalanches off the page.
-      if (regionTop > sourceTop + 4) {
+      // Never teleport a paragraph below a fixed region that started at or
+      // below the paragraph's own original top (e.g., an equation, figure,
+      // inset graphical abstract, or partial OCR image strip overlapping the
+      // paragraph): doing so inverts reading order and triggers cascading
+      // downward avalanches.
+      if (regionTop >= sourceTop - 4) {
         continue;
       }
-      // If the fixed region vertically encloses the paragraph in the original
-      // PDF (e.g., text printed inside a shaded panel or figure backdrop), keep
-      // the paragraph in place instead of ejecting it below the panel.
-      if (regionTop <= sourceTop + 4 && regionBottom >= sourceBottom - 4) {
+      // If the fixed region vertically encloses or heavily overlaps the
+      // paragraph in the original PDF (e.g., text printed inside a shaded
+      // panel or over a partial OCR image strip), keep the paragraph in place
+      // instead of ejecting it below the panel.
+      const sourceOverlap =
+        Math.min(sourceBottom, regionBottom) - Math.max(sourceTop, regionTop);
+      if (
+        (regionTop <= sourceTop + 4 && regionBottom >= sourceBottom - 4) ||
+        sourceOverlap > (sourceBottom - sourceTop) * 0.45
+      ) {
         continue;
       }
       if (top < regionBottom + 2 && top + blockHeight > regionTop) {
@@ -1037,7 +1102,8 @@ function layoutBlocks(
   const fixedRegions = collectFixedLayoutRegions(page, hiddenSegments);
   let overflowed = false;
 
-  for (const segment of page.segments) {
+  for (let segIdx = 0; segIdx < page.segments.length; segIdx++) {
+    const segment = page.segments[segIdx];
     if (!hasVisibleTranslation(segment, hiddenSegments)) {
       continue;
     }
@@ -1049,11 +1115,22 @@ function layoutBlocks(
     const maxFont = Math.max(6, segment.fontSize * scale);
     const renderText = segment.renderText ?? segment.targetText!;
     const proposedTop = proposeBlockTop(left, right, top0, placed);
-    const followingFixedTop = nextFixedTop(segment, fixedRegions, scale);
+    const {
+      leading: adaptiveLeading,
+      heightBudget,
+      drift,
+    } = blockTypography(
+      page,
+      segIdx,
+      proposedTop,
+      fixedRegions,
+      scale,
+      hiddenSegments,
+    );
     const layoutHeight =
-      followingFixedTop === null
+      heightBudget === undefined
         ? boxHeight
-        : Math.max(8, Math.min(boxHeight, followingFixedTop - proposedTop));
+        : Math.max(8, Math.min(boxHeight, heightBudget));
 
     /**
      * Type size and position are snapped to the device pixel grid before
@@ -1077,13 +1154,20 @@ function layoutBlocks(
       fontFor(fontSize, segment.bold),
       indent,
     );
-    const minScaleForBlock = followingFixedTop !== null ? 0.78 : MIN_FONT_SCALE;
-    const minLeadingForBlock = followingFixedTop !== null ? 1.22 : MIN_LEADING;
+    const tightBounded = heightBudget !== undefined || drift > maxFont * 1.4;
+    const minScaleForBlock = tightBounded ? 0.78 : MIN_FONT_SCALE;
+    const minLeadingForBlock = Math.min(
+      adaptiveLeading,
+      tightBounded ? 1.18 : MIN_LEADING,
+    );
     while (
       lines.length * fontSize * minLeadingForBlock > layoutHeight &&
       fontSize > maxFont * minScaleForBlock
     ) {
-      const next = snapToGrid(fontSize * 0.93, dpr);
+      const next = Math.max(
+        maxFont * minScaleForBlock,
+        snapToGrid(fontSize * 0.93, dpr),
+      );
       if (next >= fontSize) {
         // Snapping rounded back to the same size: stop instead of looping.
         break;
@@ -1109,29 +1193,24 @@ function layoutBlocks(
      * early, leaves a white gap, and the paragraphs below no longer line up.
      */
     const lineHeightThatFills = layoutHeight / Math.max(1, lines.length);
-    const tallestToken = Math.max(
-      fontSize * MIN_LEADING,
+    // Even under pressure a line must fit its tallest formula patch.
+    const minLineHeight = Math.max(
+      fontSize * minLeadingForBlock,
       ...lines.flatMap((line) =>
         line.tokens.map((token) =>
           token.kind === "formula" ? token.height : 0,
         ),
       ),
     );
-    let lineHeight = Math.max(
-      tallestToken,
+    const lineHeight = Math.max(
+      minLineHeight,
       Math.min(
-        Math.max(lineHeightThatFills, fontSize * MIN_LEADING),
-        fontSize * MAX_LEADING,
+        lineHeightThatFills,
+        fontSize * (lines.length === 1 ? adaptiveLeading : MAX_LEADING),
       ),
     );
-    let height = lines.length * lineHeight;
-    if (height > layoutHeight + 1) {
-      // Did not fit even at the smallest type size: keep the block in place and
-      // tighten leading slightly when bounded by a following equation/figure.
-      overflowed = true;
-      lineHeight = fontSize * minLeadingForBlock;
-      height = lines.length * lineHeight;
-    }
+    const height = lines.length * lineHeight;
+    if (height > layoutHeight + 1) overflowed = true;
 
     const top = finalizeBlockTop(
       proposedTop,
